@@ -353,7 +353,7 @@ def _classify_actual(ret: float, em_pts: float | None, spot: float | None) -> st
 
 # ── Core API ──────────────────────────────────────────────────────────────────
 
-def store_prediction(pred, trade_date: date) -> None:
+def store_prediction(pred, trade_date: date) -> bool:
     """
     Persist one IndexPrediction to prediction_log. Idempotent (DELETE + INSERT).
     Called automatically at the end of _compute_prediction().
@@ -396,8 +396,14 @@ def store_prediction(pred, trade_date: date) -> None:
             "outcome_filled": False,
         }
         get_repository().upsert_prediction(row)
-    except Exception:
-        pass   # Memory logging is non-fatal
+        return True
+    except Exception as exc:
+        # Non-fatal, but never silent: the nightly job used to print "logged 4" for rows that
+        # were not written (a locked database), and 8 sessions went missing unnoticed.
+        import logging
+        logging.getLogger(__name__).warning("prediction for %s %s not stored: %s",
+                                            getattr(pred, "fno_symbol", "?"), trade_date, exc)
+        return False
 
 
 def update_outcomes(as_of_date: date) -> int:
@@ -479,7 +485,9 @@ def get_memory_signal(
     result = MemorySignal(similar_count=0)
     try:
         repo    = get_repository()
-        history = repo.get_filled_predictions(fno_symbol, limit=500)
+        # the date filter belongs in the query: LIMIT 500 before it truncated a replay from
+        # the wrong end once a symbol passed 500 rows
+        history = repo.get_filled_predictions(fno_symbol, limit=500, before=trade_date - timedelta(days=1))
 
         if history.empty or len(history) < _MIN_HISTORY:
             result.error = (

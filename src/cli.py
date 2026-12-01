@@ -90,9 +90,21 @@ def run_daily_pipeline(write_marker: bool = True) -> int:
     try:
         from src.analytics.index_prediction import get_index_predictions
         preds = get_index_predictions(trade_dt, persist=True)
-        logged = sum(1 for p in preds if getattr(p, "data_available", False))
+        logged = sum(1 for p in preds if getattr(p, "stored", False))
         if logged:
             print(f"Index predictions: logged {logged} prediction(s) for {trade_dt}")
+        if logged < len(preds):
+            print(f"Index predictions: {len(preds) - logged} of {len(preds)} NOT stored for {trade_dt}")
+        # A missed night used to stay missed (8 sessions by Nov 2026). Fill the last few; the
+        # track record knows from created_at that they were not written in time.
+        from src.data.repository import query_dataframe as _q
+        gap = _q("""SELECT d FROM (SELECT DISTINCT trade_date d FROM index_data
+                                   WHERE index_name = 'Nifty 50' ORDER BY 1 DESC LIMIT 6) s
+                    WHERE d < ? AND d NOT IN (SELECT trade_date FROM prediction_log) ORDER BY 1""", [trade_dt])
+        for d in gap["d"]:
+            d = d.date() if hasattr(d, "date") else d
+            n = sum(1 for p in get_index_predictions(d, persist=True) if getattr(p, "stored", False))
+            print(f"Index predictions: filled missed session {d}: {n} row(s)")
     except Exception as exc:
         print(f"Index prediction logging failed (non-fatal): {exc}")
 

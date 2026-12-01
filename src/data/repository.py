@@ -654,13 +654,14 @@ class MarketDataRepository:
                 WHERE trade_date = ? AND fno_symbol = ?
             """, [actual_return, direction_actual, was_correct, trade_date, fno_symbol])
 
-    def get_filled_predictions(self, fno_symbol: str, limit: int = 500) -> "pd.DataFrame":
+    def get_filled_predictions(self, fno_symbol: str, limit: int = 500, before=None) -> "pd.DataFrame":
+        """Newest filled rows first; `before` = only predictions dated strictly earlier."""
         return self.query("""
             SELECT * FROM prediction_log
-            WHERE fno_symbol = ? AND outcome_filled = TRUE
+            WHERE fno_symbol = ? AND outcome_filled = TRUE AND (? IS NULL OR trade_date < ?)
             ORDER BY trade_date DESC
             LIMIT ?
-        """, [fno_symbol, limit])
+        """, [fno_symbol, before, before, limit])
 
     def get_distinct_dates(self, table: str) -> set[datetime.date]:
         """All distinct trade_dates present in any table. Used for gap detection."""

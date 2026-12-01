@@ -38,12 +38,12 @@ def test_eve_direction_equals_ordinary_day_direction(composite, mp_gap):
     mp = None if mp_gap is None else SPOT * (1 + mp_gap)
     eve, ordinary = _verdict(composite, 1, mp), _verdict(composite, 10, mp)
     assert eve[:5] == ordinary[:5]
-    assert eve[5].startswith("Expiry tomorrow")
+    assert eve[5].startswith("Next session is an expiry")
 
 
 def test_eve_without_max_pain_still_notes_the_pin():
     v = _verdict(0.0, 0, None)
-    assert v[0] == "SIDEWAYS" and v[5].startswith("Expiry tomorrow")
+    assert v[0] == "SIDEWAYS" and v[5].startswith("Next session is an expiry")
 
 
 def test_expected_move_pin_multiplier():

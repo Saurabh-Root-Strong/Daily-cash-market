@@ -167,6 +167,9 @@ _OPT_CONC_MAX = 0.40      # max fraction of total OI allowed in a single strike
 # (down to ~−12%) is preserved.
 _CARRY_MIN_ANN = -12.0
 _CARRY_MAX_ANN = 18.0
+# NSE's closing auction: from this session the index close is struck apart from the futures
+# close, so future minus index is no carry (30 Nov 2026: Fin Nifty "-3.5%").
+_AUCTION_FROM = date(2026, 8, 3)
 
 # ── Index constituent symbol tuples ──────────────────────────────────────────
 # Used for Signals 17c/d/e: breadth + delivery quality, stock futures OI-Price
@@ -478,6 +481,9 @@ class IndexPrediction:
     mn_max_pain: Optional[float] = None             # monthly max pain (pin into monthly expiry)
     mn_basis: str = ""                              # one-line explanation
 
+    sessions_to_expiry: Optional[int] = None        # sessions, not calendar days
+    stored: bool = False                            # written to prediction_log by this run
+
     # ── Price-structure S/R (swing-pivot zones from daily OHLC — Signal 6b) ──
     sr_support: Optional[float] = None              # nearest multi-touch support below spot
     sr_resistance: Optional[float] = None           # nearest multi-touch resistance above spot
@@ -506,39 +512,61 @@ def get_index_predictions(
     ]
 
 
-def get_engine_accuracy(min_n: int = 20, fno_symbol: Optional[str] = None) -> dict:
-    """
-    HONEST self-validation — the engine's REALIZED next-day track record from
-    prediction_log (logged daily by cmd_daily, outcomes filled after the fact).
+def _graded_log(fno_symbol: Optional[str] = None) -> pd.DataFrame:
+    """prediction_log graded against index_data itself, never against its own stored outcome.
 
-    fno_symbol=None pools all indices; pass a symbol (e.g. "NIFTY") for the
-    PER-INDEX track record — pooling hides the worst case (NIFTY's hit-rate is far
-    below the blended average), so the per-index number is what the verdict card
-    must show next to its own call.
-
-    Returns {} when too few outcomes. Otherwise: n, directional sign hit-rate,
-    composite→return rank IC, and the date range. This is published on the page so
-    the verdict is never trusted more than its measured accuracy warrants.
-    """
+    Two faults in the stored one (1 Dec 2026): the first 24 sessions of every index carry a
+    spot and an outcome that are not that day's close (the rows were back-filled while
+    index_data still held wrong dates), and 85% of the log was written in one batch in June
+    2026, months after the fact. Rows whose stored spot is not the day's close are dropped;
+    `live` marks rows written before the next session opened."""
     try:
-        sql = ("SELECT direction_pred, composite_score, actual_return, was_correct, trade_date "
-               "FROM prediction_log WHERE outcome_filled AND actual_return IS NOT NULL")
+        sql = ("SELECT trade_date, fno_symbol, direction_pred, composite_score, spot_close, "
+               "range_low, range_high, expected_move_pts, created_at FROM prediction_log")
         params: list = []
         if fno_symbol:
-            sql += " AND fno_symbol = ?"
+            sql += " WHERE fno_symbol = ?"
             params.append(fno_symbol)
-        df = query_dataframe(sql, params)
+        p = query_dataframe(sql, params)
+        names = {v[1]: k for k, v in _INDEX_MAP.items()}
+        x = query_dataframe(
+            f"SELECT trade_date, index_name, close_val FROM index_data WHERE index_name IN "
+            f"({', '.join('?' * len(names))}) ORDER BY trade_date", list(names))
     except Exception:
+        return pd.DataFrame()
+    if p is None or p.empty or x.empty:
+        return pd.DataFrame()
+    x["fno_symbol"] = x["index_name"].map(names)
+    for d in (p, x):
+        d["trade_date"] = pd.to_datetime(d["trade_date"]).astype("datetime64[ns]")
+    g = x.groupby("fno_symbol")
+    x["next_close"], x["next_date"] = g["close_val"].shift(-1), g["trade_date"].shift(-1)
+    m = p.merge(x[["trade_date", "fno_symbol", "close_val", "next_close", "next_date"]],
+                on=["trade_date", "fno_symbol"])
+    m = m[m["next_close"].notna() & (m["close_val"] > 0)]
+    m = m[m["spot_close"].isna() | ((m["spot_close"] / m["close_val"] - 1).abs() < 5e-4)].copy()
+    m["ar"] = (m["next_close"] / m["close_val"] - 1) * 100
+    made = pd.to_datetime(m["created_at"], errors="coerce")
+    m["live"] = made < (m["next_date"] + pd.Timedelta(hours=9, minutes=15))
+    return m.reset_index(drop=True)
+
+
+def get_engine_accuracy(min_n: int = 20, fno_symbol: Optional[str] = None) -> dict:
+    """
+    The engine's next-day record, regraded from index_data. {} when too few outcomes.
+
+    n / n_dir / sign_hit / ic cover the whole log; the *_live keys only what was written
+    before the next session opened. A back-filled row is today's code reading the past: it
+    can show what the rule would have said, not that anybody could have known the rule then.
+    """
+    df = _graded_log(fno_symbol)
+    if len(df) < min_n:
         return {}
-    if df is None or df.empty or len(df) < min_n:
-        return {}
-    df["ar"] = df["actual_return"].astype(float)
-    d = df[df["direction_pred"].isin(["UP", "DOWN"])].copy()
+    d = df[df["direction_pred"].isin(["UP", "DOWN"])]
     if d.empty:
         return {}
-    pred_up = d["direction_pred"].eq("UP")
-    act_up  = d["ar"] > 0
-    sign_hit = float((pred_up == act_up).mean() * 100)
+    hit = d["direction_pred"].eq("UP") == (d["ar"] > 0)
+    live = d["live"]
     try:
         ic = float(df["composite_score"].astype(float).rank().corr(df["ar"].rank()))
     except Exception:
@@ -546,43 +574,34 @@ def get_engine_accuracy(min_n: int = 20, fno_symbol: Optional[str] = None) -> di
     return {
         "symbol": fno_symbol or "ALL",
         "n": int(len(df)), "n_dir": int(len(d)),
-        "sign_hit": round(sign_hit, 0), "ic": round(ic, 3),
+        "sign_hit": round(float(hit.mean() * 100), 0), "ic": round(ic, 3),
+        "n_live": int(df["live"].sum()), "n_dir_live": int(live.sum()),
+        "sign_hit_live": round(float(hit[live].mean() * 100), 0) if int(live.sum()) >= min_n else None,
         "since": str(df["trade_date"].min())[:10], "until": str(df["trade_date"].max())[:10],
     }
 
 
 def get_range_coverage(fno_symbol: Optional[str] = None, min_n: int = 30) -> dict:
     """
-    Measured 1σ-band coverage from prediction_log: how often the next close
-    actually landed inside [range_low, range_high]. Self-updating — published
-    beside the "~68%" claim so the copy can never silently drift from reality
-    (the band was tuned on a wider-vol sample; in a calm regime it over-covers).
-
-    Returns {} when too little history. Otherwise: n, cov_all (%), n_90d,
-    cov_90d (%) — pooled, or per-index when fno_symbol is given.
+    How often the next close landed inside [range_low, range_high], regraded from
+    index_data: whole log, the last 90 days, and the live-written rows alone.
     """
-    try:
-        sql = ("SELECT trade_date, spot_close, actual_return, range_low, range_high "
-               "FROM prediction_log WHERE outcome_filled AND actual_return IS NOT NULL "
-               "AND range_low IS NOT NULL AND range_high IS NOT NULL AND spot_close IS NOT NULL")
-        params: list = []
-        if fno_symbol:
-            sql += " AND fno_symbol = ?"
-            params.append(fno_symbol)
-        df = query_dataframe(sql, params)
-    except Exception:
+    df = _graded_log(fno_symbol)
+    if df.empty:
         return {}
-    if df is None or df.empty or len(df) < min_n:
+    df = df[df["range_low"].notna() & df["range_high"].notna()]
+    if len(df) < min_n:
         return {}
-    close_next = df["spot_close"].astype(float) * (1 + df["actual_return"].astype(float) / 100.0)
-    inside = (close_next >= df["range_low"].astype(float)) & (close_next <= df["range_high"].astype(float))
+    inside = (df["next_close"] >= df["range_low"]) & (df["next_close"] <= df["range_high"])
     out = {"symbol": fno_symbol or "ALL", "n": int(len(df)),
            "cov_all": round(float(inside.mean() * 100), 1)}
-    cutoff = pd.to_datetime(df["trade_date"]).max() - pd.Timedelta(days=90)
-    recent = inside[pd.to_datetime(df["trade_date"]) >= cutoff]
+    recent = inside[df["trade_date"] >= df["trade_date"].max() - pd.Timedelta(days=90)]
     if len(recent) >= 20:
         out["n_90d"] = int(len(recent))
         out["cov_90d"] = round(float(recent.mean() * 100), 1)
+    if int(df["live"].sum()) >= min_n:
+        out["n_live"] = int(df["live"].sum())
+        out["cov_live"] = round(float(inside[df["live"]].mean() * 100), 1)
     return out
 
 
@@ -614,10 +633,45 @@ def _zscore(value: float, series: pd.Series) -> float:
 
 
 def _carry_label(carry_pct_ann: float) -> str:
-    if carry_pct_ann >= 9:   return "Premium — Bullish Demand"
-    if carry_pct_ann >= 4:   return "Near Fair Value — Neutral"
-    if carry_pct_ann >= 0:   return "Slight Discount — Mild Bearish"
-    return "Backwardation — Bearish / Stress"
+    # Where it sits in 2022-26 (5% / 95% of days: 2 / 8.4 Nifty, 2.7 / 9.0 Bank). Words only:
+    # carry has no next-day or next-week relation to the index (rank 0.00 and -0.09).
+    if carry_pct_ann >= 9:   return "High for its range"
+    if carry_pct_ann >= 3:   return "Normal"
+    if carry_pct_ann >= 0:   return "Low for its range"
+    return "Next month cheaper than near (check dividends)"
+
+
+def _futures_carry(fno: pd.DataFrame, on: date, after: date, spot: Optional[float]) -> dict:
+    """Price and carry from the months that TRADED on `on` and expire after `after`.
+
+    Carry is the next month against the near one: both close in the same minutes. Future
+    minus index mixes two clocks -- since 3 Aug 2026 the index close is an auction price --
+    and near expiry annualises that difference into nonsense. With one month traded it falls
+    back to future minus index, at least 7 days out. `close_price`, never `settle_price`:
+    that is YESTERDAY's close, and the old carry read -98% and -126% on 19-20 Nov 2026."""
+    out = dict(price=None, expiry=None, pts=None, ann=None, basis=None)
+    if fno is None or fno.empty:
+        return out
+    f = fno[(fno["instrument"] == "FUTIDX") & (fno["expiry_date"] > after) & (fno["open_interest"] > 0)
+            & (fno["contracts"] > 0) & (fno["close_price"] > 0)].sort_values("expiry_date")
+    if f.empty:
+        return out
+    a = f.iloc[0]
+    out["price"], out["expiry"] = float(a["close_price"]), _to_date(a["expiry_date"])
+    if spot:
+        out["basis"] = out["price"] - spot
+    if len(f) >= 2:
+        b = f.iloc[1]
+        days = (_to_date(b["expiry_date"]) - out["expiry"]).days
+        out["pts"] = float(b["close_price"]) - out["price"]
+        out["ann"] = out["pts"] / out["price"] * 36500 / days
+    elif spot and on < _AUCTION_FROM and (out["expiry"] - on).days >= 7:
+        out["pts"] = out["basis"]
+        out["ann"] = out["basis"] / spot * 36500 / (out["expiry"] - on).days
+    # past the arbitrage band it is a stale trade in a thin month, not a carry
+    if out["ann"] is not None and not _CARRY_MIN_ANN <= out["ann"] <= _CARRY_MAX_ANN:
+        out["pts"] = out["ann"] = None
+    return out
 
 
 def _lag_mult(lag_days: int) -> float:
@@ -1158,12 +1212,11 @@ def _compute_key_levels(opt_near: pd.DataFrame, spot_close: float) -> IndexKeyLe
     all_s = sorted(set(calls.index.tolist()) | set(puts.index.tolist()))
     if not all_s: return IndexKeyLevels()
 
-    min_loss, max_pain = float("inf"), None
-    for P in all_s:
-        P = float(P)
-        pain = (sum(max(0.0, P - float(K)) * float(v) for K, v in calls.items())
-              + sum(max(0.0, float(K) - P) * float(v) for K, v in puts.items()))
-        if pain < min_loss: min_loss, max_pain = pain, P
+    k = np.array(all_s, dtype="float64")
+    d = k[:, None]
+    pay = (np.maximum(d - calls.index.to_numpy(dtype="float64"), 0) @ calls.to_numpy(dtype="float64")
+           + np.maximum(puts.index.to_numpy(dtype="float64") - d, 0) @ puts.to_numpy(dtype="float64"))
+    max_pain = float(k[pay.argmin()])
 
     band = spot_close * 0.05
     nc = calls[(calls.index >= spot_close - band)     & (calls.index <= spot_close + band * 3)]
@@ -1834,24 +1887,12 @@ def _sig_oi_price_matrix(
 def _sig_carry(carry_pct_ann: Optional[float], carry_pts: Optional[float]) -> Optional[IndexSignal]:
     """Cost of carry vs India fair value (Hull). Backwardation = stress."""
     if carry_pct_ann is None or carry_pts is None: return None
-    if carry_pct_ann >= 9.0:
-        return IndexSignal("Futures Premium — Bullish Demand", "Carry", 1, 2.0,
-            f"Carry +{carry_pct_ann:.1f}% ann (+{carry_pts:.0f} pts) — Bullish",
-            f"Futures at +{carry_pts:.0f} pts above spot ({carry_pct_ann:.1f}% ann). "
-            "Above fair value — market paying premium for long futures exposure.", "🚀")
-    if 4.0 <= carry_pct_ann < 9.0:
-        return IndexSignal("Futures Near Fair Value", "Carry", 0, 0.0,
-            f"Carry +{carry_pct_ann:.1f}% ann — Fair Value",
-            f"Futures at +{carry_pts:.0f} pts ({carry_pct_ann:.1f}% ann). Normal range (4-9%).", "⚪")
-    if 0.0 <= carry_pct_ann < 4.0:
-        return IndexSignal("Futures Below Fair Value", "Carry", -1, -1.0,
-            f"Carry {carry_pct_ann:.1f}% ann — Below Fair Value",
-            f"Futures at +{carry_pts:.0f} pts ({carry_pct_ann:.1f}% ann) — still in contango "
-            "but below the 4-9% fair-value band. Soft demand for long futures exposure.", "🟡")
-    return IndexSignal("Backwardation — Stress Signal", "Carry", -1, -2.0,
-        f"Backwardation {carry_pts:.0f} pts — Bearish / Stress",
-        f"Futures BELOW spot by {abs(carry_pts):.0f} pts ({carry_pct_ann:.1f}% ann). "
-        "Backwardation = stress signal. Market pricing in decline.", "🔴")
+    # Context only, no direction: measured 2022-26 on 1,217 sessions, carry says nothing about
+    # the next day (rank 0.00 Nifty, -0.02 Bank) or the next five (-0.09 / -0.08, t -1.4 / -1.2).
+    return IndexSignal("Futures Carry (context)", "Carry", 0, 0.0,
+        f"Carry {carry_pct_ann:+.1f}% a year — {_carry_label(carry_pct_ann)}",
+        f"Next month against the near one: {carry_pts:+.0f} pts, {carry_pct_ann:+.1f}% a year. "
+        "Description of the curve — no measured relation to the next move.", "⚪")
 
 
 def _sig_pcr(pcr: Optional[float], prev_pcr: Optional[float]) -> Optional[IndexSignal]:
@@ -1948,17 +1989,28 @@ def _sig_opt_oi_premium(
     if total_contracts < _MIN_CONTRACTS:
         return None   # too thin — signal would be noise, not information
 
+    prev_px = None
+    if opt_near_prev is not None and not opt_near_prev.empty:
+        _p = opt_near_prev[(opt_near_prev["contracts"] > 0) & (opt_near_prev["close_price"] > 0)]
+        prev_px = _p.set_index(["option_type", "strike_price"])["close_price"]
+
     def _wt_prem_chg(df: pd.DataFrame) -> Optional[float]:
-        """Volume-weighted (close_price − settle_price) across all strikes.
-        settle_price = NSE previous-day settlement embedded in today's row.
-        Thins strikes (contracts=0) are excluded to avoid zero-weight pollution."""
-        df = df[df["contracts"] > 0]
+        """Volume-weighted premium change since YESTERDAY'S STORED CLOSE of the same strike,
+        strikes that traded on both days only. `settle_price` is not read: it is the same-day
+        settlement before Jul-2024 (every change ~0) and, on a strike that did not trade
+        yesterday, a price carried from days ago."""
+        if prev_px is None:
+            return None
+        df = df[(df["contracts"] > 0) & (df["close_price"] > 0)]
         if df.empty:
             return None
-        vol = float(df["contracts"].sum())
-        if vol < 100:   # still too thin even after filter
+        p0 = prev_px.reindex(pd.MultiIndex.from_arrays([df["option_type"], df["strike_price"]])).to_numpy()
+        ok = np.isfinite(p0.astype("float64"))
+        vol = float(df["contracts"].to_numpy()[ok].sum())
+        if vol < 100:
             return None
-        return float(((df["close_price"] - df["settle_price"]) * df["contracts"]).sum() / vol)
+        chg = df["close_price"].to_numpy()[ok] - p0[ok]
+        return float((chg * df["contracts"].to_numpy()[ok]).sum() / vol)
 
     def _oi_diff(opt_type: str) -> Optional[int]:
         t_oi = int(opt_near_today[opt_near_today["option_type"] == opt_type]["open_interest"].sum())
@@ -3719,7 +3771,9 @@ def _compute_weekly_range(
         return out
 
     days_cal = (target - trade_date).days
-    days_trd = max(1, round(days_cal * 5.0 / 7.0))
+    # sessions actually left: 5/7 of the calendar counts a holiday as a session
+    from src.analytics.options_board import sessions_left as _sessions_left
+    days_trd = max(1, _sessions_left(trade_date, target))
     # Monthly = the last listed expiry within its calendar month — holiday-proof,
     # unlike the "last Tuesday" calendar rule (expiry shifts earlier on holidays).
     # Relative to TARGET (not the nearest), so an explicit monthly target_expiry is
@@ -3731,15 +3785,17 @@ def _compute_weekly_range(
     kind = "monthly" if (not is_nifty or not _later_same_month) else "weekly"
 
     # ATM straddle = market-implied move to expiry
-    strikes  = [float(k) for k in chain["strike_price"].unique()]
-    atm      = min(strikes, key=lambda k: abs(k - spot_close)) if strikes else None
-    straddle = None
-    if atm is not None:
-        ce = chain[(chain["strike_price"] == atm) & (chain["option_type"] == "CE")]["close_price"]
-        pe = chain[(chain["strike_price"] == atm) & (chain["option_type"] == "PE")]["close_price"]
-        if not ce.empty and not pe.empty:
-            s = float(ce.iloc[0]) + float(pe.iloc[0])
-            straddle = s if s > 0 else None
+    # at the strike nearest the level the OPTIONS price, from strikes that traded on both
+    # sides. The index close is an auction price since 3 Aug 2026 (30 Nov: 26,150 against
+    # 26,039 in the options), and the pair at that strike holds intrinsic value, not a move.
+    from src.analytics.options_board import _straddle, forward_level
+    _c = chain[chain["contracts"] > 0]
+    _d = pd.DataFrame({"K": _c["strike_price"].astype(float), "side": _c["option_type"],
+                       "px": _c["close_price"].where(_c["close_price"] > 0).astype(float)})
+    _d = _d.drop_duplicates(["K", "side"])
+    F = forward_level(_d, spot_close) if not _d.empty else float("nan")
+    _, _s = _straddle(_d, F) if np.isfinite(F) else (None, float("nan"))
+    straddle = float(_s) if np.isfinite(_s) and _s > 0 else None
 
     stat_move = (spot_close * (sigma_daily_pct or 0) / 100.0) * (days_trd ** 0.5)
     if straddle:
@@ -3788,7 +3844,9 @@ def _compute_verdict(
     ctx: MarketContext,
     entropy_conf: float = 1.0,
 ) -> tuple[str, str, str, str, str, str]:
-    primary        = max(signals, key=lambda s: abs(s.score)) if signals else None
+    # a family with cap 0 does not vote, so it cannot be what drove the verdict
+    _voting        = [s for s in signals if s.score and _FAMILY_CAPS.get(s.category, _FAMILY_CAP_DEFAULT) > 0]
+    primary        = max(_voting, key=lambda s: abs(s.score)) if _voting else None
     primary_driver = primary.headline if primary else f"Composite {composite:+.1f}"
 
     oversold        = any(s.category == "Price Action" and s.direction == 1 and "Oversold" in s.name for s in signals)
@@ -3819,10 +3877,10 @@ def _compute_verdict(
     if dte <= 1:
         verdict = _compute_verdict(composite, signals, pcr, carry_pct_ann, 99,
                                    spot_close, levels, ctx, entropy_conf)
-        pin = "Expiry tomorrow — range narrows on gamma pinning."
+        pin = "Next session is an expiry."
         if spot_close and levels.max_pain:
             gap = (levels.max_pain - spot_close) / spot_close * 100
-            pin = (f"Expiry tomorrow — max pain {levels.max_pain:.0f} ({gap:+.1f}% from spot) "
+            pin = (f"Next session is an expiry — max pain {levels.max_pain:.0f} ({gap:+.1f}% from spot) "
                    "is context, not a pull: the old max-pain arrow was right 40% of the "
                    "time on Nifty.")
         return verdict[:5] + (f"{pin} {verdict[5]}",)
@@ -3979,7 +4037,6 @@ def _compute_prediction(
         nr = fut_rows.iloc[0]
         fut_expiry     = _to_date(nr["expiry_date"])
         days_to_expiry = max((fut_expiry - trade_date).days, 0) if fut_expiry else 30
-        futures_price  = float(nr["settle_price"]) if pd.notna(nr["settle_price"]) else None
         fut_oi         = int(nr["open_interest"])    # near month (shown in the snapshot row)
         # Near-month OI change, matched by SAME expiry_date — kept for the snapshot field.
         if not fno_prev.empty:
@@ -4009,12 +4066,18 @@ def _compute_prediction(
             if not prev_active.empty:
                 fut_oi_total_chg    = fut_oi_total - int(prev_active["open_interest"].sum())
                 total_oi_comparable = True
+        # SETTLEMENT SESSION: the expiring month is left out on both days, so everything that
+        # rolled INTO the next month today reads as new money. 2022-26: next-month OI "rose"
+        # 26% (median, Nifty) on 98% of 59 expiry days against 53% of other days, and every
+        # one of them put a false +-3 "Fresh Long/Short Buildup" vote into the composite.
+        if ((fno_today["instrument"] == "FUTIDX") & (fno_today["expiry_date"] == today_fno_date)).any():
+            total_oi_comparable = False
 
-        if spot_close and futures_price and days_to_expiry >= 3:
-            carry_pts     = futures_price - spot_close
-            carry_pct_ann = (carry_pts / spot_close) * (365.0 / max(days_to_expiry, 1)) * 100
-            carry_label   = _carry_label(carry_pct_ann)
-        elif futures_price and not spot_close:
+        _fc = _futures_carry(fno_today, today_fno_date, trade_date, spot_close)
+        futures_price, carry_pts, carry_pct_ann = _fc["price"], _fc["pts"], _fc["ann"]
+        if carry_pct_ann is not None:
+            carry_label = _carry_label(carry_pct_ann)
+        if futures_price and not spot_close:
             spot_close = futures_price
 
     # ── Options near-expiry (weekly Tuesday for NIFTY; monthly last-Tuesday for others) ─
@@ -4033,6 +4096,12 @@ def _compute_prediction(
         pcr     = round(put_oi / call_oi, 2) if call_oi > 0 else None
 
     dte_options = (near_expiry - trade_date).days if near_expiry else 30
+    # "Expiry tomorrow" is a question about SESSIONS. Calendar days missed every expiry after
+    # a weekend or a holiday (20 Nifty eves in 2022-26, seven of them in 2026: 20 Nov's
+    # expiry on Mon 23 Nov was 3 days away). Wording and max-pain context only: see the range.
+    from src.analytics.options_board import sessions_left as _sessions_left
+    _eve = bool(near_expiry) and _sessions_left(trade_date, near_expiry) <= 1
+    dte_rule = 1 if _eve else max(dte_options, 2)
 
     levels = IndexKeyLevels()
     if near_expiry and spot_close:
@@ -4109,12 +4178,8 @@ def _compute_prediction(
         ].sort_values("expiry_date")
         if not pfut.empty:
             pnr = pfut.iloc[0]; pne = _to_date(pnr["expiry_date"])
-            pfut_p = float(pnr["settle_price"]) if pd.notna(pnr["settle_price"]) else None
-            if pspot and pfut_p and pne:
-                pT = max((pne - prev_fno_date).days, 1) / 365.0
-                if pT > 3 / 365:
-                    pcarry = pfut_p - pspot
-                    pcarry_ann = (pcarry / pspot) * (1.0 / pT) * 100
+            _pc = _futures_carry(fno_prev, prev_fno_date, trade_date, pspot)
+            pfut_p, pcarry, pcarry_ann = _pc["price"], _pc["pts"], _pc["ann"]
         por = fno_prev[
             (fno_prev["instrument"] == "OPTIDX") &
             (fno_prev["expiry_date"] > trade_date)
@@ -4284,7 +4349,7 @@ def _compute_prediction(
     entropy_conf = float(regime.entropy_conf) if regime and not regime.error else 1.0
     composite_prelim = _aggregate_composite(sigs)
     direction_prelim, _, _, _, _, _ = _compute_verdict(
-        composite_prelim, sigs, pcr, carry_pct_ann, dte_options,
+        composite_prelim, sigs, pcr, carry_pct_ann, dte_rule,
         spot_close, levels, market_ctx, entropy_conf=entropy_conf,
     )
 
@@ -4330,7 +4395,7 @@ def _compute_prediction(
     sigs.sort(key=lambda s: abs(s.score), reverse=True)
 
     direction, confidence, color, headline, driver, risk = _compute_verdict(
-        composite, sigs, pcr, carry_pct_ann, dte_options, spot_close, levels, market_ctx,
+        composite, sigs, pcr, carry_pct_ann, dte_rule, spot_close, levels, market_ctx,
         entropy_conf=entropy_conf,
     )
 
@@ -4340,6 +4405,9 @@ def _compute_prediction(
     # ~0.2M OI, half of it in a couple of strikes) and must not shape the ranges.
     _struct_levels = levels if _opt_chain_liquid else IndexKeyLevels()
     em = _compute_expected_move(
+        # calendar days on purpose: the pin holds on mid-week eves only. On the 125 eves that
+        # sit across a weekend or holiday (2022-26) narrowing ×0.85 cut coverage from 68.0%
+        # to 63.2% -- three days of news, not a gamma pin.
         idx_hist, spot_close, market_ctx.vix_close, composite,
         dte_options, _struct_levels, is_nifty=(fno_symbol == "NIFTY"),
         gamma_ratio=gamma_ratio_val,
@@ -4404,6 +4472,13 @@ def _compute_prediction(
         risk  = (f"F&O data is from {today_fno_date:%d %b} ({_fno_lag}d old) — "
                  f"OI/PCR/wall reads are stale. ") + risk
         _note = f"F&O bhavcopy {today_fno_date:%d %b} is {_fno_lag}d behind the index data."
+    _last_idx = idx_hist["trade_date"].max() if not idx_hist.empty else None
+    if _last_idx is None or _last_idx < trade_date:
+        # the level and the day's move below belong to an older session
+        _note = (_note + " " if _note else "") + (
+            f"Index close for {trade_date:%d %b} is not in yet"
+            + (f": level and day change are from {_last_idx:%d %b}." if _last_idx else "."))
+        risk = _note + " " + risk
 
     pred_out = IndexPrediction(
         fno_symbol=fno_symbol, display_name=display_name, as_of_date=trade_date,
@@ -4411,6 +4486,7 @@ def _compute_prediction(
         spot_close=spot_close, prev_close=prev_close_price,
         day_change_pct=day_change_pct, high=high_val, low=low_val,
         near_expiry=near_expiry_display, days_to_expiry=dte_options,
+        sessions_to_expiry=_sessions_left(trade_date, near_expiry) if near_expiry else None,
         futures_price=futures_price, carry_pts=carry_pts,
         carry_pct_ann=carry_pct_ann, carry_label=carry_label,
         fut_oi=fut_oi, fut_oi_chg=fut_oi_chg, call_oi=call_oi, put_oi=put_oi, pcr=pcr,
@@ -4482,7 +4558,7 @@ def _compute_prediction(
         try:
             from src.analytics.memory_engine import store_prediction
             pred_out.composite_score = composite_prelim
-            store_prediction(pred_out, trade_date)
+            pred_out.stored = bool(store_prediction(pred_out, trade_date))
             pred_out.composite_score = composite   # restore final for the caller
         except Exception:
             pred_out.composite_score = composite   # always restore on error path

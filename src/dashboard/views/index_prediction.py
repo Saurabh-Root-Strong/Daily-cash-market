@@ -96,16 +96,10 @@ def _card_move_line(pred: "IndexPrediction") -> str:
     em  = pred.expected_move_pts
     lo  = pred.range_low
     hi  = pred.range_high
-    tmv = pred.target_move_pts or 0
-    tgt_color = _POS if tmv > 0 else (_NEG if tmv < 0 else _NEU)
-    arrow     = "▲" if tmv > 0 else ("▼" if tmv < 0 else "↔")
-    tgt_html  = (f"<b style='color:{_NEU}'>↔ range</b>" if abs(tmv) < 1
-                 else f"<b style='color:{tgt_color}'>{arrow}{abs(tmv):,.0f}</b>")
     return (
-        f"<div style='margin-top:5px;font-size:0.74em;color:#888'>"
-        f"Range <b style='color:#fff'>{lo:,.0f}–{hi:,.0f}</b> "
-        f"<span style='color:#666'>(±{em:,.0f})</span> "
-        f"&nbsp;Tgt {tgt_html}"
+        f"<div style='margin-top:5px;font-size:0.82em;color:#888'>"
+        f"Next close, ~7 days in 10: <b style='color:#fff'>{lo:,.0f}–{hi:,.0f}</b> "
+        f"<span style='color:#666'>(±{em:,.0f})</span>"
         f"</div>"
     )
 
@@ -128,69 +122,14 @@ def _expected_move_box(pred: "IndexPrediction", no_edge: bool = False) -> str:
     pct  = pred.expected_move_pct or 0
     lo   = pred.range_low
     hi   = pred.range_high
-    tgt  = pred.target_close
-    tmv  = pred.target_move_pts or 0
     band = pred.sideways_band_pts or 0
     spot = pred.spot_close
 
-    has_target = abs(tmv) >= 1                       # sub-band → target_move is 0 → no arrow
-    arrow      = "▲" if tmv > 0 else ("▼" if tmv < 0 else "↔")
-    # Under no measured edge, demote the target to a grey "lean" so it sits below the range.
-    tgt_color  = "#9e9e9e" if no_edge else (_POS if tmv > 0 else (_NEG if tmv < 0 else _NEU))
-
-    # Sub-band → no honest point target (validated: next-day move not predictable vs spot).
-    # Show the structural MAGNET instead — where OI gravity pulls IF price drifts. Labeled
-    # weak, because max-pain doesn't actually pin (49% vs 50% null) except very near expiry.
-    mp  = getattr(pred.levels, "max_pain", None) if pred.levels else None
-    dte = pred.days_to_expiry
-    if not has_target:
-        if mp:
-            mp_pts   = mp - spot
-            mp_arrow = "↓" if mp_pts < 0 else ("↑" if mp_pts > 0 else "↔")
-            # Measured on prediction_log (1,453 days × 4 idx): next-day move toward max
-            # pain only 47.6% (coin-flip), and 42.9% with DTE ≤ 2 (mildly ANTI-pull near
-            # expiry). Max pain is a writer-positioning REFERENCE level, not a target —
-            # never imply a directional pull the data contradicts.
-            tgt_label = "Max Pain (reference)"
-            tgt_value = f"<span style='color:{_NEU}'>{mp_arrow} {mp:,.0f}</span>"
-            tgt_sub   = (f"{mp_pts:+,.0f} pts · writer positioning level — measured: "
-                         f"NO next-day pull (~48%, coin-flip)")
-        else:
-            tgt_label = "Directional Target"
-            tgt_value = f"<span style='color:{_NEU}'>— none</span>"
-            tgt_sub   = f"move within ±{band:,.0f} pt band → range-bound"
-        sub_color = "#888"
-    else:
-        tgt_label = "Directional Lean" if no_edge else "Directional Target"
-        tgt_value = f"<span style='color:{tgt_color}'>{arrow} {tgt:,.0f}</span>"
-        tgt_sub   = (f"{tmv:+,.0f} pts — no measured edge, trade the range" if no_edge
-                     else f"{tmv:+,.0f} pts from {spot:,.0f}")
-        sub_color = tgt_color
-
-    # Magnitude verdict line — consistent with the verdict chip (band is the same boundary).
-    if not has_target:
-        # Sub-band = a SWING regime. Spell out that the lean (composite tilt), the magnet
-        # (OI gravity) and the zero target are DIFFERENT axes — a mild-bull score sitting
-        # beside a downward magnet is not a contradiction, it's an oscillation signature.
-        _cs   = pred.composite_score or 0
-        lean  = "bullish" if _cs > 1 else ("bearish" if _cs < -1 else "flat")
-        mp_dir = ""
-        if mp:
-            mp_dir = " (below spot)" if (mp - spot) < 0 else (" (above spot)" if (mp - spot) > 0 else "")
-        magnitude_verdict = (
-            f"<span style='color:{_NEU}'>Range-bound → expect a <b>SWING inside the ±{band:,.0f} pt band</b> "
-            f"(up-then-down or down-then-up), not a trend. The mild <b>{lean} lean</b> is only a slight tilt "
-            f"and <b>max pain</b>{mp_dir} is a writer-positioning reference with <b>no measured next-day pull</b> "
-            f"— <b>different axes, not a contradiction</b>; the directional target is <b>0</b>. Trade the band "
-            f"edges; a close beyond ±{band:,.0f} pts flips to the breakout scenarios below.</span>"
-        )
-    else:
-        dir_word = "upside" if tmv > 0 else "downside"
-        magnitude_verdict = (
-            f"<span style='color:{tgt_color}'>Clears the ±{band:,.0f} pt band → "
-            f"{dir_word} {'lean' if no_edge else 'target'} of ~{abs(tmv):,.0f} pts "
-            f"(between band edge and the 1σ range)</span>"
-        )
+    magnitude_verdict = (
+        f"<span style='color:{_NEU}'>No point target is shown: on 1,060 directional calls (2022–26) the old target "
+        f"missed the next close by 87.5 bps on average, against 78.3 bps for simply assuming no change. "
+        f"Inside ±{band:,.0f} points a close means nothing (37% of all days end there).</span>"
+    )
 
     # EOD close anchor — the price every range/target/band is measured from, shown here
     # so it's readable without scrolling up to the price header.
@@ -215,17 +154,10 @@ def _expected_move_box(pred: "IndexPrediction", no_edge: bool = False) -> str:
         # Expected range
         f"<div style='min-width:160px'>"
         f"<div style='color:#888;font-size:0.72em;text-transform:uppercase;letter-spacing:0.5px'>"
-        f"Expected Range (~68%)</div>"
+        f"Expected range (held 73% of days, 2022–26)</div>"
         f"<div style='color:#fff;font-weight:700;font-size:1.0em'>"
         f"{lo:,.0f} – {hi:,.0f}</div>"
         f"<div style='color:#888;font-size:0.75em'>±{em:,.0f} pts (±{pct:.2f}%)</div>"
-        f"</div>"
-        # Directional target / lean
-        f"<div style='min-width:150px'>"
-        f"<div style='color:#888;font-size:0.72em;text-transform:uppercase;letter-spacing:0.5px'>"
-        f"{tgt_label}</div>"
-        f"<div style='font-weight:700;font-size:1.0em'>{tgt_value}</div>"
-        f"<div style='color:{sub_color};font-size:0.75em'>{tgt_sub}</div>"
         f"</div>"
         # Sideways band
         f"<div style='min-width:150px'>"
@@ -239,9 +171,8 @@ def _expected_move_box(pred: "IndexPrediction", no_edge: bool = False) -> str:
         # Tail odds — symmetric 1σ split (NOT skewed by composite: it has ~0 next-day IC,
         # so tilting these probabilities would just relabel noise). Honest reach map.
         f"<div style='margin-top:3px;font-size:0.74em;color:#999'>"
-        f"Reach odds: <b style='color:{_POS}'>~16%</b> &gt; {hi:,.0f} &nbsp;·&nbsp; "
-        f"<b style='color:#bbb'>~68%</b> inside {lo:,.0f}–{hi:,.0f} &nbsp;·&nbsp; "
-        f"<b style='color:{_NEG}'>~16%</b> &lt; {lo:,.0f}</div>"
+        f"2022–26: above <b style='color:{_POS}'>14%</b> &nbsp;·&nbsp; inside <b style='color:#bbb'>73%</b> "
+        f"&nbsp;·&nbsp; below <b style='color:{_NEG}'>13%</b> of days</div>"
         f"<div style='margin-top:3px;color:#666;font-size:0.72em'>{pred.move_basis}</div>"
         f"</div>"
     )
@@ -373,6 +304,54 @@ _HMM_COLOR    = {"Bull": "#4CAF50", "Sideways": "#FFD600", "Bear": "#EF5350", "U
 _ENT_COLOR    = {"Ordered": "#4CAF50", "Moderate": "#9E9E9E", "Chaotic": "#EF5350", "Unknown": "#9E9E9E"}
 
 
+def _sess_left(pred: IndexPrediction) -> str:
+    n = getattr(pred, "sessions_to_expiry", None)
+    if n is None:
+        return f"{pred.days_to_expiry}d"
+    return "next session" if n == 1 else f"{n} sessions"
+
+
+def _plain_words(pred: IndexPrediction, acc: dict, cov: dict) -> None:
+    """What the page knows about this index tonight, in measured sentences only."""
+    out, flags = [], []
+    if pred.range_low is not None and pred.spot_close:
+        c = (f" Written the evening before, it held {cov['cov_live']:.0f}% of {cov['n_live']} sessions."
+             if cov.get("cov_live") else "")
+        out.append(f"**Next close:** {pred.range_low:,.0f} – {pred.range_high:,.0f} (±{pred.expected_move_pts:,.0f}). "
+                   f"2022–26 replay: 73% of closes inside, 14% above, 13% below.{c}")
+    if pred.wk_range_low is not None:
+        n = getattr(pred, "sessions_to_expiry", None)
+        held = "71%" if n is not None and n <= 1 else "66–69%" if n is not None and n <= 5 else "59–63%"
+        out.append(f"**By the {pred.wk_expiry:%d %b} expiry:** {pred.wk_range_low:,.0f} – {pred.wk_range_high:,.0f}. "
+                   f"At this distance such a range held {held} of the time; since 3 Aug 2026 only 53%.")
+    if pred.mn_range_low is not None:
+        out.append(f"**By the {pred.mn_expiry:%d %b} monthly expiry:** {pred.mn_range_low:,.0f} – {pred.mn_range_high:,.0f} "
+                   "(held 63%, 55% since August).")
+    sh = acc.get("sign_hit_live")
+    rec = (f"of the calls written before the next open {sh:.0f}% were right ({acc['n_dir_live']} calls)" if sh is not None
+           else "too few calls were written in time to grade it")
+    out.append(f"**Direction:** none you can trade. The score leans {pred.direction} ({pred.composite_score:+.1f}); it mostly "
+               f"repeats today's move, and {rec}. Replay 2022–26: 52%.")
+    if pred.high and pred.low and pred.high > pred.low and pred.spot_close:
+        clr = (pred.spot_close - pred.low) / (pred.high - pred.low)
+        where = "near the high" if clr > 0.66 else "near the low" if clr < 0.33 else "mid-range"
+        out.append(f"**Tonight's gap:** closed {where} ({clr:.0%} of the day's range). "
+                   + ("Until July 2026 a close near the high was followed by a gap up 61–76% of the time (2025–26); since the "
+                      "closing auction began (3 Aug 2026) 44–54%, about the base rate — no gap lean any more (33–36 cases per index)."
+                      if clr > 0.66 else "No measured gap lean from here."))
+    if pred.note:
+        flags.append(pred.note)
+    if not getattr(pred, "opt_chain_liquid", True):
+        flags.append("thin options chain: PCR, walls and max pain are noise on this index")
+    if getattr(pred, "sessions_to_expiry", None) == 1:
+        flags.append("the next session is an expiry")
+    with st.container(border=True):
+        st.markdown(f"**In plain words** — {pred.display_name}, after the close of {pred.as_of_date:%a %d %b %Y}")
+        st.markdown("\n".join(f"- {x}" for x in out))
+        if flags:
+            st.markdown(" · ".join(f":orange[⚠ {f}]" for f in flags))
+
+
 def _render_card(pred: IndexPrediction) -> None:
     dir_emoji  = _DIR_EMOJI.get(pred.direction, "↔")
     conf_color = _CONF_COLOR.get(pred.confidence, "#78909C")
@@ -468,31 +447,29 @@ def _render_card(pred: IndexPrediction) -> None:
     st.markdown(
         f"""
         <div style="
-            background:#1e1e1e; border:1px solid {dir_color};
+            background:#1e1e1e; border:1px solid #333;
             border-radius:10px; padding:16px 18px; height:100%;
         ">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
                 <span style="font-size:1.05em;font-weight:700;color:#fff">{pred.display_name}</span>
                 <span style="
-                    background:{dir_color}22;color:{dir_color};
-                    border:1px solid {dir_color};border-radius:6px;
-                    padding:2px 10px;font-size:0.9em;font-weight:700;
-                ">{dir_emoji} {pred.direction}</span>
+                    background:#2a2a2a;color:#bbb;
+                    border:1px solid #444;border-radius:6px;
+                    padding:2px 10px;font-size:0.78em;
+                " title="Score of today's positions. It mostly repeats today's move (rank +0.81) and was right on the next day 52% of the time: a coin flip.">{dir_emoji} leans {pred.direction}</span>
             </div>
             <div style="font-size:1.4em;font-weight:700;color:#fff;margin-bottom:2px">
                 {_fmt(pred.spot_close, 0) if pred.spot_close else '—'}
             </div>
             <div style="font-size:0.9em;color:{'#69f0ae' if (pred.day_change_pct or 0)>=0 else '#ff5252'};margin-bottom:10px">
                 {'▲' if (pred.day_change_pct or 0)>=0 else '▼'} {abs(pred.day_change_pct or 0):.2f}%
-                &nbsp;|&nbsp;
-                <span style="color:{conf_color};font-size:0.85em">{pred.confidence} CONF</span>
             </div>
             <div style="margin-bottom:6px;font-size:0.8em">
                 {_meter_html(pred.composite_score, show_raw=True)}
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;font-size:0.8em;color:#aaa">
                 <div>PCR <b style="color:{'#fff' if _chain_ok else '#997a3d'}">{_fmt(pred.pcr) if pred.pcr else '—'}</b>{_pcr_thin_badge}</div>
-                <div>DTE <b style="color:#fff">{pred.days_to_expiry}d</b></div>
+                <div>Expiry <b style="color:#fff">{_sess_left(pred)}</b></div>
                 <div>Carry <b style="color:#fff">{_fmt(pred.carry_pct_ann, 1, '% ann') if pred.carry_pct_ann is not None else '—'}</b></div>
                 <div>VIX <b style="color:{vix_color}">{vix_str}{vix_trend}</b></div>
                 <div style="grid-column:1/-1" title="FII net index-futures position, POOLED across all index futures — NSE publishes no per-index split, so the same number shows on every index card with a material FII share.">FII <b style="color:#fff">{fii_emoji} {fii_str}</b>{fii_chg_str}</div>
@@ -517,7 +494,7 @@ def _render_card(pred: IndexPrediction) -> None:
 def _render_comparison(pred: IndexPrediction) -> None:
     t = pred.today
     y = pred.yesterday
-    _h("Today vs Yesterday", "Side-by-side comparison of today's key metrics vs yesterday. Use this to spot momentum shifts — e.g. PCR rising, FII net getting more short, or carry turning negative are early warning signs.")
+    _h("Today vs Yesterday", "Side-by-side comparison of today's key metrics vs yesterday. A description of what changed: none of these changes has forecast the next day in our tests.")
     if t is None:
         st.caption("No snapshot data available.")
         return
@@ -525,10 +502,10 @@ def _render_comparison(pred: IndexPrediction) -> None:
     rows = [
         ("Spot Close",    t.spot_close,   y.spot_close if y else None,   ".0f",  ""),
         ("Day Change %",  t.pct_chg,      y.pct_chg if y else None,      ".2f",  "%"),
-        ("Futures Settle",t.fut_settle,   y.fut_settle if y else None,   ".0f",  ""),
+        ("Future close",  t.fut_settle,   y.fut_settle if y else None,   ".0f",  ""),
         ("Carry % ann",   t.carry_pct_ann,y.carry_pct_ann if y else None,".2f",  "%"),
-        ("Carry Pts",     t.carry_pts,    y.carry_pts if y else None,    ".0f",  " pts"),
-        ("Futures OI",    t.fut_oi,       y.fut_oi if y else None,       ",.0f", ""),
+        ("Next − near (pts)", t.carry_pts,    y.carry_pts if y else None,    ".0f",  " pts"),
+        ("Near-month OI (shares)", t.fut_oi, y.fut_oi if y else None,  ",.0f", ""),
         ("Call OI (Near)",t.call_oi,      y.call_oi if y else None,      ",.0f", ""),
         ("Put OI (Near)", t.put_oi,       y.put_oi if y else None,       ",.0f", ""),
         ("PCR (Near)",    t.pcr,          y.pcr if y else None,          ".2f",  ""),
@@ -573,7 +550,7 @@ def _render_comparison(pred: IndexPrediction) -> None:
 
 def _render_oi_chart(pred: IndexPrediction) -> None:
     expiry_label = "Weekly" if (pred.fno_symbol == "NIFTY" and pred.monthly_expiry) else "Near-Month"
-    _h(f"OI Structure — {expiry_label} Options Chain", "Call OI (red, right) = resistance levels where sellers have written calls. Put OI (green, left) = support levels where sellers have written puts. The strike with highest combined OI is Max Pain — markets often gravitate here into expiry. Wide call wall above spot = ceiling; wide put wall below = floor.")
+    _h(f"OI Structure — {expiry_label} Options Chain", "Call OI (red, right) and put OI (green, left) per strike, in shares. Max pain = the strike at which option holders collect least at expiry; price moved toward it 48-49% of the time in the last 3 sessions. Walls tend to follow price.")
     if pred.near_expiry is None or pred.spot_close is None:
         st.caption("Options chain data not available.")
         return
@@ -763,7 +740,7 @@ def _render_key_levels(pred: IndexPrediction) -> None:
     # options chain produced no walls — the two level sources are independent.
     if not has_oi_levels and not has_price_sr:
         return
-    _h("Key Levels", "Put Wall = strong support (where put sellers will defend the market). Call Wall = strong resistance (where call sellers will suppress rallies). Max Pain = level where option writers lose the least — markets magnetically move toward this as expiry nears, especially in the last 5 trading days.")
+    _h("Key Levels", "Put wall / call wall = the strikes with the most put / call OI near the money; they tend to follow price. Max pain = where option holders collect least at expiry: no pull measured (48-49% in the last 3 sessions).")
     if not getattr(pred, "opt_chain_liquid", True):
         st.warning(
             "⚠ Thin options chain: near-expiry OI is below the engine's liquidity floor. "
@@ -851,7 +828,7 @@ def _render_key_levels(pred: IndexPrediction) -> None:
         "Max pain / round numbers / yesterday's high: mild friction (+3–5pp). "
         "And none of this is a fade signal: after a rejection the next day still drifts UP (+7 bps) — "
         "levels are for <b>placement</b> (entries, exits, short strikes), while a <b>break that CLOSES "
-        "through resistance continues 61%</b>.</div>",
+        "through resistance was followed by a rise 61% of the time, against 54% on any day (not proven)</b>.</div>",
         unsafe_allow_html=True,
     )
 
@@ -861,8 +838,8 @@ def _render_key_levels(pred: IndexPrediction) -> None:
         _h(
             "Multi-Expiry Structure (Nifty 50 — Weekly + Monthly)",
             "Nifty 50 is the only index with both weekly and monthly expiry. "
-            "This creates a two-layer OI structure: weekly gamma pins the market this week; "
-            "monthly max pain dictates where spot drifts after weekly expiry resolves.",
+            "Weekly and monthly positions side by side: "
+            "a description. Neither max pain has pulled price in our tests.",
         )
         me1, me2, me3, me4 = st.columns(4)
 
@@ -901,7 +878,7 @@ def _render_key_levels(pred: IndexPrediction) -> None:
                 f"""<div style="background:#2a2a1e;border-radius:8px;padding:12px;text-align:center">
                     <div style="color:#aaa;font-size:0.75em;font-weight:600">MONTHLY MAX PAIN</div>
                     <div style="color:{mmp_color};font-size:1.2em;font-weight:700">{mmp_str}</div>
-                    <div style="color:#555;font-size:0.7em">Post-weekly gravitational pull</div>
+                    <div style="color:#555;font-size:0.7em">no pull measured</div>
                 </div>""", unsafe_allow_html=True,
             )
         with me4:
@@ -952,8 +929,8 @@ def _weekly_range_box(pred: "IndexPrediction") -> str:
         f"<div style='color:#7fdbff;font-size:0.74em'>±{mv:,.0f} pts ({pct:.1f}%) — where price can travel until expiry</div>"
         f"<div style='color:#888;font-size:0.70em;margin-top:3px'>implied by {impl}</div>"
         + (f"<div style='color:#aaa;font-size:0.72em;margin-top:2px'>{oi_line}</div>" if oi_line else "")
-        + "<div style='color:#777;font-size:0.68em;margin-top:3px'>📊 validated: the CLOSE lands "
-          "inside by expiry ~68% (NIFTY/Bank) — but price tests OUTSIDE intraday in ~60% of weeks. "
+        + "<div style='color:#777;font-size:0.68em;margin-top:3px'>📊 2022–26 replay: the close landed "
+          "inside by expiry 66% (Nifty 66, Bank 64, Fin 67, Midcap 68), 53% since Aug 2026 — and price tests OUTSIDE intraday in ~60% of weeks. "
           "A settle-by-expiry zone, <b>not an intraday stop level</b>.</div>"
         + "</div>"
     )
@@ -988,9 +965,8 @@ def _monthly_range_box(pred: "IndexPrediction") -> str:
         f"<div style='color:#ffcc80;font-size:0.74em'>±{mv:,.0f} pts ({pct:.1f}%) — where price can travel until the monthly expiry</div>"
         f"<div style='color:#888;font-size:0.70em;margin-top:3px'>implied by {impl} (monthly chain)</div>"
         + (f"<div style='color:#aaa;font-size:0.72em;margin-top:2px'>{oi_line}</div>" if oi_line else "")
-        + "<div style='color:#777;font-size:0.68em;margin-top:3px'>📊 runs TIGHT: the close lands inside "
-          "by expiry only ~57–61% (small sample, ~13 expiries) — read as a <b>typical-move</b> band, "
-          "not a 68% band; awaiting more expiries before recalibration.</div>"
+        + "<div style='color:#777;font-size:0.68em;margin-top:3px'>📊 2022–26 replay: the close landed inside "
+          "by expiry 63% (890 days), 55% since Aug 2026 — read as a <b>typical-move</b> band.</div>"
         + "</div>"
     )
 
@@ -1058,8 +1034,8 @@ def _verdict_meter_note(pred: IndexPrediction) -> str:
         # like any other day), so a SIDEWAYS verdict here always means the score sits
         # below the directional band -- never "suppressed by the pin".
         msg = (f"{arrow} Raw multi-signal read is <b>{label} ({meter}/100)</b>, but it sits below "
-               f"the directional band. Treat it as the likely <b>break direction</b> ({lean}) if the range "
-               f"fails — not today's base case.")
+               f"the directional band. It says where today's positions lean ({lean}); on 2,246 such days the next "
+               f"close went that way 53% of the time, so it is not a break direction to trade.")
     else:
         msg = (f"{arrow} The <b>{pred.direction}</b> verdict <b>overrides</b> the raw multi-signal "
                f"score (<b>{label} {meter}/100</b>) — a mean-reversion / squeeze setup is countering "
@@ -1094,7 +1070,7 @@ def _measured_trust_box(acc: dict, display_name: str, cov: Optional[dict] = None
             note = " — band currently runs TIGHT: treat edges as soft."
         cov_line = (
             f"<div style='color:#9fb3c8;margin-top:3px'>Range band measured: next close landed "
-            f"inside the ±1σ range <b>{cov['cov_all']:.0f}%</b> of {cov['n']} days (target ~68%)"
+            f"inside the ±1σ range <b>{cov['cov_all']:.0f}%</b> of {cov['n']} days"
             f"{c90}{note}</div>"
         )
     if sh >= 56:
@@ -1196,8 +1172,7 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
     if pred.breakout_dn_start:
         t_parts.append(_seg(pred.breakout_dn_start, lo, "#3a2020",
                             "RED ZONE (down extension): price only gets here on a real downside break. "
-                            "History: next day after such a break is a coin-flip — do NOT chase the fall, "
-                            "do NOT buy the dip. Just stand aside."))
+                            "History: the next day after such a break is a coin-flip."))
     t_parts.append(_seg(lo, spot - band, "#1c3a4d",
                         "BLUE ZONE (down side): a normal red day usually ENDS somewhere in here. "
                         "Careful: unlike the up side, down-days spread out evenly — 1 in 3 blows "
@@ -1209,12 +1184,12 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
     t_parts.append(_seg(spot + band, hi, "#1c3a4d",
                         "BLUE ZONE (up side): a normal green day usually ENDS in here — most often "
                         "NEAR the blue edge (about half of up-days park just below it; option sellers "
-                        "defend that line). The blue edges hold the close ~72% of ALL days."))
+                        "defend that line). The blue edges held the close 73% of ALL days (2022-26)."))
     if pred.breakout_up_end:
         t_parts.append(_seg(hi, pred.breakout_up_end, "#1d3a26",
                             "GREEN ZONE (up extension): price only gets here on a real upside break. "
-                            "History: after a CLOSE above the green tick, the NEXT day continues up "
-                            "58-63% of the time — okay to ride it, never fade it."))
+                            "History: after a CLOSE above the green tick the next day rose 61% of the time "
+                            "against 54% on any day (150 days, t 1.0): not proven."))
     t_parts.append(_tick(spot, "#ffffff", 2))
     t_parts.append(_lbl(spot, f"<b style='color:#fff'>{spot:,.0f}</b>", above=True))
     t_parts.append(_lbl(lo, f"{lo:,.0f}", "#7fb3d1"))
@@ -1225,14 +1200,14 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
         t_parts.append(_lbl(pred.breakout_up_end, f"{pred.breakout_up_end:,.0f}", "#6bb37f"))
     if pred.breakout_up_start:
         t_parts.append(f"<div title='UPSIDE BREAK TICK: only a CLOSE above this line is a real break "
-                       f"(intraday pokes above do not count). After it: next day up 58-63% — can ride, never fade.' "
+                       f"(intraday pokes above do not count). After it: next day up 61% vs 54% on any day, not proven.' "
                        f"style='position:absolute;left:{_pos(pred.breakout_up_start):.2f}%;top:-2px;bottom:-2px;"
                        f"width:5px;background:transparent;transform:translateX(-50%);cursor:help'>"
                        f"<div style='width:1px;height:100%;margin:0 auto;background:#69f0ae'></div></div>")
         t_parts.append(_lbl(pred.breakout_up_start, f"break&gt;{pred.breakout_up_start:,.0f}", "#69f0ae", above=True))
     if pred.breakout_dn_end:
         t_parts.append(f"<div title='DOWNSIDE BREAK TICK: only a CLOSE below this line is a real break. "
-                       f"After it: next day is a coin-flip — no chase, no dip-buy, stand aside.' "
+                       f"After it: next day is a coin-flip.' "
                        f"style='position:absolute;left:{_pos(pred.breakout_dn_end):.2f}%;top:-2px;bottom:-2px;"
                        f"width:5px;background:transparent;transform:translateX(-50%);cursor:help'>"
                        f"<div style='width:1px;height:100%;margin:0 auto;background:#ff5252'></div></div>")
@@ -1252,7 +1227,7 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
     # ── WEEK bar ──────────────────────────────────────────────────────────────
     if pred.wk_range_low is not None and pred.wk_range_high is not None:
         w_parts = [_seg(pred.wk_range_low, pred.wk_range_high, "#173a4d",
-                        "WEEK ZONE: where the market SETTLES by this expiry ~68% of the time. "
+                        "WEEK ZONE: where the market settled by this expiry 66% of the time (2022-26), 53% since Aug 2026. "
                         "Warning: during the week price pokes OUTSIDE this zone in ~60% of weeks — "
                         "it is a landing zone, never an intraday stoploss level.")]
         w_parts.append(_tick(spot, "#ffffff", 2))
@@ -1265,7 +1240,7 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
     if pred.mn_range_low is not None and pred.mn_range_high is not None:
         m_parts = [_seg(pred.mn_range_low, pred.mn_range_high, "#4a3a1e",
                         "MONTH ZONE: how far price TYPICALLY travels by the monthly expiry. "
-                        "It holds only ~57-61% of the time (still a small sample) — treat it as "
+                        "It held 63% of the time (2022-26), 55% since Aug 2026 — treat it as "
                         "a typical journey, not a wall.")]
         m_parts.append(_tick(spot, "#ffffff", 2))
         m_parts.append(_lbl(pred.mn_range_low, f"{pred.mn_range_low:,.0f}", "#c9a86b"))
@@ -1274,30 +1249,12 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
         bars.append(_bar(mn_lbl, "#ffb74d", "".join(m_parts), h=14, mt=6))
 
     # ── plan lines (max 4, short) ─────────────────────────────────────────────
-    _GAP_STATS = {"NIFTY": (70, 16.0, 0.8), "BANKNIFTY": (66, 15.9, 0.9),
-                  "FINNIFTY": (66, 16.5, 0.9), "MIDCPNIFTY": (81, 27.8, 1.0)}
     plan = []
-    gs = _GAP_STATS.get(pred.fno_symbol)
-    if gs and pred.high and pred.low and (pred.high - pred.low) > 0:
-        clr = (spot - pred.low) / (pred.high - pred.low)
-        s_win, s_bps, g_typ = gs
-        if clr > 0.66:
-            gap_chip = (f"<b style='color:{_POS}'>gap-UP lean</b> — strong close; {s_win}% gapped up "
-                        f"(4 yrs, positive every year)")
-        elif clr < 0.33:
-            gap_chip = "<b style='color:#aaa'>no gap edge</b> — weak close (short side has no 4-yr edge)"
-        else:
-            gap_chip = "<b style='color:#aaa'>no gap lean</b> — mid-range close"
-        fii_tail = ""
-        _ctx = pred.market_context
-        if _ctx and _ctx.fao_date and _ctx.fii_fut_idx_net < -200_000:
-            fii_tail = " · FII deep short = mild gap-up tailwind"
-        plan.append(("🌙", f"Tonight: {gap_chip} · typical gap ±{g_typ:.1f}%{fii_tail}"))
-    plan.append(("🧭", f"Plan: grey band <b style='color:#ccc'>{spot-band:,.0f}–{spot+band:,.0f}</b> is about the "
-                       f"<b>CLOSE</b> — intraday it is crossed ~every day (not a trigger). Directional days typically "
-                       f"travel toward the blue edges, which hold ~72% of closes. Tradeable event = a <b>CLOSE beyond "
-                       f"a break tick</b> only: upside may run (58–63%) · downside = <b>stand aside</b>, coin-flip"))
-    _sh = f"{acc['sign_hit']:.0f}%" if acc else "sub-50%"
+    plan.append(("🧭", f"The grey band <b style='color:#ccc'>{spot-band:,.0f}–{spot+band:,.0f}</b> is about the <b>CLOSE</b>: "
+                       f"37% of days end inside it and it is crossed intraday almost every day. Blue held 73% of closes. "
+                       f"After a <b>close beyond a break tick</b> the next day rose 61% (up break, 150 days) and 55% (down break, "
+                       f"144 days) against 54% on any day — not different from chance, so no follow and no fade"))
+    _sh = f"{acc['sign_hit']:.0f}%" if acc else "52%"
     _mp_txt = f" (incl. max pain {pred.levels.max_pain:,.0f})" if (pred.levels and pred.levels.max_pain) else ""
     plan.append(("🎯", f"Direction: <b>none tradeable</b> (arrow measured {_sh}) — exact point levels{_mp_txt} = noise"))
     if not getattr(pred, "opt_chain_liquid", True):
@@ -1317,9 +1274,8 @@ def _market_map_box(pred: IndexPrediction, acc: dict, cov: dict) -> str:
         f"&#10;1. GREY = undecided. Crossed intraday almost every day — touching it means nothing. "
         f"Only the CLOSE matters. 1 in 3 days closes here (flat day).&#10;"
         f"&#10;2. BLUE = normal day. A directional day usually ENDS in the blue — up-days park NEAR the "
-        f"upper blue edge; the blue edges hold the close ~72% of all days.&#10;"
-        f"&#10;3. GREEN/RED ticks = the only real signals. A CLOSE past the green tick: next day continues up "
-        f"58-63% (can ride). A CLOSE past the red tick: coin-flip (stand aside).&#10;"
+        f"upper blue edge; the blue edges held the close 73% of all days.&#10;"
+        f"&#10;3. GREEN/RED ticks = where a close counts as a break. What follows is not different from any other day.&#10;"
         f"&#10;4. WEEK/MONTH bars = landing zones by expiry, not intraday stop levels.&#10;"
         f"&#10;Direction arrows, targets and max pain are NOT here because they measured as noise.' "
         f"style='display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;"
@@ -1355,6 +1311,7 @@ def _render_verdict(pred: IndexPrediction) -> None:
     # made every number appear twice and re-created the exact confusion the map
     # was built to remove; the construction detail now lives in a collapsed
     # expander instead of repeating on the open page.
+    _plain_words(pred, _acc, _cov)
     _map = _market_map_box(pred, _acc, _cov)
     if _map:
         st.markdown(_map, unsafe_allow_html=True)
@@ -1368,8 +1325,8 @@ def _render_verdict(pred: IndexPrediction) -> None:
         f"border-radius:10px;padding:12px 16px;margin-bottom:12px'>"
         f"<div style='display:flex;align-items:center;gap:12px'>"
         f"<div style='background:{dir_color};color:#000;font-weight:700;"
-        f"font-size:1.0em;padding:5px 14px;border-radius:8px'>{dir_emoji} {pred.direction}</div>"
-        f"<div style='color:{conf_color};font-weight:600;font-size:0.9em'>{_confidence_phrase(pred)}</div>"
+        f"font-size:1.0em;padding:5px 14px;border-radius:8px'>{dir_emoji} leans {pred.direction}</div>"
+        f"<div style='color:{conf_color};font-weight:600;font-size:0.9em'>score of today's positions — not a forecast</div>"
         f"<div style='margin-left:auto;font-size:0.80em;text-align:right'>"
         f"{_meter_html(pred.composite_score, show_raw=True)}"
         f"<div style='color:#666;font-size:0.85em;margin-top:2px'>"
@@ -2291,9 +2248,14 @@ def _fii_zone_cards(v: dict) -> None:
     conf_col = "#ffae00" if live_edge else "#ff5252"
 
     comps = v["components"]
-    drv = comps.iloc[comps["z"].abs().to_numpy().argmax()]
-    key_driver = "{} ({:+.2f}&sigma;, {}) - {}".format(
-        drv["component"], drv["z"], drv["lean"], drv["why"])
+    # a component with no data is NaN, and argmax returns the first NaN as the "largest"
+    _have = comps[comps["z"].notna()]
+    if len(_have):
+        drv = _have.loc[_have["z"].abs().idxmax()]
+        key_driver = "{} ({:+.2f}&sigma;, {}) - {}".format(
+            drv["component"], drv["z"], drv["lean"], drv["why"])
+    else:
+        key_driver = "no component has data for this session"
     key_risk = (
         "Live five-component composition scores {:.1f}% directionally over {} "
         "sessions - below a coin flip. The flattering blended record was earned "
@@ -3009,40 +2971,31 @@ def render(selected_date: date) -> None:
         if _cov_all:
             _c90 = f" ({_cov_all['cov_90d']:.0f}% last 90d)" if _cov_all.get("cov_90d") else ""
             _cov_txt = (f" The <b>range</b> is the trustworthy product: measured band coverage "
-                        f"<b style='color:#40c4ff'>{_cov_all['cov_all']:.0f}%</b>{_c90} vs ~68% target.")
+                        f"<b style='color:#40c4ff'>{_cov_all['cov_all']:.0f}%</b>{_c90} of closes inside.")
         st.markdown(
             f"<div style='border-left:4px solid {_col};background:rgba(255,255,255,0.03);"
             f"padding:8px 12px;margin:4px 0;border-radius:0 6px 6px 0;font-size:12.5px'>"
-            f"<b>📊 Live track record:</b> next-day directional hit-rate "
-            f"<b style='color:{_col}'>{_sh:.0f}%</b> (n={_acc['n_dir']}, since {_acc['since']}) · "
-            f"composite→return IC {_ic:+.3f} — <b>{_edge}</b>.{_cov_txt} "
+            f"<b>📊 Track record:</b> "
+            + (f"written before the next open (live): <b style='color:{_col}'>{_acc['sign_hit_live']:.0f}%</b> of "
+               f"{_acc['n_dir_live']} directional calls right. " if _acc.get("sign_hit_live") is not None else
+               "too few calls were written in time to grade. ")
+            + f"Whole log {_acc['since']} → {_acc['until']}, mostly written later by replay: {_sh:.0f}% of {_acc['n_dir']}, "
+            f"rank {_ic:+.3f} — <b>{_edge}</b>.{_cov_txt} "
             f"Treat this page as a <b>market-structure map</b> (FII positioning, OI walls, PCR, "
             f"vol regime, ranges), <b>not</b> a precise forecast. Next-day index direction is near-random; "
             f"use the verdict as one input, sized accordingly.</div>",
             unsafe_allow_html=True,
         )
 
-    st.caption(
-        "Index-F&O market-structure engine: OI-Price Matrix · PCR · OI-Premium Matrix · Max Pain · "
-        "Price Mean-Reversion · FII Institutional · FII Options Delta · FII Flow · FII 5D Cumulative · "
-        "FII OI Buildup · Pro/Client Participant · Short Squeeze · Multi-Expiry PCR · Dual Max Pain · "
-        "Gamma Wall · Hurst · HMM. Carry, FII Position-Change & Memory shown as context (no vote). "
-        "Pruned as non-index-F&O / no measured edge: VWAP · RSI · Sector Breadth · Cyclical-Defensive · "
-        "PE Valuation · VIX-vote · constituent stock OI · Entropy. Live signal count shown per card."
-    )
-
     with st.expander("📖 How to read this page", expanded=False):
         st.markdown("""
-**🗺️ Market Map (top of the Verdict tab — start here)** — the one-glance plan, built ONLY from
-products whose accuracy is measured on the live prediction log:
-- **Tomorrow** — the ~68% close zone (measured ~73%) and the ±0.4σ noise band (no edge inside it)
-- **If it breaks** — the next zone; measured: breaks mildly CONTINUE (58% follow-through), never fade a break
-- **This week / this month** — settle-by-expiry zones from the option chain (weekly ~68% validated; monthly runs tight)
-- **Direction?** — the honest line: the engine's next-day arrow has measured hit-rate at/below coin-flip,
-  max pain has no measured pull (~48%) — every exact point level is noise; the zones are the product
+**In plain words** — start here. Every number is measured: the engine was replayed on every session of
+Feb 2022 – Nov 2026 and graded against index closes.
+
+**🗺️ Market Map** — the same ranges drawn on one price axis: tomorrow, to this expiry, to the monthly expiry.
 
 **Prediction Cards (top row)** — one card per index (Nifty 50, Bank Nifty, Fin Nifty, Midcap Nifty).
-- **Direction badge** (🟢 UP / 🔴 DOWN / 🟡 SIDEWAYS) — tomorrow's expected move from the index-F&O signal engine (live signal count shown on each card)
+- **Leans UP / DOWN / SIDEWAYS** — the sign of the score below. Right on the next day 52% of the time: not a forecast.
 - **Bull/Bear Meter (0–100)** — intuitive conviction scale replacing the raw ±20 score:
   - **0–20 = STRONG BEAR** 🔴🔴 — very high bearish conviction, multiple strong signals aligned
   - **21–35 = BEAR** 🔴 — clear bearish bias, institutions positioned short
@@ -3053,23 +3006,14 @@ products whose accuracy is measured on the live prediction log:
   - **81–100 = STRONG BULL** 🟢🟢 — very high bullish conviction
   - Raw score shown in brackets for reference — 50 = neutral, each 10 points = one strong signal
 - **Expected Move forecast** (in the Verdict & Signals tab) — answers *how many points*:
-  - **Expected Range (~68%)** — the 1σ volatility band: tomorrow's close lands inside this ~68% of the time
-    (validated coverage on the live prediction_log: NIFTY ~72% / others 63–70%; a 75% target failed OOS,
-    so the band is an honest ~1σ, not 75%). Computed from realized 20-day volatility blended with India VIX
-    (forward-looking implied vol), per-index vol-calibrated. Bank Nifty / Midcap ranges are naturally wider.
-  - **Directional Target / Lean** — where the composite would skew the close. MEASURED: the point target
-    predicts tomorrow's close WORSE than assuming "no change" (skill −5.6%, p=0.001) — shown greyed as a
-    lean for context only; the range is the product, never the point.
-  - **Sideways Band** — the data-driven ± threshold (40% of the 1σ move). If the predicted move stays
-    inside this band → range-bound. Beyond it → genuine directional bias. (Replaces a fixed ±40 pts
-    with a volatility-scaled band — wider on high-VIX days, tighter on calm days.)
-  - The session before an expiry (DTE ≤ 1) the range is narrowed ×0.85 for gamma pinning (×0.70 used to
-    leave only 60-62% of Nifty / Bank Nifty closes inside it). The verdict that day follows the composite
-    like any other day — the old "toward max pain" arrow was right 40% of the time on Nifty.
-- **PCR** — Put-Call Ratio. Above 1.3 = peak fear (contrarian bullish). Below 0.70 = complacency (contrarian bearish)
-- **Carry** — annualised futures premium vs spot. Above 8% = bullish demand. Below 3% or negative = smart money cautious
+  - **Expected range** — tomorrow's close landed inside it on 73% of days (2022–26; Nifty 73, Bank 73, Fin 74, Midcap 73,
+    72–73% since the closing auction began). Realized volatility blended with India VIX.
+  - **Sideways band** — 40% of the range; 37% of days end inside it.
+  - On a mid-week expiry eve the range is narrowed ×0.85. Not across a weekend or holiday: there it cut coverage to 63%.
+- **PCR** — Put-Call Ratio of the nearest expiry, put OI ÷ call OI. It follows price; it does not lead it
+- **Carry** — next-month future over the near one, per year. No relation to the next day or week (2022–26)
 - **FII net** — Foreign Institutional net futures contracts today. Positive = net long, negative = net short
-- **S / MP / R** — Support / Max Pain / Resistance for the nearest expiry (max pain = strike with least OI writer pain)
+- **S / MP / R** — biggest put strike / max pain / biggest call strike, nearest expiry. Levels, not forecasts
 
 **Summary Bar (below cards)** — market-wide context shared across all 4 indices.
 - **India VIX** — fear gauge. Below 13 = calm market. 13–17 = normal. 17–20 = elevated caution. Above 20 = high fear / sharp moves likely
@@ -3115,7 +3059,7 @@ products whose accuracy is measured on the live prediction log:
                   f"{ctx.advancing_sectors}/{ctx.total_sectors} up",
                   help="Sector breadth: % of tracked sectors with positive price change today. Above 60% = broad rally. Below 40% = broad selloff. Mixed = rotation between sectors.")
         m3.metric("FII Fut Net", f"{ctx.fii_fut_idx_net:+,}" if ctx.fao_date else "—",
-                  help="FII net index futures position today (contracts). Positive = net long (bullish), negative = net short (hedging or bearish). Sustained large negative = institutional caution.")
+                  help="FII net index futures position today (contracts). Positive = net long (bullish), negative = net short (hedging or bearish). It is a hedge as often as a view.")
         if ctx.fii_prev_fao_date:
             _chg = ctx.fii_net_change_1d
             m4.metric("FII 1D Chg",
@@ -3131,36 +3075,10 @@ products whose accuracy is measured on the live prediction log:
                   help="VIX classification: CALM (VIX < 13), NORMAL (13–17), ELEVATED (17–20), HIGH (> 20). Regime affects signal weights — in HIGH regime, mean-reversion signals get more weight than trend signals.")
         st.divider()
 
-    # ── Weekly (5-day) mean-reversion outlook — contrarian complement ─────────
-    try:
-        from src.analytics.weekly_outlook import get_weekly_outlook, VALIDATION
-        wk = get_weekly_outlook(selected_date)
-    except Exception:
-        wk, VALIDATION = [], ""
-    if wk:
-        st.markdown("#### 📅 Weekly Outlook — 5-Day Mean-Reversion Bias")
-        st.caption(
-            "A separate, **contrarian** lens to the next-day engine: how *extended* each index is "
-            "(position in its 20-day range + RSI). The 5-day move mean-reverts — overbought fades, "
-            "oversold bounces. Validated: " + VALIDATION + "."
-        )
-        _wc = {"UP": "#00c853", "DOWN": "#ff5252", "NEUTRAL": "#9e9e9e"}
-        _wl = {"UP": "↑ Bounce likely", "DOWN": "↓ Pullback likely", "NEUTRAL": "→ Neutral"}
-        wcols = st.columns(len(wk))
-        for col, r in zip(wcols, wk):
-            c = _wc[r["weekly_bias"]]
-            col.markdown(
-                f"<div style='border-left:3px solid {c};padding:4px 10px'>"
-                f"<div style='font-size:12px;color:rgba(255,255,255,0.6)'>{r['label']}</div>"
-                f"<div style='font-size:15px;font-weight:700;color:{c}'>{_wl[r['weekly_bias']]}</div>"
-                f"<div style='font-size:10.5px;color:rgba(255,255,255,0.45)'>extension {r['extension']:.2f} "
-                f"(pctl {r['extension_pctl']:.0f}%) · RSI {r['rsi']:.0f} · range-pos {r['pos_in_range']:.0f}%</div>"
-                f"</div>", unsafe_allow_html=True,
-            )
-        _nb = [r for r in wk if r["weekly_bias"] != "NEUTRAL"]
-        if _nb:
-            st.caption(" · ".join(f"**{r['label']}**: {r['rationale']}" for r in _nb))
-        st.divider()
+    # The "Weekly Outlook — 5-day mean reversion" panel was removed on 1 Dec 2026. It said
+    # "validated"; on non-overlapping weeks of 2022-26 its rank with the next five sessions is
+    # -0.004 Nifty, -0.023 Bank, -0.039 Fin, +0.012 Midcap (|t| <= 0.6), and "overbought,
+    # pullback likely" was followed by a rise 51-62% of the time.
 
     # ── Index selector ────────────────────────────────────────────────────────
     sym_options  = [p.fno_symbol for p in preds]
@@ -3177,43 +3095,34 @@ products whose accuracy is measured on the live prediction log:
         return
 
     # ── Detail tabs ───────────────────────────────────────────────────────────
-    tab_verdict, tab_levels, tab_compare, tab_oi, tab_ctx, tab_regime = st.tabs([
-        "Verdict & Signals", "Key Levels", "Today vs Yesterday",
-        "OI Structure", "Market Context", "📐 Statistical Regime",
-    ])
+    _VIEWS = ["Verdict & Signals", "Key Levels", "Today vs Yesterday",
+              "OI Structure", "Market Context", "📐 Statistical Regime"]
+    view = st.segmented_control("View", _VIEWS, default=_VIEWS[0], key="ip_view",
+                                label_visibility="collapsed") or _VIEWS[0]
 
-    with tab_verdict:
+    if view == _VIEWS[0]:
         _render_verdict(detail)
         _render_signals(detail)
-
-    with tab_levels:
+    elif view == _VIEWS[1]:
         _render_key_levels(detail)
-        _h("Cost of Carry", "Annualised implied carry = (Futures price - Spot) / Spot / days_to_expiry * 365 * 100. At India repo rate ~6.5%, fair carry is 6-7%. Above 8% = market expects rise (bullish bias in futures). Below 3% = market expects fall or uncertainty. Negative carry = futures trading at discount = strong bearish signal from smart money.")
+        _h("Cost of Carry", "Next-month future over the near one, per year. Both close in the same minutes; future minus index does not (the index close is an auction price since 3 Aug 2026). No relation to the next day or week in 2022-26.")
         ca, cb, cc, cd = st.columns(4)
         ca.metric("Futures Price", _fmt(detail.futures_price, 0) if detail.futures_price else "—")
         cb.metric("Spot Close",    _fmt(detail.spot_close, 0)    if detail.spot_close    else "—")
-        cc.metric("Carry (pts)",   _fmt(detail.carry_pts, 0, " pts") if detail.carry_pts is not None else "—")
+        cc.metric("Next − near (pts)",   _fmt(detail.carry_pts, 0, " pts") if detail.carry_pts is not None else "—")
         cd.metric("Carry % ann",   _fmt(detail.carry_pct_ann, 1, "%") if detail.carry_pct_ann is not None else "—")
         if detail.carry_label and detail.carry_label != "No Data":
-            carry_color = (
-                "#00C853" if "Bullish"  in detail.carry_label else
-                "#FF5252" if "Bearish"  in detail.carry_label or "Backwardation" in detail.carry_label else
-                "#FFD600"
-            )
+            carry_color = "#9fb3c8"
             st.markdown(
                 f"<div style='color:{carry_color};font-weight:600;margin-top:4px'>"
-                f"Carry Signal: {detail.carry_label}</div>",
+                f"Carry against 2022–26: {detail.carry_label}</div>",
                 unsafe_allow_html=True,
             )
-
-    with tab_compare:
+    elif view == _VIEWS[2]:
         _render_comparison(detail)
-
-    with tab_oi:
+    elif view == _VIEWS[3]:
         _render_oi_chart(detail)
-
-    with tab_ctx:
+    elif view == _VIEWS[4]:
         _render_market_context(detail)
-
-    with tab_regime:
+    elif view == _VIEWS[5]:
         _render_regime_panel(detail)
