@@ -244,7 +244,7 @@ def get_index_futures_rollover(trade_date: date, symbol: str) -> pd.DataFrame:
     df = query_dataframe("""
         SELECT
             expiry_date,
-            settle_price,
+            close_price AS settle_price,   -- today's close; settle_price is YESTERDAY's
             open_interest,
             chg_in_oi,
             contracts
@@ -252,7 +252,8 @@ def get_index_futures_rollover(trade_date: date, symbol: str) -> pd.DataFrame:
         WHERE trade_date   = ?
           AND symbol       = ?
           AND instrument   = 'FUTIDX'
-          AND settle_price > 0
+          AND close_price > 0
+          AND contracts > 0                -- an untraded month carries an old price
           AND open_interest > 0
         ORDER BY expiry_date
     """, [trade_date, symbol])
@@ -266,14 +267,13 @@ def get_index_futures_rollover(trade_date: date, symbol: str) -> pd.DataFrame:
     df["expiry_type"]    = df["is_monthly"].map({True: "Monthly", False: "Weekly"})
     df["expiry_label"]   = df["expiry_date"].apply(lambda d: d.strftime("%d %b '%y"))
 
-    # Keep only monthly expiries — index futures don't have weekly contracts
-    df = df[df["is_monthly"]].reset_index(drop=True)
-    if df.empty:
-        return df
+    # Every listed index future IS monthly. The last-weekday rule dropped the near month
+    # whenever a holiday moved its expiry (23 Nov 2026).
+    df["is_monthly"], df["expiry_type"] = True, "Monthly"
 
     sorted_exp = sorted(df["expiry_date"].tolist())
     df["expiry_rank"] = df["expiry_date"].apply(
-        lambda d: classify_expiry_rank(d, sorted_exp)
+        lambda d: {0: "Near Month", 1: "Mid Month", 2: "Far Month"}.get(sorted_exp.index(d), "Far+")
     )
 
     total_oi = float(df["open_interest"].sum())

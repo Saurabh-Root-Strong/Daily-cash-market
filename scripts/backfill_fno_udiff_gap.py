@@ -31,7 +31,7 @@ for ds in MISS:
         "FinInstrmTp": "instrument", "TckrSymb": "symbol", "XpryDt": "expiry_date",
         "StrkPric": "strike_price", "OptnTp": "option_type", "OpnPric": "open_price",
         "HghPric": "high_price", "LwPric": "low_price", "ClsPric": "close_price",
-        "SttlmPric": "settle_price", "TtlTradgVol": "contracts",
+        "PrvsClsgPric": "settle_price", "TtlTradgVol": "contracts",
         "TtlTrfVal": "value_lacs", "OpnIntrst": "open_interest",
         "ChngInOpnIntrst": "chg_in_oi"})
     df = df[df["instrument"].isin(["STF", "IDF", "STO", "IDO"])].copy()

@@ -444,7 +444,8 @@ def _sector_oi_chart(df: pd.DataFrame, prefix: str) -> None:
     roll_dominant = {}
     if "roll_signal" in df.columns:
         for sec, grp in df.groupby("sector"):
-            roll_dominant[sec] = grp["roll_signal"].mode().iloc[0] if not grp.empty else "Neutral"
+            m = grp["roll_signal"].mode()           # empty when every stock is missing from the matrix
+            roll_dominant[sec] = m.iloc[0] if len(m) else "Neutral"
 
     colors = [
         _ROLL_COLOR.get(roll_dominant.get(s, "Neutral"), "#1976d2")
@@ -459,7 +460,7 @@ def _sector_oi_chart(df: pd.DataFrame, prefix: str) -> None:
         textposition="outside",
         hovertemplate=(
             "<b>%{x}</b><br>"
-            f"{exp_name} Fut OI: %{{y:.2f}}M contracts<extra></extra>"
+            f"{exp_name} Fut OI: %{{y:.2f}}M shares<extra></extra>"
         ),
     ))
     fig.update_layout(
@@ -474,7 +475,7 @@ def _sector_oi_chart(df: pd.DataFrame, prefix: str) -> None:
         height=360,
         template="plotly_dark",
         xaxis_tickangle=-35,
-        yaxis_title="Open Interest (Million contracts)",
+        yaxis_title="Open interest (million shares)",
         margin=dict(t=70, b=80),
         hovermode="x unified",
         hoverlabel=dict(bgcolor="rgba(20,20,20,0.92)", bordercolor="#555", font_size=12),

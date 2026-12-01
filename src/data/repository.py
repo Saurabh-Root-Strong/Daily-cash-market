@@ -234,6 +234,7 @@ class MarketDataRepository:
         ph = ", ".join("?" * len(dates))
         with self._cm.connect() as conn:
             self._check_fno_sanity(conn, df)     # before the DELETE -- see the gate above
+            df = self._settle_to_prev_close(conn, df)
             conn.execute(f"DELETE FROM fno_bhavcopy WHERE trade_date IN ({ph})", dates)
             conn.register("_fno_df", df)
             conn.execute("""
@@ -250,6 +251,44 @@ class MarketDataRepository:
                 FROM _fno_df
             """)
         return len(df)
+
+    @staticmethod
+    def _settle_to_prev_close(conn, df: pd.DataFrame) -> pd.DataFrame:
+        """Keep `settle_price` = the PREVIOUS session's close, whatever file it came from.
+
+        The UDiFF parser maps PrvsClsgPric; the DAT fallback's column 9 is the SAME-day
+        settlement, and two sessions (2025-10-01, 2026-11-23) were stored that way: every
+        contract's move read as 0%. A session whose settle equals its own close on nearly
+        every traded FUTURE is that case (options settle theoretically), and is rewritten from the stored previous session.
+        A contract with no row there gets NULL: unknown, not "unchanged"."""
+        need = {"trade_date", "instrument", "symbol", "expiry_date", "strike_price", "option_type",
+                "settle_price", "close_price", "contracts"}
+        if not need <= set(df.columns):
+            return df
+        out = []
+        for d, g in df.groupby("trade_date", sort=False):
+            t = g[(g["contracts"].fillna(0) > 0) & g["instrument"].str.startswith("FUT")]
+            same = float(((t["settle_price"] - t["close_price"]).abs() < 0.005).mean()) if len(t) else 0.0
+            if len(t) < 20 or same < 0.80:
+                out.append(g)
+                continue
+            day = pd.Timestamp(d).date()
+            prev = conn.execute("""
+                SELECT instrument, symbol, expiry_date, strike_price, option_type, close_price AS _pc
+                FROM fno_bhavcopy
+                WHERE trade_date = (SELECT MAX(trade_date) FROM fno_bhavcopy WHERE trade_date < ?)
+            """, [day]).df()
+            if prev.empty:
+                out.append(g)
+                continue
+            log.warning("F&O %s: settle_price is the same-day settlement on %.0f%% of traded futures "
+                        "(fallback file) -- rewritten from the previous session's close", day, same * 100)
+            key = ["instrument", "symbol", "expiry_date", "strike_price", "option_type"]
+            prev["expiry_date"] = pd.to_datetime(prev["expiry_date"]).astype("datetime64[ns]")
+            k = g[key].assign(expiry_date=pd.to_datetime(g["expiry_date"]).astype("datetime64[ns]"))
+            pc = k.merge(prev, on=key, how="left")["_pc"].to_numpy()
+            out.append(g.assign(settle_price=pc))
+        return pd.concat(out, ignore_index=True) if out else df
 
     def upsert_fpi_flows(self, df: pd.DataFrame) -> int:
         """Upsert FPI NSDL flow rows. Overwrites any existing rows for the same (trade_date, category)."""

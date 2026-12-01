@@ -411,6 +411,48 @@ def cached_index_full_structure(trade_date: date, symbol: str) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=_TTL)
+def cached_futures_universe(trade_date: date) -> dict:
+    from src.analytics.futures_board import get_futures_universe
+    return get_futures_universe(trade_date)
+
+
+@st.cache_data(ttl=_TTL, max_entries=60)
+def cached_futures_board(trade_date: date, symbol: str) -> dict:
+    from src.analytics.futures_board import get_futures_board
+    return get_futures_board(trade_date, symbol)
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_stock_futures_scan(trade_date: date) -> pd.DataFrame:
+    from src.analytics.futures_board import get_stock_futures_scan
+    return get_stock_futures_scan(trade_date)
+
+
+@st.cache_data(ttl=_TTL)
+def cached_option_universe(trade_date: date) -> dict:
+    from src.analytics.options_board import get_option_universe
+    return get_option_universe(trade_date)
+
+
+@st.cache_data(ttl=_TTL)
+def cached_option_expiry_table(trade_date: date, symbol: str, instrument: str) -> pd.DataFrame:
+    from src.analytics.options_board import get_expiry_table
+    return get_expiry_table(trade_date, symbol, instrument)
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_options_board(trade_date: date, symbol: str, expiry: date, gap: float | None) -> dict:
+    from src.analytics.options_board import get_board
+    return get_board(trade_date, symbol, expiry, gap)
+
+
+@st.cache_data(ttl=_TTL)
+def cached_stock_option_scan(trade_date: date) -> pd.DataFrame:
+    from src.analytics.options_board import get_stock_option_scan
+    return get_stock_option_scan(trade_date)
+
+
+@st.cache_data(ttl=_TTL)
 def cached_options_chain(
     trade_date: date, symbol: str, expiry_date: date, instrument: str = "OPTSTK"
 ) -> pd.DataFrame:

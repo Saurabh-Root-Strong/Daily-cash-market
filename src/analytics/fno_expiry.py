@@ -92,16 +92,13 @@ def _compute_max_pain(opts: pd.DataFrame) -> float:
     puts  = opts[opts["option_type"] == "PE"][["strike_price", "open_interest"]]
     if calls.empty or puts.empty:
         return float("nan")
-    candidates = np.unique(opts["strike_price"].values)
-    best, min_pay = candidates[0], np.inf
-    for p in candidates:
-        c_pay  = ((p - calls["strike_price"]).clip(lower=0) * calls["open_interest"]).sum()
-        pu_pay = ((puts["strike_price"] - p).clip(lower=0) * puts["open_interest"]).sum()
-        total  = c_pay + pu_pay
-        if total < min_pay:
-            min_pay = total
-            best = p
-    return float(best)
+    # every strike at once (the per-strike pandas loop took 15 s a page): rows settle, columns strike
+    k = np.unique(opts["strike_price"].to_numpy(dtype="float64"))
+    d = k[:, None]
+    ck, co = calls["strike_price"].to_numpy(dtype="float64"), calls["open_interest"].to_numpy(dtype="float64")
+    pk, po = puts["strike_price"].to_numpy(dtype="float64"), puts["open_interest"].to_numpy(dtype="float64")
+    pay = np.maximum(d - ck, 0) @ co + np.maximum(pk - d, 0) @ po
+    return float(k[pay.argmin()])
 
 
 def _opt_stats(opts: pd.DataFrame, spot: float) -> dict:
@@ -191,8 +188,9 @@ def get_stock_expiry_matrix(
         SELECT symbol, expiry_date,
                SUM(open_interest)  AS fut_oi,
                SUM(chg_in_oi)      AS chg_oi,
-               MAX(settle_price)   AS settle,
-               MAX(close_price)    AS fut_close
+               -- settle_price is the PREVIOUS close: against today's spot it is no basis.
+               -- An untraded month's close is stale, so it has no price (NULL).
+               MAX(CASE WHEN contracts > 0 THEN close_price END) AS settle
         FROM fno_bhavcopy
         WHERE trade_date  = ?
           AND instrument  = 'FUTSTK'
@@ -267,11 +265,12 @@ def get_stock_expiry_matrix(
             rec[f"{label}_exp"] = exp
 
             if not frow.empty:
-                settle = float(frow["settle"].iloc[0] or 0)
+                settle = float(frow["settle"].iloc[0]) if pd.notna(frow["settle"].iloc[0]) else None
                 rec[f"{label}_fut_oi"]    = int(frow["fut_oi"].iloc[0]  or 0)
                 rec[f"{label}_chg_oi"]    = int(frow["chg_oi"].iloc[0]  or 0)
-                rec[f"{label}_settle"]    = round(settle, 2)
-                rec[f"{label}_basis_pct"] = round((settle - spot) / spot * 100, 2) if spot > 0 else None
+                rec[f"{label}_settle"]    = round(settle, 2) if settle is not None else None
+                rec[f"{label}_basis_pct"] = (round((settle - spot) / spot * 100, 2)
+                                             if settle is not None and spot > 0 else None)
             else:
                 for k in ("fut_oi", "chg_oi", "settle", "basis_pct"):
                     rec[f"{label}_{k}"] = None
@@ -341,7 +340,7 @@ def get_index_full_structure(
         SELECT expiry_date,
                SUM(open_interest)  AS fut_oi,
                SUM(chg_in_oi)      AS fut_chg,
-               MAX(settle_price)   AS settle
+               MAX(CASE WHEN contracts > 0 THEN close_price END) AS settle
         FROM fno_bhavcopy
         WHERE trade_date  = ?
           AND symbol      = ?
@@ -398,11 +397,12 @@ def get_index_full_structure(
         if not fut.empty:
             frow = fut[fut["expiry_date"] == exp]
             if not frow.empty:
-                settle = float(frow["settle"].iloc[0] or 0)
+                settle = float(frow["settle"].iloc[0]) if pd.notna(frow["settle"].iloc[0]) else None
                 rec["fut_oi"]        = int(frow["fut_oi"].iloc[0] or 0)
                 rec["fut_chg_oi"]    = int(frow["fut_chg"].iloc[0] or 0)
-                rec["fut_settle"]    = round(settle, 2)
-                rec["fut_basis_pct"] = round((settle - spot) / spot * 100, 2) if spot > 0 else None
+                rec["fut_settle"]    = round(settle, 2) if settle is not None else None
+                rec["fut_basis_pct"] = (round((settle - spot) / spot * 100, 2)
+                                        if settle is not None and spot > 0 else None)
             else:
                 rec.update({"fut_oi": 0, "fut_chg_oi": 0, "fut_settle": None, "fut_basis_pct": None})
         else:
@@ -515,10 +515,11 @@ def get_index_options_chain(
     # Spot from near-month futures settle (nearest expiry >= trade_date)
     spot_df = query_dataframe(
         """
-        SELECT settle_price AS spot
+        -- close_price, not settle_price: settle_price holds the PREVIOUS session's close
+        SELECT close_price AS spot
         FROM fno_bhavcopy
         WHERE trade_date = ? AND symbol = ? AND instrument = 'FUTIDX'
-          AND expiry_date >= ? AND settle_price > 0
+          AND expiry_date >= ? AND close_price > 0 AND contracts > 0
         ORDER BY expiry_date ASC LIMIT 1
         """,
         [trade_date, symbol, trade_date],

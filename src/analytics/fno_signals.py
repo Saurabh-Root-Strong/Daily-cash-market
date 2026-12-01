@@ -66,16 +66,13 @@ def _compute_max_pain(grp: pd.DataFrame) -> float:
     puts  = grp[grp["option_type"] == "PE"][["strike_price", "open_interest"]]
     if calls.empty or puts.empty:
         return float("nan")
-    candidates = np.unique(grp["strike_price"].values)
-    best, min_pay = candidates[0], np.inf
-    for p in candidates:
-        pay = (
-            ((p - calls["strike_price"]).clip(lower=0) * calls["open_interest"]).sum()
-            + ((puts["strike_price"] - p).clip(lower=0) * puts["open_interest"]).sum()
-        )
-        if pay < min_pay:
-            min_pay, best = pay, p
-    return float(best)
+    # every strike at once (the per-strike pandas loop took 15 s a page): rows settle, columns strike
+    k = np.unique(grp["strike_price"].to_numpy(dtype="float64"))
+    d = k[:, None]
+    ck, co = calls["strike_price"].to_numpy(dtype="float64"), calls["open_interest"].to_numpy(dtype="float64")
+    pk, po = puts["strike_price"].to_numpy(dtype="float64"), puts["open_interest"].to_numpy(dtype="float64")
+    pay = np.maximum(d - ck, 0) @ co + np.maximum(pk - d, 0) @ po
+    return float(k[pay.argmin()])
 
 
 def _oi_matrix(price_chg: float, oi_chg_pct: float) -> tuple[str, float]:
@@ -197,13 +194,40 @@ def get_fno_composite_signals(
                 FROM fno_bhavcopy
                 WHERE trade_date  = ?
                   AND instrument  = 'FUTSTK'
-                  AND expiry_date >= ?
+                  -- strictly after today: on expiry day the front contract is settled, and
+                  -- its vanishing OI would score every stock as unwinding
+                  AND expiry_date > ?
             )
+        ),
+        prev_day AS (
+            SELECT MAX(trade_date) AS d FROM fno_bhavcopy
+            WHERE trade_date < ? AND instrument = 'FUTSTK'
+        ),
+        prev_rows AS (
+            SELECT symbol, expiry_date, close_price, contracts, open_interest
+            FROM fno_bhavcopy
+            WHERE trade_date = (SELECT d FROM prev_day) AND instrument = 'FUTSTK'
+        ),
+        all_months AS (   -- every month still alive tonight, on BOTH days: a roll nets to zero
+            SELECT f.symbol, SUM(f.open_interest) AS tot_oi,
+                   CASE WHEN SUM(p.open_interest) > 0 THEN SUM(p.open_interest) END AS tot_prev
+            FROM fno_bhavcopy f
+            LEFT JOIN prev_rows p ON p.symbol = f.symbol AND p.expiry_date = f.expiry_date
+            WHERE f.trade_date = ? AND f.instrument = 'FUTSTK' AND f.expiry_date > ?
+            GROUP BY f.symbol
+        ),
+        expiring AS (   -- positions that left with a contract expiring today
+            SELECT symbol, SUM(open_interest) AS exp_prev FROM prev_rows
+            WHERE expiry_date = ? GROUP BY symbol
         ),
         near_data AS (
             SELECT f.symbol,
                    f.close_price   AS fut_close,
-                   f.settle_price,
+                   -- yesterday's own stored close, only when the contract traded both days.
+                   -- fno_bhavcopy.settle_price is NOT read: same-day settlement before
+                   -- 2024-07-24 and on 2025-10-01 / 2026-11-23 (every move read as 0%).
+                   CASE WHEN f.contracts > 0 AND pr.contracts > 0 THEN pr.close_price END
+                                   AS settle_price,
                    f.open_interest AS fut_oi,
                    f.chg_in_oi,
                    f.value_lacs,
@@ -212,6 +236,7 @@ def get_fno_composite_signals(
             JOIN per_sym_exp p ON f.symbol = p.symbol
                                AND f.expiry_date = p.expiry_date
                                AND p.rn = 1
+            LEFT JOIN prev_rows pr ON pr.symbol = f.symbol AND pr.expiry_date = f.expiry_date
             WHERE f.trade_date = ?
               AND f.instrument = 'FUTSTK'
               AND f.open_interest >= ?
@@ -227,12 +252,18 @@ def get_fno_composite_signals(
             WHERE f.trade_date = ?
               AND f.instrument = 'FUTSTK'
         )
-        SELECT nd.*, nx.next_oi, nx.next_chg_oi
+        SELECT nd.*, nx.next_oi, nx.next_chg_oi, am.tot_oi, am.tot_prev,
+               COALESCE(ex.exp_prev, 0) AS exp_prev
         FROM   near_data nd
+        LEFT JOIN all_months am ON am.symbol = nd.symbol
+        LEFT JOIN expiring   ex ON ex.symbol = nd.symbol
         LEFT JOIN next_data nx ON nd.symbol = nx.symbol
         """,
         [
             trade_date, trade_date,  # per_sym_exp
+            trade_date,              # prev_day
+            trade_date, trade_date,  # all_months
+            trade_date,              # expiring
             trade_date, min_fut_oi,  # near_data
             trade_date,              # next_data
         ],
@@ -247,7 +278,7 @@ def get_fno_composite_signals(
         WITH near AS (
             SELECT MIN(expiry_date) AS exp
             FROM fno_bhavcopy
-            WHERE trade_date = ? AND instrument = 'OPTSTK'
+            WHERE trade_date = ? AND instrument = 'OPTSTK' AND expiry_date > ?
         )
         SELECT f.symbol, f.strike_price, f.option_type, f.open_interest
         FROM fno_bhavcopy f, near n
@@ -256,7 +287,7 @@ def get_fno_composite_signals(
           AND f.expiry_date = n.exp
           AND f.open_interest > 0
         """,
-        [trade_date, trade_date],
+        [trade_date, trade_date, trade_date],
     )
 
     # ── 3. Spot prices from cash market ────────────────────────────────────────
@@ -290,7 +321,10 @@ def get_fno_composite_signals(
                 mp_map[sym] = _compute_max_pain(grp)
 
     # ── 6. Build master frame ──────────────────────────────────────────────────
+    cash_df = cash_df.drop_duplicates("symbol")       # EQ + BE rows doubled a stock
     df = fut_df.merge(cash_df, on="symbol", how="inner")
+    if df.empty:                          # F&O file in, cash file not yet (nightly update half done)
+        return pd.DataFrame()
     df = df.merge(sec_df, on="symbol", how="left")
 
     df["stock_pcr"] = df["symbol"].map(pcr_map)
@@ -303,11 +337,17 @@ def get_fno_composite_signals(
     spot = df["spot_price"].replace(0, np.nan)
 
     df["price_chg_pct"] = ((df["fut_close"] - sp) / sp * 100).round(3)
+    # over 25% is a split / bonus / demerger, not a fall: unknown, never "Short Buildup"
+    df["price_chg_pct"] = df["price_chg_pct"].where(df["price_chg_pct"].abs() <= 25)
     df["coc_pct"]       = ((df["fut_close"] - spot) / spot * 100).round(3)
 
-    # OI change %: chg_in_oi / previous_OI
+    # Near contract alone: only the rollover factor wants it
     prev_oi = (df["fut_oi"] - df["chg_in_oi"]).replace(0, np.nan)
-    df["oi_chg_pct"] = (df["chg_in_oi"] / prev_oi * 100).round(2)
+    df["near_oi_chg_pct"] = (df["chg_in_oi"] / prev_oi * 100).round(2)
+    # OI change % = all live months together. On the near month alone the monthly roll reads
+    # as unwinding before expiry and as a surge after it. Unknown on expiry day: positions
+    # both settle and roll that day, and the two cannot be told apart.
+    df["oi_chg_pct"] = ((df["tot_oi"] / df["tot_prev"] - 1) * 100).where(df["exp_prev"] == 0).round(2)
 
     # Days to expiry (from expiry_date column added in query)
     if "expiry_date" in df.columns:
@@ -366,7 +406,7 @@ def get_fno_composite_signals(
     # --- Factor 4: Rollover Signal (15%) ---
     df["score_roll"] = df.apply(
         lambda r: _rollover_score(
-            float(r["oi_chg_pct"])   if pd.notna(r["oi_chg_pct"])  else 0.0,
+            float(r["near_oi_chg_pct"]) if pd.notna(r["near_oi_chg_pct"]) else 0.0,
             float(r["next_oi"])      if pd.notna(r.get("next_oi")) else None,
             float(r["next_chg_oi"])  if pd.notna(r.get("next_chg_oi")) else None,
             float(r["price_chg_pct"]) if pd.notna(r["price_chg_pct"]) else 0.0,
@@ -406,6 +446,7 @@ def get_fno_composite_signals(
 
     # ── 10. Signal label ───────────────────────────────────────────────────────
     def _label(s: float) -> str:
+        if pd.isna(s): return "HOLD"          # every comparison with NaN fails: it fell to STRONG SELL
         if s >= 1.2:   return "STRONG BUY"
         if s >= 0.5:   return "BUY"
         if s > -0.5:   return "HOLD"

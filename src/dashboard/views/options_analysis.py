@@ -1,178 +1,850 @@
 """
-Options Analysis — index options chain, PCR intelligence, stock options.
+Options Analysis — who did what at every strike, one column per session.
 
-  Tab 1 — Index Options  : Options chain · Max Pain · Options Intelligence
-  Tab 2 — Stock Options  : Top stocks by options OI · PCR distribution
-  Tab 3 — Expiry & Chain : Stock matrix · Chain lookup
+Laid out like Equity_Intra_BTST's Index F&O Management page (buckets, CALLS / PUTS grids, tug
+of war, unusual moves, per-strike panels), from the official end-of-day bhavcopy.
+
+  Index options  one index, one expiry
+  Stock options  the same page for one F&O stock
+  All stocks     every F&O stock on one row; click one to open it
+  Expiries       every expiry of an index, and the stock futures roll matrix
+
+All numbers come from src/analytics/options_board.py; this file only draws.
 """
 from __future__ import annotations
 
 from datetime import date
 
+import altair as alt
+import numpy as np
+import pandas as pd
 import streamlit as st
 
-from src.dashboard.cache.queries import cached_fno_dates_available, cached_fno_summary
+from src.analytics import options_board as ob
+from src.dashboard.cache.queries import (
+    cached_fno_dates_available, cached_option_universe, cached_options_board,
+    cached_option_expiry_table, cached_stock_option_scan,
+)
+
+_NAMES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty",
+          "MIDCPNIFTY": "Midcap Select", "NIFTYNXT50": "Nifty Next 50",
+          "NIFTYFPI": "Nifty India FPI 150"}
+_VIEWS = ["Index options", "Stock options", "All stocks", "Expiries"]
+_UP, _DN, _FLAT = "#1f9d55", "#d64545", "#3a3f47"
+_CE, _PE = "#ef6c57", "#2bb673"
+_EFFECT = ["helps it UP", "pushes it DOWN", "no clear effect"]
+_WHO = {"Buyers in": "#2e86de", "Buyers out": "#9cc8f0",
+        "Writers in": "#e67e22", "Writers out": "#f5c89a"}
+_Y_W = 92                      # one label gutter on every chart, so the columns line up
+_ALERT_SHOW = 6
 
 
+# ── small helpers ───────────────────────────────────────────────────────────────────────
+def _k(v) -> str:
+    return "—" if v is None or not np.isfinite(v) else f"{v:,.10g}"
+
+
+def _n(v, fmt: str = ",.0f", dash: str = "—") -> str:
+    return dash if v is None or not np.isfinite(v) else format(v, fmt)
+
+
+def _short(v) -> str:
+    a = abs(v)
+    return f"{a / 1e5:.1f}L" if a >= 1e5 else f"{a / 1e3:.0f}k" if a >= 1e3 else f"{a:.0f}"
+
+
+def _name(symbol: str) -> str:
+    return _NAMES.get(symbol, symbol)
+
+
+def _left(n: int, known: bool = True) -> str:
+    if n == 0:
+        return "expires today"
+    return f"{'' if known else '~'}{n} session{'' if n == 1 else 's'} left"
+
+
+def _exp_label(r) -> str:
+    return f"{r['expiry']:%d %b %Y} · {r['kind']} · {_left(int(r['left']), bool(r['left_known']))}"
+
+
+def _who(side: str, state) -> str:
+    w = ob.STATE_WORD.get(state, "?")
+    s = "call" if side == "CE" else "put"
+    if w == "·":
+        return f"{s} OI hardly changed"
+    return f"{s} {w.lower()}" if w not in ("·", "?") else f"{s} OI moved, side unclear"
+
+
+def _effect(lean: int) -> str:
+    return "🟢 helps it UP" if lean > 0 else "🔴 pushes it DOWN" if lean < 0 else "⚪ no clear effect"
+
+
+# ── entry ───────────────────────────────────────────────────────────────────────────────
 def render(selected_date: date) -> None:
+    from src.data.connection import is_lock_error
+    try:
+        _page(selected_date)
+    except Exception as exc:                                           # noqa: BLE001
+        if not is_lock_error(exc):
+            raise
+        st.warning("The nightly update is writing to the database. This page works again when "
+                   "it finishes, usually within a few minutes.")
+        if st.button("Try again", key="oa_retry"):
+            st.rerun()
+
+
+def _page(selected_date: date) -> None:
     st.subheader("📊 Options Analysis")
-
-    fno_dates = cached_fno_dates_available()
-    if not fno_dates:
-        st.warning(
-            "No F&O Bhavcopy data loaded yet.  Run:\n"
-            "```\npython -m src.cli backfill-fno\n```"
-        )
+    dates = cached_fno_dates_available()
+    if not dates:
+        st.warning("No F&O bhavcopy loaded yet. Run `python -m src.cli backfill-fno`.")
         return
+    # opens on the sidebar's date; a session whose F&O file has not landed falls back
+    start = next((i for i, d in enumerate(dates) if d <= selected_date), 0)
+    c1, c2 = st.columns([1, 2.4], vertical_alignment="bottom")
+    day = c1.selectbox("Session", dates, index=start, key=f"oa_date_{selected_date}",
+                       format_func=lambda d: d.strftime("%d %b %Y (%a)"),
+                       help="Follows the sidebar's date; change it here to look further back.")
+    view = c2.segmented_control("View", _VIEWS, default=_VIEWS[0], key="oa_view",
+                                label_visibility="collapsed") or _VIEWS[0]
+    if dates[start] != selected_date:
+        st.caption(f"⚠️ No F&O file for {selected_date:%d %b %Y} — showing {dates[start]:%d %b %Y}.")
+    # Streamlit forgets a widget the moment a view does not draw it: coming back from All stocks
+    # would reset the symbol, expiry and gap. Re-assigning keeps them for the session.
+    for k in list(st.session_state):
+        if str(k).startswith(('oa_index', 'oa_stock', 'oa_exp_', 'oa_gap_',)) \
+                and k != "oa_exp_idx":
+            st.session_state[k] = st.session_state[k]
+    uni = cached_option_universe(day)
+    if view == "All stocks":
+        _scan(day)
+    elif view == "Expiries":
+        _expiries(day, uni)
+    else:
+        stock = view == "Stock options"
+        opts = uni["stock" if stock else "index"]
+        if not opts:
+            st.info(f"No {'stock' if stock else 'index'} options for {day:%d %b %Y}.")
+            return
+        key = "oa_stock" if stock else "oa_index"
+        if st.session_state.get(key) not in opts:
+            st.session_state[key] = "RELIANCE" if stock and "RELIANCE" in opts else opts[0]
+        a, b, c = st.columns([1.2, 1.8, 1.4], vertical_alignment="bottom")
+        symbol = a.selectbox("Stock" if stock else "Index", opts, key=key,
+                             format_func=lambda s: s if stock else _name(s))
+        _board_page(day, symbol, "OPTSTK" if stock else "OPTIDX", b, c)
 
-    fno_date = st.selectbox(
-        "F&O Date",
-        options=fno_dates,
-        index=0,
-        format_func=lambda d: d.strftime("%d %b %Y (%a)"),
-        key="opts_date_select",
-    )
 
-    stats = cached_fno_summary(fno_date)
-    if not stats:
-        st.info(f"No F&O data available for {fno_date.strftime('%d %b %Y')}.")
+# ── expiry picker (two of them, kept in step) ───────────────────────────────────────────
+def _sync(src: str, dst: str) -> None:
+    st.session_state[dst] = st.session_state[src]
+
+
+def _expiry_pick(box, et: pd.DataFrame, key: str, twin: str, label: str):
+    labels = {r["expiry"]: _exp_label(r) for _, r in et.iterrows()}
+    opts = list(labels)
+    if st.session_state.get(key) not in opts:
+        # an expiring contract is settled, so the next one is the one to read
+        st.session_state[key] = next((e for e, n in zip(et["expiry"], et["left"]) if n > 0), opts[0])
+    return box.selectbox(label, opts, key=key, format_func=lambda e: labels.get(e, str(e)),
+                         on_change=_sync, args=(key, twin))
+
+
+# ── the board ───────────────────────────────────────────────────────────────────────────
+def _board_page(day: date, symbol: str, inst: str, c_exp, c_gap) -> None:
+    et = cached_option_expiry_table(day, symbol, inst)
+    if et.empty:
+        st.info(f"{_name(symbol)} has no open options on {day:%d %b %Y}.")
         return
-
-    _render_options_kpi(stats)
-    st.divider()
-
-    tab_idx, tab_stk, tab_exp = st.tabs([
-        "📈 Index Options",
-        "🏭 Stock Options",
-        "🔬 Expiry & Chain",
-    ])
-
-    with tab_idx:
-        _render_index_options_tab(fno_date)
-
-    with tab_stk:
-        _render_stock_options_tab(fno_date)
-
-    with tab_exp:
-        _render_expiry_chain_tab(fno_date)
-
-
-# ── KPI bar — options columns only ────────────────────────────────────────────
-
-def _render_options_kpi(stats: dict) -> None:
-    from src.dashboard.views.fno_activity import _fmt_cr, _fmt_pcr, _pcr_label
-    cols = st.columns(4)
-    kpis = [
-        ("Call OI",      _fmt_cr(stats.get("call_oi", 0) / 1_000), "Contracts (K)"),
-        ("Put OI",       _fmt_cr(stats.get("put_oi",  0) / 1_000), "Contracts (K)"),
-        ("Overall PCR",  _fmt_pcr(stats.get("overall_pcr")),        _pcr_label(stats.get("overall_pcr"))),
-        ("Total OI",     _fmt_cr(stats.get("total_oi", 0) / 1_000), "Thousands of contracts"),
-    ]
-    for col, (label, value, delta) in zip(cols, kpis):
-        col.metric(label, value, delta if delta else None)
-
-
-# ── Tab 1: Index Options ───────────────────────────────────────────────────────
-
-def _render_index_options_tab(fno_date: date) -> None:
-    from src.dashboard.cache.queries import (
-        cached_fno_index_symbols,
-        cached_fno_index_expiry_oi,
-    )
-    from src.dashboard.views.fno_activity import (
-        _render_index_expiry_cards,
-        _render_index_options_panel,
-    )
-
-    index_symbols = cached_fno_index_symbols(fno_date)
-    if not index_symbols:
-        st.info("No index F&O data for this date.")
+    key, twin = f"oa_exp_{symbol}", f"oa_exp2_{symbol}"
+    exp = _expiry_pick(c_exp, et, key, twin, "Expiry (changes the whole page)")
+    probe = cached_options_board(day, symbol, exp, None)
+    if not probe:
+        st.info("No open positions in this expiry on this session.")
         return
-
-    _priority = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
-    sorted_symbols = sorted(
-        index_symbols,
-        key=lambda s: (_priority.index(s) if s in _priority else 999),
-    )
-
-    selected_idx = st.selectbox(
-        "Select Index",
-        options=sorted_symbols,
-        key="opts_index_select",
-    )
-
-    df = cached_fno_index_expiry_oi(fno_date, selected_idx)
-    if df.empty:
-        st.info(f"No expiry data for {selected_idx} on this date.")
+    gaps = [None] + list(probe["gaps"])
+    gkey = f"oa_gap_{symbol}"
+    if st.session_state.get(gkey) not in gaps:
+        st.session_state[gkey] = None
+    gap = c_gap.selectbox(
+        "Strike gap", gaps, key=gkey,
+        format_func=lambda g: f"auto ({_k(probe['auto_gap'])})" if g is None else f"{_k(g)} points",
+        help="Auto = the narrowest gap whose 8 strikes either side reach the move the straddle "
+             "prices. Round strikes hold most of the open interest.")
+    b = probe if gap is None else cached_options_board(day, symbol, exp, float(gap))
+    s = ob.apply_states(b["chain"])
+    h = ob.headline(b, s)
+    _headline(b, h)
+    _plain_words(b, h, s)
+    if len(b["ladder"]) < 2:
+        st.info("Too few strikes are open in this expiry to draw a ladder.")
         return
+    pick, clicked, bmap = _buckets(b, s)
+    _drill(b, h, pick, clicked, bmap, et, key, twin)
+    _profile(b, s)
+    _trend(b)
 
-    _render_index_expiry_cards(df, selected_idx)
-    st.markdown("---")
-    _render_index_options_panel(fno_date, selected_idx, df)
+
+def _headline(b: dict, h: dict) -> None:
+    ref = f"vs the previous close {_n(h['prev'], ',.2f')}" if np.isfinite(h["prev"]) else None
+    chg = h["spot"] - h["prev"]
+    with st.container(horizontal=True):
+        st.metric(_name(b["symbol"]), _n(h["spot"], ",.2f"),
+                  f"{chg:+,.2f} ({chg / h['prev'] * 100:+.2f}%)" if np.isfinite(chg) else None,
+                  help={"index": f"Official close, {ref}.",
+                        "options": "No close stored: the level the options price.",
+                        "mismatch": "Stored close and the options disagree by more than 6%: the "
+                                    "level the options price is shown."}[h["src"]])
+        st.metric("Expected move by expiry", f"±{_n(h['move'])}" if np.isfinite(h["move"]) else "—",
+                  f"±{h['move_pct']:.2f}%" if np.isfinite(h["move_pct"]) else None,
+                  delta_color="off", delta_arrow="off",
+                  help="Price of the at-the-money call + put (the straddle), around the level "
+                       "the options themselves price.")
+        for nm, w, tip in (
+                ("Put wall", h["put_wall"], "Strike at or below the level with the most put OI on the ladder."),
+                ("Call wall", h["call_wall"], "Strike at or above the level with the most call OI on the ladder.")):
+            st.metric(nm, _k(w["K"]) if w else "—",
+                      f"{w['d_oi']:+,.0f} today" if w and np.isfinite(w["d_oi"]) else None,
+                      delta_color="off", help=tip + " Walls tend to follow price; they are not "
+                                                    "proven support or resistance.")
+        st.metric("PCR", _n(h["pcr"], ".2f"),
+                  f"{h['pcr'] - h['pcr_prev']:+.2f}" if np.isfinite(h["pcr"] - h["pcr_prev"]) else None,
+                  delta_color="off",
+                  help="Put-Call Ratio: put OI ÷ call OI, every strike of this expiry. It rises "
+                       "when the index rises; it does not lead it.")
+        st.metric("ATM IV", f"{h['iv']:.1f}%" if np.isfinite(h["iv"]) else "—",
+                  f"{h['iv'] - h['iv_prev']:+.1f} pts" if np.isfinite(h["iv"] - h["iv_prev"]) else None,
+                  delta_color="off",
+                  help="Implied volatility at the money, computed here (Black-76 on the options' "
+                       "own forward, trading-day clock). Not computed on expiry day.")
+        st.metric("Max pain", _k(h["max_pain"]),
+                  help="Strike where option holders collect least at expiry.")
 
 
-# ── Tab 2: Stock Options ───────────────────────────────────────────────────────
+def _plain_words(b: dict, h: dict, s: pd.DataFrame) -> None:
+    nm, left = _name(b["symbol"]), h["left"]
+    out = []
+    if np.isfinite(h["move"]) and left > 0:
+        t = (f"**Range priced to {b['expiry']:%d %b}:** {_k(round(h['lo']))} – {_k(round(h['hi']))}.")
+        if b["symbol"] in ("NIFTY", "BANKNIFTY") and left <= 4:
+            t += (" Expiry landed inside this range about **61%** of the time (Jan 2022 – Nov 2026); "
+                  "80% needs roughly 1.5× the width.")
+        out.append(t)
+    gap = h["F"] - h["spot"]
+    if np.isfinite(gap) and left <= 5 and abs(gap) > 0.001 * h["spot"] and h["src"] == "index":
+        out.append(f"**Options price {nm} at {_n(h['F'], ',.0f' if h['F'] >= 1000 else ',.2f')}**, "
+                   f"{gap / h['spot'] * 100:+.2f}% from the official close: the two are struck at different moments"
+                   + (" (since 3 Aug 2026 the close is an auction price)." if b["day"] >= date(2026, 8, 3) else "."))
+    tot = h["bull"] + h["bear"]
+    if tot > 0:
+        sh = h["bull"] / tot
+        side = ("🟢 mostly bullish positions" if sh >= 0.6 else "🔴 mostly bearish positions"
+                if sh <= 0.4 else "⚪ both sides about equal")
+        out.append(f"**Who was active** (17-strike ladder): {side} — {h['bull']:,.0f} contracts "
+                   f"helping it up, {h['bear']:,.0f} pushing it down. Calls "
+                   f"{_n(h['d_call'], '+,.0f')}, puts {_n(h['d_put'], '+,.0f')} across the whole expiry.")
+    cw, pw = h["call_wall"], h["put_wall"]
+    if cw and pw:
+        out.append(
+            f"**Heaviest strikes:** puts at **{_k(pw['K'])}** ({(h['spot'] - pw['K']) / h['spot'] * 100:.1f}% "
+            f"below; today {_who('PE', pw['state'])}), calls at **{_k(cw['K'])}** "
+            f"({(cw['K'] - h['spot']) / h['spot'] * 100:.1f}% above; today {_who('CE', cw['state'])}).")
+    if np.isfinite(h["max_pain"]) and 0 < left <= 3 and b["symbol"] in ("NIFTY", "BANKNIFTY"):
+        out.append(f"**Max pain {_k(h['max_pain'])}** is {abs(h['max_pain'] - h['spot']) / h['spot'] * 100:.1f}% "
+                   f"{'above' if h['max_pain'] > h['spot'] else 'below'}. In the last 3 sessions "
+                   "expiry moved toward it only 48-49% of the time: a coin flip, not a magnet.")
+    flags = []
+    if left == 0:
+        flags.append("expiry day of this contract: positions are being settled, so every "
+                     "reading here is mostly closing, not a view")
+    d = s[(s["trade_date"] == pd.Timestamp(b["day"])) & s["K"].isin(b["ladder"])]
+    if d["vol"].sum() < (5000 if b["inst"] == "OPTIDX" else 500):
+        flags.append(f"thin contract: only {d['vol'].sum():,.0f} contracts traded on the ladder, "
+                     "so premiums (and the colours built on them) are unreliable")
+    if tot > 0 and h["unclear"] > 0.25 * (tot + h["unclear"]):
+        flags.append(f"{h['unclear']:,.0f} contracts moved at strikes that did not trade on both "
+                     "days: buyer or writer cannot be told")
+    if b["adjusted"]:
+        flags.append(f"split / bonus / demerger / rights on {b['adjusted']:%d %b}: earlier sessions used other strikes "
+                     "and are left out; unusual moves are not judged")
+    if b.get("off_money"):
+        flags.append(f"no open strike near the money: the ladder's centre {_k(b['center'])} is "
+                     f"{abs(b['center'] / h['spot'] - 1):.1%} away, so 'Best' here is not at the money")
+    if b["missing"]:
+        flags.append("no F&O file for " + ", ".join(f"{x:%d %b}" for x in b["missing"][-3:]))
+    if not b["lot"]:
+        flags.append("lot size could not be read: OI is in shares")
+    if h["src"] == "mismatch":
+        flags.append("the stored close belongs to another price series; the options' own level is used")
+    if np.isfinite(h["share"]) and h["share"] < 0.35:
+        flags.append(f"the ladder holds {h['share']:.0%} of this expiry's OI")
+    with st.container(border=True):
+        st.markdown(f"**In plain words** — {nm}, {b['expiry']:%d %b %Y} {b['kind']} contract, "
+                    f"after the close of {b['day']:%a %d %b}"
+                    + (f" · lot {b['lot']:,}" if b["lot"] else ""))
+        st.markdown("\n".join(f"- {x}" for x in out) or "- Nothing traded enough to say anything.")
+        if flags:
+            st.markdown(" · ".join(f":orange[⚠ {f}]" for f in flags))
+        st.caption("Description of positions, not a forecast. OI is in contracts (lots). A buyer "
+                   "and a writer stand on both sides of every contract: the words say which side "
+                   "the price suggests was the keener one.")
 
-def _render_stock_options_tab(fno_date: date) -> None:
-    from src.dashboard.cache.queries import cached_fno_stock_leaders
-    from src.dashboard.views.fno_activity import (
-        _render_stock_table,
-        _stock_oi_chart,
-        _stock_pcr_chart,
-    )
 
-    df = cached_fno_stock_leaders(fno_date, top_n=30)
-    if df.empty:
-        st.info("No stock F&O data for this date.")
+# ── buckets ─────────────────────────────────────────────────────────────────────────────
+def _buckets(b: dict, s: pd.DataFrame) -> tuple:
+    day = s[s["trade_date"] == pd.Timestamp(b["day"])]
+    bmap = ob.bucket_map(b["ladder"], b["center"])
+    bt = ob.bucket_table(day, bmap, b["center"])
+    st.markdown("#### Strike buckets — Best / Better / Good")
+    st.caption(f"By distance from the money, centred on **{_k(b['center'])}** (the open strike nearest "
+               "the close): **Best** = centre ± 3 strikes, **Better** = the next 2 either side, "
+               "**Good** = the outer 3. Click a row to open that bucket below.")
+    cc = st.column_config
+    whole, chg = "%,.0f", "%+,.0f"
+    cfg = {c: cc.NumberColumn(c, format=whole, help="Contracts, every strike of the bucket.")
+           for c in ("Call OI", "Put OI", "Call volume", "Put volume")}
+    cfg |= {c: cc.NumberColumn(c, format=chg, help="Contracts added (+) or cut (−) since yesterday's close.")
+            for c in ("Call OI change", "Put OI change")}
+    cfg["Calls − puts"] = cc.NumberColumn("Calls − puts", format=chg,
+                                          help="Call OI change minus put OI change.")
+    cfg |= {c: cc.NumberColumn(c, format="%.2f", help="Put OI ÷ call OI in this bucket.")
+            for c in ("PCR", "PCR yesterday")}
+    cfg["Today"] = cc.TextColumn("Today", help="Which side added more contracts (within 10% = "
+                                 "balanced). Put side heavier is usually read as support; it "
+                                 "mirrors the move rather than leading it.")
+    ev = st.dataframe(bt, column_config=cfg, hide_index=True, width="stretch", on_select="rerun",
+                      selection_mode="single-row",
+                      key=f"oa_bkt_{b['symbol']}_{b['expiry']}_{b['day']}_{b['gap']}")
+    rows = list(ev.selection.rows)
+    ok = bool(rows) and rows[0] < len(bt)
+    return (str(bt["Bucket"].iloc[rows[0]]) if ok else str(bt["Bucket"].iloc[0])), ok, bmap
+
+
+# ── drill-down ──────────────────────────────────────────────────────────────────────────
+def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin) -> None:
+    now = b["summary"].iloc[-1]
+    ks, added = ob.drill_strikes(bmap, pick, now["low"], now["high"])
+    title = f"{pick} + {len(added)} toward the day's range" if added else pick
+    with st.container(border=True):
+        st.markdown(f"#### 🔎 {title} — {len(ks)} strikes, one by one"
+                    + ("" if clicked else " · :gray[click a row above to open Better or Good]"))
+        if added:
+            st.caption(f"The day ran {_n(now['low'])}–{_n(now['high'])}, so {', '.join(map(_k, added))} "
+                       f"{'is' if len(added) == 1 else 'are'} added: two strikes always stay beyond the one nearest the low and the high.")
+        c1, c2 = st.columns(2)
+        by = c1.segmented_control(
+            "Judge by", ["premium", "IV"], default="premium", key="oa_by",
+            format_func=lambda x: "premium (as sites do)" if x == "premium" else "IV pressure (experimental)",
+            help="Premium: OI change × premium change. It mostly restates the day's candle. IV "
+                 "pressure: the strike's implied volatility change with the index move's slide "
+                 "along the smile taken out; paid up = buyers, cheapened = writers.") or "premium"
+        span = c2.segmented_control(
+            "Sessions", ["cycle", 5, 10, 20, 40], default=10, key="oa_span",
+            format_func=lambda x: "this cycle" if x == "cycle" else f"last {x}",
+            help="This cycle = the sessions since the previous expiry.") or 10
+        if by == "IV" and h["left"] == 0:
+            st.caption("⚠️ Expiry day: IV has no meaning with no time left, so today's column is blank.")
+        s = ob.apply_states(b["chain"], by)
+        days = sorted(d for d in {*b["chain"]["trade_date"], *b["missing"]} if d <= pd.Timestamp(b["day"]))
+        days = [d for d in days if d >= b["cycle_start"]] if span == "cycle" else days[-int(span):]
+        _strike_table(b, s, ks, by, h)
+
+        v = s[s["K"].isin(ks) & s["trade_date"].isin(days)].copy()
+        if v.empty:
+            st.caption("No positions at these strikes in the sessions shown.")
+            return
+        blk = {d: f"{d:%d %b}" for d in days}
+        yard = b["yard"]
+        today = s[s["trade_date"] == pd.Timestamp(b["day"])]
+        al = ob.unusual_cells(today, b["ladder"], yard, b["lot"], ob.ALERT_MIN_LOTS[b["inst"]])
+        flagged = set(zip(al["K"], al["side"]))
+        near = ob.pick_center(ks, h["spot"])
+        op = ob.pick_center(ks, now["open"]) if np.isfinite(now["open"]) else None
+
+        def lab(k):
+            return _k(k) + (" ★" if k == op else "") + (" ◀" if k == near else "")
+
+        st.markdown(f"**Who did what, session by session** — {title}")
+        x = alt.X("blk:O", title=None, sort=list(blk.values()), scale=alt.Scale(domain=list(blk.values())),
+                  axis=alt.Axis(labelAngle=0, labelFontSize=10, labelOverlap=True))
+        _index_strip(b, days, blk, x)
+        _futures_strip(b, days, blk, x)
+        for side, name in (("CE", "CALLS"), ("PE", "PUTS")):
+            if side == "PE":
+                m, e, _ = st.columns([1.1, 1.7, 1.6], vertical_alignment="center")
+                chg = h["spot"] - h["prev"]
+                m.metric(_name(b["symbol"]), _n(h["spot"], ",.2f"),
+                         f"{chg:+,.2f} ({chg / h['prev'] * 100:+.2f}%)" if np.isfinite(chg) else None)
+                st.session_state[twin] = st.session_state[key]
+                _expiry_pick(e, et, twin, key, "Expiry (changes the whole page)")
+            st.markdown(f"**{name}** · expiry {b['expiry']:%d %b %Y} · {b['kind']} · {_left(h['left'], b['known'])}")
+            _grid(b, v[v["side"] == side], ks, lab, blk, x, flagged, by)
+        st.markdown(":green-background[ helps it UP ] &nbsp; :red-background[ pushes it DOWN ] &nbsp; "
+                    ":gray-background[ no clear effect ] &nbsp; :orange[▢] strike nearest that session's close")
+        st.caption(
+            "**Buyers in** (B+) = new longs, they paid up · **Writers in** (W+) = new shorts, they "
+            "sold · **Writers out** (W−) = shorts buying back · **Buyers out** (B−) = longs selling. "
+            "Green for calls: buyers in, writers out; for puts: writers in, buyers out. '·' = OI "
+            f"changed under {ob.OI_FLOOR:.0%}, '?' = no premium to compare (the strike did not trade on both days) or, by IV, too small to call. Each "
+            "column is one session, close to close. ★ strike nearest the open, ◀ nearest the close, "
+            "⚡ unusual. Hover a cell for the numbers.")
+        _day_total(today[today["K"].isin(ks)], ks, lab, title)
+        _tug(v, blk, x, title)
+        _alerts(b, al, bmap)
+        _records(b, s)
+        _drivers(b, v, ks, lab, days, flagged, h, now)
+        st.caption(
+            "⚠️ **What the colours can and cannot tell.** Tested on every session of Jan 2022 – Nov "
+            "2026 with this page's own code (nearest expiry, 17 strikes). **Premium:** the day's net "
+            "colour had the same sign as the index's move on **91%** (Nifty) and **92%** (Bank) of "
+            "days — it redraws the candle. For the NEXT day it said nothing beyond the move itself "
+            "(Nifty rank −0.01, t −0.4; Bank −0.06, t −2.0, the wrong way). **IV pressure:** also "
+            "nothing for the next day (t −0.2 / +0.2). **Fresh %** (OI change ÷ volume) is the solid "
+            "number: most volume is intraday churn that leaves no position.")
+
+
+def _strike_table(b: dict, s: pd.DataFrame, ks: list, by: str, h: dict) -> None:
+    t = ob.strike_table(s[s["trade_date"] == pd.Timestamp(b["day"])], ks)
+    near = ob.pick_center(ks, h["spot"])
+    t.insert(0, "Strike", [_k(k) + (" ◀" if k == near else "") for k in t["K"]])
+    lead = ["Strike", "Call who", "Put who", "Strike says", "Call OI change", "Put OI change",
+            "Calls − puts"]
+    t = t[lead + [c for c in t.columns if c not in lead and c != "K"]]
+    cc, cfg = st.column_config, {}
+    for c in t.columns:
+        if c.endswith("OI change") or c == "Calls − puts":
+            cfg[c] = cc.NumberColumn(c, format="%+,.0f")
+        elif c.endswith(" OI") or c.endswith("volume"):
+            cfg[c] = cc.NumberColumn(c, format="%,.0f")
+        elif c.endswith("premium change"):
+            cfg[c] = cc.NumberColumn(c, format="%+,.2f", help="₹, since yesterday's close. Blank when "
+                                     "the strike did not trade on both days.")
+        elif c.endswith("premium"):
+            cfg[c] = cc.NumberColumn(c, format="%,.2f", help="Closing premium. Blank when untraded.")
+        elif c.endswith("fresh %"):
+            cfg[c] = cc.NumberColumn(c, format="%+.1f%%", help="OI change ÷ volume. Near 0% = churn "
+                                     "that left no position: the state means little.")
+        elif c == "IV":
+            cfg[c] = cc.NumberColumn("IV %", format="%.1f", help="One per strike (put-call parity), "
+                                     "from the out-of-the-money side.")
+        elif c == "Strike says":
+            cfg[c] = cc.TextColumn(c, help=f"Call and put states together, judged by {by}.")
+    st.dataframe(t, column_config=cfg, hide_index=True, width="stretch", height="content")
+
+
+def _index_strip(b: dict, days: list, blk: dict, x) -> None:
+    m = b["summary"].set_index("trade_date").reindex(days)
+    d = pd.DataFrame({"blk": [blk[i] for i in days], "pts": (m["spot"] - m["prev"]).to_numpy(),
+                      "u": m["spot"].to_numpy(), "hi": m["high"].to_numpy(), "lo": m["low"].to_numpy(),
+                      "pct": ((m["spot"] / m["prev"] - 1) * 100).to_numpy()})
+    if d["pts"].notna().sum() == 0:
         return
+    nm = _name(b["symbol"])
+    st.markdown(f"**{nm.upper()}** — bars: {"points" if b["inst"] == "OPTIDX" else "₹"} gained or lost that session, "
+                f":yellow[●] line: {nm}'s close")
+    d["lbl"] = [_n(v, "+,.0f" if abs(v) >= 10 else "+,.1f", "") for v in d["pts"]]
+    lim = max(float(np.nanmax(np.abs(d["pts"]))), 1e-6) * 1.3
+    ax = x.axis(None)
+    tip = [alt.Tooltip("blk:N", title="session"), alt.Tooltip("pts:Q", title="move", format="+,.2f"),
+           alt.Tooltip("pct:Q", title="move %", format="+.2f"), alt.Tooltip("u:Q", title="close", format=",.2f"),
+           alt.Tooltip("hi:Q", title="high", format=",.2f"), alt.Tooltip("lo:Q", title="low", format=",.2f")]
+    y = alt.Y("pts:Q", title=None, scale=alt.Scale(domain=[-lim, lim]),
+              axis=alt.Axis(format="+,.0f", minExtent=_Y_W, maxExtent=_Y_W, tickCount=5))
+    e = d.dropna(subset=["pts"])
+    layers = [alt.Chart(e).mark_bar(opacity=0.85).encode(
+        x=ax, y=y, tooltip=tip,
+        color=alt.condition("datum.pts >= 0", alt.value(_UP), alt.value(_DN)))]
+    if len(days) <= 24:
+        t = dict(fontSize=10, fontWeight="bold", color="#e6e6e6")
+        layers += [alt.Chart(e[e["pts"] >= 0]).mark_text(baseline="bottom", dy=-3, **t).encode(x=ax, y=y, text="lbl:N"),
+                   alt.Chart(e[e["pts"] < 0]).mark_text(baseline="top", dy=3, **t).encode(x=ax, y=y, text="lbl:N")]
+    u = d.dropna(subset=["u"])
+    chart = alt.layer(*layers)
+    if len(u) > 1:
+        lo, hi = float(u["u"].min()), float(u["u"].max())
+        rng = max(hi - lo, 1e-6)
+        yu = alt.Y("u:Q", axis=None, scale=alt.Scale(domain=[lo - rng * 0.35, hi + rng * 0.35], zero=False, nice=False))
+        line = alt.layer(alt.Chart(u).mark_line(color="#ffffff", strokeWidth=1.5, opacity=0.8).encode(x=ax, y=yu),
+                         alt.Chart(u).mark_point(filled=True, size=40, color="#ffd54f", opacity=1)
+                         .encode(x=ax, y=yu, tooltip=tip))
+        chart = alt.layer(chart, line).resolve_scale(y="independent")
+    st.altair_chart(chart.properties(height=190), width="stretch")
 
-    df = df.copy()
-    df["_opts_oi"] = df["call_oi"].fillna(0) + df["put_oi"].fillna(0)
-    df = df.sort_values("_opts_oi", ascending=False).reset_index(drop=True)
 
-    col_chart, col_table = st.columns([3, 2])
-    with col_chart:
-        st.plotly_chart(_stock_oi_chart(df.head(20), "Options Only"), use_container_width=True)
-    with col_table:
-        _render_stock_table(df, "Options Only")
+def _futures_strip(b: dict, days: list, blk: dict, x) -> None:
+    f = b["futures"]
+    f = f[f["trade_date"].isin(days)].copy() if not f.empty else f
+    if f.empty or f["oi"].sum() <= 0:
+        return
+    words = {"Long build-up": ("Long build", 1), "Short build-up": ("Short build", -1),
+             "Short covering": ("Covering", 1), "Long unwinding": ("Unwinding", -1),
+             "Quiet": ("·", 0), "Unclear": ("?", 0), "Roll": ("settle", 0)}
+    f["blk"], f["row"] = f["trade_date"].map(blk), "FUTURES"
+    f["word"] = [words[w][0] for w in f["state"]]
+    f["effect"] = [_EFFECT[0] if words[w][1] > 0 else _EFFECT[1] if words[w][1] < 0 else _EFFECT[2]
+                   for w in f["state"]]
+    if len(days) > 14:
+        f["word"] = f["state"].map({"Long build-up": "LB", "Short build-up": "SB", "Short covering": "SC",
+                                    "Long unwinding": "LU", "Quiet": "·", "Unclear": "?", "Roll": "set"})
+    base = alt.Chart(f).encode(x=x.axis(None), y=alt.Y("row:N", title=None, axis=alt.Axis(
+        labelFontSize=11, labelFontWeight="bold", minExtent=_Y_W, maxExtent=_Y_W)))
+    tip = [alt.Tooltip("blk:N", title="session"), alt.Tooltip("state:N"),
+           alt.Tooltip("d_px:Q", title="price change", format="+,.2f"),
+           alt.Tooltip("d_oi:Q", title="OI change, all months (contracts)", format="+,.0f"),
+           alt.Tooltip("oi:Q", title="OI, all months", format=",.0f")]
+    st.altair_chart((base.mark_rect(stroke="#0e1117").encode(color=_colour(), tooltip=tip)
+                     + base.mark_text(fontSize=10, fontWeight="bold", color="#fff").encode(text="word:N"))
+                    .properties(height=62), width="stretch")
 
-    st.markdown("##### PCR Distribution — Top 20 Stocks")
-    top20_pcr = df.head(20).dropna(subset=["pcr"])
-    if not top20_pcr.empty:
-        st.plotly_chart(_stock_pcr_chart(top20_pcr), use_container_width=True)
+
+def _colour():
+    return alt.Color("effect:N", legend=None, scale=alt.Scale(domain=_EFFECT, range=[_UP, _DN, _FLAT]))
 
 
-# ── Tab 3: Expiry & Chain ──────────────────────────────────────────────────────
+def _grid(b: dict, d: pd.DataFrame, ks: list, lab, blk: dict, x, flagged: set, by: str) -> None:
+    d = d.copy()
+    n = len(blk)
+    d["blk"], d["strike"] = d["trade_date"].map(blk), [lab(k) for k in d["K"]]
+    d["effect"] = np.select([d["lean"] > 0, d["lean"] < 0], _EFFECT[:2], _EFFECT[2])
+    d["cell"] = d["word"] if n <= 11 else d["word"].map(ob.SHORT_WORD).fillna("")
+    hot = (d["trade_date"] == pd.Timestamp(b["day"])) & np.array([(k, s) in flagged for k, s in zip(d["K"], d["side"])], dtype=bool)
+    d["cell"] = np.where(hot, "⚡" + d["cell"].astype(str), d["cell"])
+    d["who"] = np.where(d["is_new"] & (d["state"] == "Unclear"), "new strike", d["word"])
+    d["fresh"] = (d["d_oi"] / d["vol"].where(d["vol"] > 0))
+    spot = b["summary"].set_index("trade_date")["spot"]
+    half = min(np.diff(sorted(ks)), default=0) / 2
+    d["here"] = [np.isfinite(spot.get(t, np.nan)) and k == ob.pick_center(ks, spot[t])
+                 and abs(k - spot[t]) <= half * 1.001 for t, k in zip(d["trade_date"], d["K"])]
+    order = [lab(k) for k in sorted(ks)]
+    y = alt.Y("strike:N", sort=order, title=None, scale=alt.Scale(domain=order),
+              axis=alt.Axis(labelFontSize=12, labelFontWeight="bold", labelOverlap=False,
+                            minExtent=_Y_W, maxExtent=_Y_W))
+    tip = [alt.Tooltip("trade_date:T", title="session", format="%a %d %b"), alt.Tooltip("strike:N"),
+           alt.Tooltip("who:N"), alt.Tooltip("d_oi:Q", title="OI change (contracts)", format="+,.0f"),
+           alt.Tooltip("oi:Q", title="OI", format=",.0f"),
+           alt.Tooltip("d_px:Q", title="premium change ₹", format="+,.2f"),
+           alt.Tooltip("px:Q", title="premium ₹", format=",.2f"),
+           alt.Tooltip("iv:Q", title="IV %", format=".1f"),
+           alt.Tooltip("ivp:Q", title="IV pressure (pts)", format="+.1f"),
+           alt.Tooltip("vol:Q", title="volume", format=",.0f"),
+           alt.Tooltip("fresh:Q", title="fresh (OI change ÷ volume)", format="+.1%")]
+    cols = ["blk", "strike", "effect", "cell", "who", "trade_date", "d_oi", "oi", "d_px", "px", "iv",
+            "ivp", "vol", "fresh", "here"]
+    base = alt.Chart(d[cols]).encode(x=x, y=y)
+    ch = (base.mark_rect(stroke="#0e1117", strokeWidth=1).encode(color=_colour(), tooltip=tip)
+          + base.transform_filter("datum.here").mark_rect(filled=False, stroke="#ffb74d", strokeWidth=2)
+          + base.mark_text(fontSize=12 if n <= 11 else 10, fontWeight="bold", color="#ffffff")
+          .encode(text="cell:N"))
+    st.altair_chart(ch.properties(height=38 * len(ks) + 26), width="stretch")
 
-def _render_expiry_chain_tab(fno_date: date) -> None:
-    with st.expander("ℹ️ How to Read — Expiry & Chain", expanded=False):
-        st.markdown("""
-**Stock Matrix** — All F&O stocks across Near / Next / Far month in parallel tabs.
 
-| Column | Meaning |
-|--------|---------|
-| Fut OI | Open futures contracts for that expiry |
-| Chg OI | Change vs previous session (+ve = new positions, −ve = closing) |
-| Basis% | (Futures − Spot) ÷ Spot × 100. Positive = premium (bullish) |
-| PCR | Put/Call OI ratio. >1 = put-heavy, <0.7 = call-heavy |
-| Max Pain | Strike where option writers lose least — price gravitates here near expiry |
+def _day_total(today: pd.DataFrame, ks: list, lab, title: str) -> None:
+    with st.expander(f"Today per strike — who did what, in contracts ({title})"):
+        f = ob.day_flow(today)
+        if f.empty:
+            st.caption("No position change big enough to name at these strikes today.")
+            return
+        f["strike"] = [lab(k) for k in f["K"]]
+        f["panel"] = f["side"].map({"CE": "CALLS", "PE": "PUTS"})
+        f["effect"] = np.where(f["signed"] > 0, "helps it UP", "pushes it DOWN")
+        ch = alt.Chart(f).mark_bar().encode(
+            y=alt.Y("strike:N", sort=[lab(k) for k in sorted(ks)], title=None),
+            x=alt.X("v:Q", title="contracts", axis=alt.Axis(format="~s")),
+            color=alt.Color("word:N", title=None, scale=alt.Scale(domain=list(_WHO), range=list(_WHO.values())),
+                            legend=alt.Legend(orient="bottom")),
+            tooltip=["panel:N", "strike:N", alt.Tooltip("word:N", title="who"),
+                     alt.Tooltip("v:Q", title="contracts", format=",.0f"), alt.Tooltip("effect:N", title="effect")],
+        ).properties(width=430, height=30 * len(ks)).facet(
+            column=alt.Column("panel:N", title=None, sort=["CALLS", "PUTS"]))
+        st.altair_chart(ch, width="content")
 
-**Roll Signal** (near vs next OI):
-- 🔄 Rolling Fwd — Near OI↓ + Next OI↑ (rollover in progress)
-- 📈 Building — Near OI rising >50K (fresh positions)
-- 📉 Unwinding — Both OI falling (exit signal)
-- ⚖️ Neutral — Normal range
 
-**Chain Lookup** — CE (calls) on the left, PE (puts) on the right.
-High CE OI at a strike = call writing resistance ceiling.
-High PE OI at a strike = put writing support floor.
-Max Pain (orange dashed) = expiry settlement magnet.
-        """)
+def _tug(v: pd.DataFrame, blk: dict, x, title: str) -> None:
+    bb = ob.bull_bear(v)
+    if bb.empty or not (bb["bull"].sum() + bb["bear"].sum()):
+        return
+    bb["blk"] = bb["trade_date"].map(blk)
+    long = pd.concat([bb.assign(kind="bullish contracts", v=bb["bull"]),
+                      bb.assign(kind="bearish contracts", v=-bb["bear"])])
+    st.markdown(f"**Tug of war in {title}: bullish vs bearish contracts per session**")
+    bars = alt.Chart(long).mark_bar(opacity=0.85).encode(
+        x=x, y=alt.Y("v:Q", title=None, axis=alt.Axis(format="~s", minExtent=_Y_W, maxExtent=_Y_W)),
+        color=alt.Color("kind:N", title=None, scale=alt.Scale(
+            domain=["bullish contracts", "bearish contracts"], range=[_UP, _DN]),
+            legend=alt.Legend(orient="bottom")),
+        tooltip=[alt.Tooltip("blk:N", title="session"), alt.Tooltip("bull:Q", title="bullish", format=",.0f"),
+                 alt.Tooltip("bear:Q", title="bearish", format=",.0f"),
+                 alt.Tooltip("net:Q", title="net", format="+,.0f")])
+    tick = alt.Chart(bb).mark_tick(color="#ffffff", thickness=3, size=26).encode(x=x, y="net:Q")
+    st.altair_chart((bars + tick).properties(height=220), width="stretch")
+    r = bb.iloc[-1]
+    st.caption(f"White tick = the difference. Last session ({r['blk']}): {r['bull']:,.0f} bullish vs "
+               f"{r['bear']:,.0f} bearish contracts → **"
+               + ("bulls ahead" if r["net"] > 0 else "bears ahead" if r["net"] < 0 else "even")
+               + "**. OI activity grows toward expiry, so later bars are taller by nature.")
 
-    sub_matrix, sub_chain = st.tabs(["📋 Stock Matrix", "🔍 Chain Lookup"])
-    with sub_matrix:
+
+def _alerts(b: dict, al: pd.DataFrame, bmap: dict) -> None:
+    y = b["yard"]
+    ok = y and (np.isfinite(y.get("CE", np.nan)) or np.isfinite(y.get("PE", np.nan)))
+    left = int(b["summary"]["left"].iloc[-1])
+    if not ok:
+        st.caption("⚡ Unusual moves are not judged here: too few past expiries of this kind, too "
+                   "few strikes, or a split / bonus in the window.")
+        return
+    rule = (f"A strike-side is unusual when its OI change is ≥ {ob.ALERT_X:.0f}× the big moves (90th "
+            f"percentile) at the SAME point — {_left(left)} — of the last {y['n']} {b['kind']} "
+            f"expiries, and ≥ {ob.ALERT_MIN_SHARE:.0%} of that side's ladder OI.")
+    if al.empty:
+        st.caption(f"⚡ No unusual move today. {rule}")
+        return
+    with st.container(border=True):
+        st.markdown(f"**⚡ Unusual moves today — all {len(b['ladder'])} strikes** ({len(al)})")
+        lines = [(f"{'🟢' if r.lean > 0 else '🔴' if r.lean < 0 else '⚪'} **{_k(r.K)} · {_who(r.side, r.state)} "
+                  f"{r.d_oi:+,.0f}** — {r.ratio:.1f}× the usual big move ({r.typical:,.0f}), {r.share:.1%} of "
+                  f"the ladder's {'call' if r.side == 'CE' else 'put'} OI · "
+                  + {1: "helps it UP", -1: "pushes it DOWN", 0: "no clear effect"}[int(r.lean)]
+                  + f" · :gray[{bmap.get(r.K, '')}]") for r in al.itertuples()]
+        for ln in lines[:_ALERT_SHOW]:
+            st.markdown(ln)
+        if len(lines) > _ALERT_SHOW:
+            with st.expander(f"{len(lines) - _ALERT_SHOW} more"):
+                for ln in lines[_ALERT_SHOW:]:
+                    st.markdown(ln)
+        st.caption(rule + (" Last 25 sessions (to 30 Nov 2026): 0.7 a day on Nifty, 1.9 on Bank Nifty." if b["symbol"] in ("NIFTY", "BANKNIFTY") else "")
+                   + " Size is not direction: on Nifty a day with such a move was followed by a "
+                     "SMALLER range (rank −0.12, t −3.9; Bank Nifty nothing).")
+
+
+def _records(b: dict, s: pd.DataFrame) -> None:
+    r = ob.cycle_records(s, b["summary"], b["gap"], b["cycle_start"], b["day"])
+    if r["sessions"] < 2 or not (r.get("CE") or r.get("PE")):
+        st.caption("🏆 Biggest of the cycle: this is the cycle's first session, so there is nothing "
+                   "earlier to beat.")
+        return
+    with st.container(border=True):
+        st.markdown(f"**🏆 Biggest of the cycle — {b['expiry']:%d %b} contract, since "
+                    f"{r['start']:%a %d %b} · {r['sessions']} sessions**"
+                    + (" · :orange[expiry day]" if b["summary"]["left"].iloc[-1] == 0 else ""))
+        for sd, nm in (("CE", "call"), ("PE", "put")):
+            c = r.get(sd)
+            if not c:
+                continue
+            n, p = c["now"], c["prev"]
+            was = f"{p['day']:%d %b} · {_k(p['K'])} {_who(sd, p['state'])} {p['d_oi']:+,.0f}"
+            if c["record"]:
+                st.markdown(f"{_effect(n['lean'])[0]} **{_k(n['K'])} · {_who(sd, n['state'])} {n['d_oi']:+,.0f}** — "
+                            f"biggest {nm} move of the cycle ({n['a'] / max(p['a'], 1e-9):.1f}× the "
+                            f"previous record: {was}) · {_effect(n['lean'])[2:]}")
+            else:
+                st.markdown(f"⚪ No {nm} record today — the record stands at {was}.")
+        st.caption("Each session is measured on its own 17 strikes around its own close. OI activity "
+                   "grows toward expiry, so records cluster in the last sessions.")
+
+
+def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, h: dict, now) -> None:
+    nd = ob.net_driver(v)
+    if nd.empty:
+        return
+    pos = {d: i for i, d in enumerate(days)}
+    names = [f"{d:%d %b}" for d in days]
+    chg = h["spot"] - h["prev"]
+    col = "green" if chg > 0 else "red" if chg < 0 else "gray"
+    px = (f" · **{_name(b['symbol'])}** prev close **{_n(h['prev'], ',.2f')}** · open **{_n(now['open'], ',.2f')}** "
+          f"· close :{col}[**{_n(h['spot'], ',.2f')}** ({_n(chg, '+,.2f')})]")
+    st.markdown("**Each strike — calls − puts OI change, and who moved it**" + px)
+    nd["x"] = nd["trade_date"].map(pos)
+    nd["strike"] = [lab(k) for k in nd["K"]]
+    g = nd.groupby("K")
+    nd["x0"] = g["x"].shift().fillna(nd["x"] - 1)
+    nd["y0"] = g["level"].shift().fillna(0.0)
+    a = nd["step"].abs()
+    top = a.groupby(nd["K"]).transform("max")
+    nd["effect"] = np.select([nd["x"] - nd["x0"] > 1, a < 0.10 * top, nd["lean"] > 0, nd["lean"] < 0],
+                             ["gap", "small move", *_EFFECT[:2]], _EFFECT[2])
+    nd["lab"] = ""
+    for _, gk in nd[(a >= 0.25 * top) & (nd["code"] != "")].groupby("K"):
+        picked = []
+        for ix in gk["step"].abs().sort_values(ascending=False).index:
+            if len(picked) < 3 and all(abs(nd.at[ix, "x"] - q) > 1 for q in picked):
+                picked.append(nd.at[ix, "x"])
+                nd.at[ix, "lab"] = f"{nd.at[ix, 'code']} {_short(nd.at[ix, 'drv'])}"
+    last = nd["trade_date"] == pd.Timestamp(b["day"])
+    for ix in nd.index[last]:
+        sd = nd.at[ix, "code"][:1]
+        if sd and (nd.at[ix, "K"], {"C": "CE", "P": "PE"}[sd]) in flagged:
+            nd.at[ix, "lab"] = f"⚡{nd.at[ix, 'code']} {_short(nd.at[ix, 'drv'])}"
+    nd["up"] = nd["step"] >= 0
+    nd["sess"] = [names[i] for i in nd["x"]]
+    k = max(1, -(-len(days) // 9))
+    ax = alt.Axis(values=list(range(len(days) - 1, -1, -k))[::-1], labelExpr=f"{names!r}[datum.value]",
+                  labelFontSize=10, labelColor="#c9ced6", gridOpacity=0.12, labelAngle=0, labelOverlap=True)
+    xs = alt.Scale(domain=[-1, len(days) - 0.5], nice=False)
+    ys = alt.Scale(zero=False, nice=True, padding=20)
+    tip = [alt.Tooltip("sess:N", title="session"), alt.Tooltip("strike:N"),
+           alt.Tooltip("level:Q", title="calls − puts so far", format="+,.0f"),
+           alt.Tooltip("step:Q", title="that session", format="+,.0f"),
+           alt.Tooltip("dC:Q", title="calls' OI change", format="+,.0f"), alt.Tooltip("c_word:N", title="calls: who"),
+           alt.Tooltip("dP:Q", title="puts' OI change", format="+,.0f"), alt.Tooltip("p_word:N", title="puts: who")]
+    X = alt.X("x:Q", title=None, axis=ax, scale=xs)
+    Y = alt.Y("level:Q", title=None, scale=ys, axis=alt.Axis(format="~s", labelFontSize=10))
+    seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
+        x=alt.X("x0:Q", title=None, axis=ax, scale=xs), x2="x:Q",
+        y=alt.Y("y0:Q", title=None, scale=ys), y2="level:Q", tooltip=tip,
+        color=alt.Color("effect:N", title=None, legend=alt.Legend(orient="bottom"), scale=alt.Scale(
+            domain=[*_EFFECT[:2], "small move", _EFFECT[2], "gap"],
+            range=["#22b864", "#e04848", "#8a93a3", "#8a93a3", "#4a505a"])))
+    txt = dict(fontSize=11, fontWeight="bold", color="#f2f4f7")
+    has = alt.Chart().transform_filter("datum.lab != ''")
+    ch = alt.layer(
+        alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(y=alt.datum(0)), seg,
+        has.mark_circle(size=60, color="#f2f4f7").encode(x=X, y=Y, tooltip=tip),
+        has.transform_filter("datum.up").mark_text(dy=-13, **txt).encode(x=X, y=Y, text="lab:N"),
+        has.transform_filter("!datum.up").mark_text(dy=15, **txt).encode(x=X, y=Y, text="lab:N"),
+        data=nd.drop(columns=["trade_date"])).properties(width=455, height=190).facet(
+        facet=alt.Facet("strike:N", sort=[lab(q) for q in sorted(ks)], title=None,
+                        header=alt.Header(labelFontSize=12, labelFontWeight="bold")),
+        columns=2).resolve_scale(y="independent").resolve_axis(x="independent")
+    st.altair_chart(ch, width="content")
+    st.caption("The line = calls' OI change minus puts', added up over the sessions shown (above the "
+               "dashed 0 = more calls added). Each piece is one session, coloured by what it did to "
+               "the underlying, both sides counted. **A rise is not bullish by itself** — a red rise "
+               "is call writing. Up to three big moves per strike are labelled: C/P = calls / puts, "
+               "then B+ buyers in · W+ writers in · W− writers out · B− buyers out (PW+ 29k = put "
+               "writers added 29,000). Each panel has its own scale.")
+    st.markdown("**Each strike — calls − puts OI change** (above 0 = more calls added)" + px)
+    bars = alt.Chart().mark_bar(opacity=0.85).encode(
+        x=alt.X("sess:O", title=None, sort=names, scale=alt.Scale(domain=names),
+                axis=alt.Axis(labelAngle=0, labelFontSize=9, values=names[::-1][::max(1, -(-len(days) // 4))])),
+        y=alt.Y("level:Q", title=None, axis=alt.Axis(format="~s", labelFontSize=9)),
+        color=alt.condition("datum.level >= 0", alt.value(_CE), alt.value(_PE)), tooltip=tip)
+    st.altair_chart(alt.layer(bars, alt.Chart().mark_rule(color="#888").encode(y=alt.datum(0)),
+                              data=nd.drop(columns=["trade_date"])).properties(width=205, height=105).facet(
+        facet=alt.Facet("strike:N", sort=[lab(q) for q in sorted(ks)], title=None,
+                        header=alt.Header(labelFontSize=11, labelFontWeight="bold")),
+        columns=4).resolve_scale(y="independent").resolve_axis(x="independent"), width="content")
+
+
+# ── whole-ladder profile and history ────────────────────────────────────────────────────
+def _profile(b: dict, s: pd.DataFrame) -> None:
+    st.markdown(f"#### Where the open interest sits — {len(b['ladder'])} strikes")
+    what = st.segmented_control("Show", ["Open interest", "OI change today", "Volume today"],
+                                default="Open interest", key="oa_prof") or "Open interest"
+    col = {"Open interest": "oi", "OI change today": "d_oi", "Volume today": "vol"}[what]
+    d = s[(s["trade_date"] == pd.Timestamp(b["day"])) & s["K"].isin(b["ladder"])].copy()
+    near = ob.pick_center(b["ladder"], float(b["summary"]["spot"].iloc[-1]))
+    lab = {k: _k(k) + (" ◀" if k == near else "") for k in b["ladder"]}
+    d["strike"], d["panel"] = d["K"].map(lab), d["side"].map({"CE": "Calls", "PE": "Puts"})
+    d["v"] = d[col]
+    ch = alt.Chart(d[["strike", "panel", "v", "word"]]).mark_bar().encode(
+        x=alt.X("strike:N", sort=[lab[k] for k in b["ladder"]], title=None, axis=alt.Axis(labelAngle=-35)),
+        xOffset=alt.XOffset("panel:N", sort=["Calls", "Puts"]),
+        y=alt.Y("v:Q", title="contracts", axis=alt.Axis(format="~s")),
+        color=alt.Color("panel:N", title=None, scale=alt.Scale(domain=["Calls", "Puts"], range=[_CE, _PE]),
+                        legend=alt.Legend(orient="bottom")),
+        tooltip=["strike:N", "panel:N", alt.Tooltip("v:Q", title=what, format="+,.0f" if col == "d_oi" else ",.0f"),
+                 alt.Tooltip("word:N", title="who")])
+    st.altair_chart(ch.properties(height=300), width="stretch")
+
+
+def _trend(b: dict) -> None:
+    m = b["summary"].tail(40)
+    if len(m) < 2:
+        return
+    st.markdown("#### Through the sessions")
+    nm = _name(b["symbol"])
+    parts = [(f"{nm} close", "spot", ",.2f"), ("PCR", "pcr", ".2f"), ("ATM IV %", "atm_iv", ".1f"),
+             ("Expected move (straddle)", "straddle", ",.1f"), ("Max pain", "max_pain", ",.0f")]
+    cells = st.columns(3) + st.columns(3)
+    for box, (title, col, fmt) in zip(cells, parts):
+        d = m[["trade_date", col]].dropna()
+        if len(d) < 2:
+            continue
+        v0, v1 = float(d[col].iloc[-2]), float(d[col].iloc[-1])
+        box.caption(f"**{title}** · {format(v1, fmt)} now · {format(v1 - v0, '+' + fmt)} on the day")
+        box.altair_chart(alt.Chart(d).mark_line(point=alt.OverlayMarkDef(size=18), color="#f5b041").encode(
+            x=alt.X("trade_date:T", title=None, axis=alt.Axis(format="%d %b", tickCount=5)),
+            y=alt.Y(f"{col}:Q", title=None, scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("trade_date:T", title="session", format="%a %d %b"),
+                     alt.Tooltip(f"{col}:Q", title=title, format=fmt)]).properties(height=150), width="stretch")
+    st.caption("The straddle and max pain shrink and drift by themselves as expiry nears; only a "
+               "break from that path is news.")
+
+
+# ── all stocks ──────────────────────────────────────────────────────────────────────────
+def _open_stock() -> None:
+    rows = st.session_state.get("oa_scan_tbl", {}).get("selection", {}).get("rows", [])
+    syms = st.session_state.get("_oa_scan_syms", [])
+    if rows and rows[0] < len(syms):
+        st.session_state["oa_stock"] = syms[rows[0]]
+        st.session_state["oa_view"] = "Stock options"
+
+
+def _scan(day: date) -> None:
+    d = cached_stock_option_scan(day)
+    if d.empty:
+        st.info(f"No stock options for {day:%d %b %Y}.")
+        return
+    st.markdown(f"#### Every F&O stock — {d.attrs['expiry']:%d %b %Y} expiry · {_left(d.attrs['left'])}")
+    a, b, c = st.columns([1.6, 1.4, 1.2])
+    sec = a.multiselect("Sector", sorted(d["Sector"].dropna().unique()), key="oa_scan_sec")
+    sort = b.selectbox("Sort by", ["OI ₹ Cr", "Activity ×", "Call OI change %", "Put OI change %", "PCR",
+                                   "Expected move %", "Bullish share %", "Day %"], key="oa_scan_sort")
+    floor = c.number_input("Minimum OI, ₹ Cr", 0, 100000, 200, 100, key="oa_scan_min")
+    v = d[(d["OI ₹ Cr"] >= floor) & (d["Sector"].isin(sec) if sec else True)]
+    v = v.sort_values(sort, ascending=False, na_position="last").reset_index(drop=True)
+    if v.empty:
+        st.info("No stock matches these filters.")
+        return
+    st.session_state["_oa_scan_syms"] = v["Symbol"].tolist()
+    cc = st.column_config
+    num = {"Close": "%,.2f", "Day %": "%+.2f", "Expected move %": "±%.1f", "OI ₹ Cr": "%,.0f",
+           "Call OI change %": "%+.1f", "Put OI change %": "%+.1f", "PCR": "%.2f", "PCR yesterday": "%.2f",
+           "Activity ×": "%.1f", "Call wall": "%,.10g", "Put wall": "%,.10g", "Max pain": "%,.10g",
+           "Volume": "%,.0f"}
+    tip = {"Expected move %": "At-the-money straddle ÷ price, to expiry.",
+           "OI ₹ Cr": "Call + put open interest × share price.",
+           "Activity ×": "Today's total |OI change| ÷ the median of the 10 sessions before, this expiry. "
+                         "Grows by itself toward expiry.",
+           "PCR": "Put OI ÷ call OI, this expiry. For stocks a low PCR is normal (median near 0.6)."}
+    cfg = {k: cc.NumberColumn(k, format=f, help=tip.get(k)) for k, f in num.items()}
+    cfg["Bullish share %"] = cc.ProgressColumn(
+        "Bullish share %", format="%.0f", min_value=0, max_value=100,
+        help="Of the contracts whose side can be named, the share that helps the stock up. It mostly "
+             "restates the day's price move.")
+    st.dataframe(v, column_config=cfg, hide_index=True, width="stretch", height=640, key="oa_scan_tbl",
+                 on_select=_open_stock, selection_mode="single-row")
+    st.caption(f"{len(v)} of {len(d)} stocks. Click a row to open that stock's full board. Walls, PCR and "
+               "OI changes describe positions; none of them has forecast a stock's next day in our tests.")
+
+
+# ── expiries ────────────────────────────────────────────────────────────────────────────
+def _expiries(day: date, uni: dict) -> None:
+    if uni["index"]:
+        sym = st.segmented_control("Index", uni["index"], default=uni["index"][0], key="oa_exp_idx",
+                                   format_func=_name) or uni["index"][0]
+        t = cached_option_expiry_table(day, sym, "OPTIDX")
+        if t.empty:
+            st.info(f"No open options for {_name(sym)}.")
+        else:
+            v = pd.DataFrame({
+                "Expiry": [f"{e:%d %b %Y}" for e in t["expiry"]], "Kind": t["kind"],
+                "Sessions left": [("" if k else "~") + str(int(n)) for n, k in zip(t["left"], t["left_known"])],
+                "Call OI": t["call_oi"], "Put OI": t["put_oi"], "PCR": t["pcr"],
+                "Call OI change": t["d_call"], "Put OI change": t["d_put"],
+                "Call volume": t["call_vol"], "Put volume": t["put_vol"],
+                "Future": t["fut"], "Future OI": t["fut_oi"], "Future OI change": t["fut_chg"]})
+            cc = st.column_config
+            cfg = {c: cc.NumberColumn(c, format="%,.0f") for c in ("Call OI", "Put OI", "Call volume",
+                                                                    "Put volume", "Future OI")}
+            cfg |= {c: cc.NumberColumn(c, format="%+,.0f") for c in ("Call OI change", "Put OI change",
+                                                                     "Future OI change")}
+            cfg["PCR"] = cc.NumberColumn("PCR", format="%.2f", help="Put OI ÷ call OI, every strike.")
+            cfg["Future"] = cc.NumberColumn("Future", width="small", format="%,.2f", help="Today's close; blank when it did not trade.")
+            st.dataframe(v, column_config=cfg, hide_index=True, width="stretch", height="content", placeholder="—")
+            st.caption("OI here is in shares (expiries of one index can carry different lot sizes); volume "
+                       "in contracts. '~' = beyond the holiday calendar on file, so holidays are not "
+                       "counted. Index futures exist only for monthly expiries.")
+    if st.toggle("Stock futures roll matrix (near / next / far month)", key="oa_roll"):
         from src.dashboard.views.fno_expiry import _render_stock_matrix
-        _render_stock_matrix(fno_date)
-    with sub_chain:
-        from src.dashboard.views.fno_expiry import _render_standalone_chain
-        _render_standalone_chain(fno_date)
+        _render_stock_matrix(day)
