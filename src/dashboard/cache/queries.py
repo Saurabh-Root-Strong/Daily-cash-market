@@ -354,32 +354,6 @@ def cached_available_dates(limit: int = 500) -> list:
 
 
 @st.cache_data(ttl=_TTL)
-def cached_fno_stock_signals(trade_date: date, min_fut_oi: int = 50_000) -> pd.DataFrame:
-    from src.analytics.fno_stocks import get_fno_stock_oi_signals
-    return get_fno_stock_oi_signals(trade_date, min_fut_oi=min_fut_oi)
-
-
-@st.cache_data(ttl=_TTL)
-def cached_sector_oi_summary(trade_date: date, min_fut_oi: int = 50_000) -> pd.DataFrame:
-    from src.analytics.fno_stocks import get_sector_oi_summary
-    return get_sector_oi_summary(trade_date, min_fut_oi=min_fut_oi)
-
-
-@st.cache_data(ttl=_TTL)
-def cached_fno_positioning_by_symbol(trade_date: date) -> pd.DataFrame:
-    """Per-symbol F&O futures/options positioning — overlay for Sector Rotation."""
-    from src.analytics.fno_stocks import get_fno_positioning_by_symbol
-    return get_fno_positioning_by_symbol(trade_date)
-
-
-@st.cache_data(ttl=_TTL)
-def cached_sector_fno_aggregate(trade_date: date) -> pd.DataFrame:
-    """Sector-level F&O bias badge — overlay for Sector Rotation cards."""
-    from src.analytics.fno_stocks import get_sector_fno_aggregate
-    return get_sector_fno_aggregate(trade_date)
-
-
-@st.cache_data(ttl=_TTL)
 def cached_fno_expiry_breakdown(trade_date: date) -> pd.DataFrame:
     """Per-symbol near/next/far futures OI change % and options PCR for all 3 expiries."""
     from src.analytics.fno_stocks import get_fno_expiry_breakdown_by_symbol
@@ -663,17 +637,6 @@ def cached_market_scenario(selected_date: date):
     """7-scenario market classification + recommended ranking factor + playbook."""
     from src.analytics.sector_scenario import classify_scenario
     return classify_scenario(selected_date)
-
-
-@st.cache_data(ttl=_TTL)
-def cached_sector_fno_buildup(selected_date: date):
-    """Per-sector stock-futures OI buildup (long/short/covering) — F&O confirmation."""
-    from src.analytics.sector_scenario import get_sector_fno_buildup
-    try:
-        return get_sector_fno_buildup(selected_date)
-    except Exception:
-        import pandas as pd
-        return pd.DataFrame()
 
 
 @st.cache_data(ttl=_TTL)

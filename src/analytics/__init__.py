@@ -67,10 +67,6 @@ from src.analytics.fno_activity import (
     get_fno_dates_available,
     get_expiry_oi_history,
 )
-from src.analytics.fno_stocks import (
-    get_fno_stock_oi_signals,
-    get_sector_oi_summary,
-)
 from src.analytics.fno_signals import get_fno_composite_signals
 from src.analytics.fno_expiry import (
     get_stock_monthly_expiries,
@@ -138,8 +134,6 @@ __all__ = [
     "get_fno_dates_available",
     "get_expiry_oi_history",
     # F&O stocks
-    "get_fno_stock_oi_signals",
-    "get_sector_oi_summary",
     # F&O signals
     "get_fno_composite_signals",
     # F&O expiry

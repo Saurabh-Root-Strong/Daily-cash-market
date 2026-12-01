@@ -31,7 +31,6 @@ from src.dashboard.cache.queries import (
     cached_sector_rs_custom_range,
     cached_sector_stocks_custom_range,
     cached_sector_stocks_rotation,
-    cached_fno_positioning_by_symbol,
     cached_fno_expiry_breakdown,
     cached_market_regime,
     cached_sector_memory_context,
@@ -925,17 +924,19 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
             # ── F&O overlay: per-expiry futures OI + options PCR ────────────
             # Label cols carry the display string (e.g. "🟢 LB +39%"); the *_oi_chg_pct
             # cols carry the raw signed OI-change % that feeds the strength gate below.
-            _FNO_EXP_COLS = ["near_fut_label", "next_fut_label", "far_fut_label",
+            _FNO_EXP_COLS = ["all_fut_label", "near_fut_label", "next_fut_label", "far_fut_label",
                              "near_opt_label", "next_opt_label", "far_opt_label",
                              "near_trend_label", "next_trend_label", "far_trend_label",
                              "near_opt_trend_label", "next_opt_trend_label",
                              "far_opt_trend_label"]
-            _FNO_NUM_COLS = ["near_oi_chg_pct", "next_oi_chg_pct", "far_oi_chg_pct"]
+            _FNO_NUM_COLS = ["all_oi_chg_pct", "near_oi_chg_pct", "next_oi_chg_pct", "far_oi_chg_pct"]
             _fno_symbols: set[str] = set()   # F&O underlying universe for this date
+            _fno_rolling = False
             try:
                 _fno_exp = cached_fno_expiry_breakdown(selected_date)
                 if not _fno_exp.empty:
                     _fno_symbols = set(_fno_exp["symbol"])
+                    _fno_rolling = bool(_fno_exp["rolling"].iloc[0]) if "rolling" in _fno_exp else False
                     exp_cols = [c for c in ["symbol"] + _FNO_EXP_COLS + _FNO_NUM_COLS
                             if c in _fno_exp.columns]
                     stocks = stocks.merge(_fno_exp[exp_cols], on="symbol", how="left")
@@ -1019,7 +1020,7 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
 
             display_cols = ["symbol", "company_name", "industry", "ltp", "conviction",
                             "pa_class", "breakout", "mtf_align", "efficiency_ratio",
-                            "near_fut_label", "near_trend_label",
+                            "all_fut_label", "near_fut_label", "near_trend_label",
                             "next_fut_label", "next_trend_label",
                             "far_fut_label", "far_trend_label",
                             "near_opt_label", "near_opt_trend_label",
@@ -1096,6 +1097,10 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
             # _fno_symbols is the set of stocks with futures/options for this date.
             # When "F&O stocks only" is selected this drops every cash-only name.
             _fno_only_active = False
+            if (fno_only or fno_filter) and not _fno_symbols:
+                # no F&O file for this date yet: an empty table would read as "nothing matches"
+                st.warning("F&O data for this date could not be read (not ingested yet, or the database is busy) — the F&O filters are not applied.")
+                fno_only, fno_filter = False, None
             if fno_only and "symbol" in shown.columns:
                 shown = shown[shown["symbol"].isin(_fno_symbols)]
                 _fno_only_active = True
@@ -1114,7 +1119,7 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
             _fno_part = None
             if fno_filter and not shown.empty:
                 import functools as _ft, operator as _op
-                _ecode = {"Near month": "near", "Next month": "next", "Far month": "far"}
+                _ecode = {"All months": "all", "Near month": "near", "Next month": "next", "Far month": "far"}
                 _exp_masks, _tags = [], []
                 for _exp, _sigs in fno_filter.items():
                     _e = _ecode.get(_exp, "near")
@@ -1147,6 +1152,9 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
                     _oi_tag = (f" (OI {'≥' if fno_oi_op == 'ge' else '≤'} {fno_oi_threshold:.0f}%)"
                                if _oi_gate_on else "")
                     _fno_part = "F&O " + _sep.join(_tags) + _oi_tag
+                if _fno_rolling and any(e != "All months" for e in fno_filter):
+                    st.caption("⟳ Expiry is within 4 sessions: Near and Next carry no futures signal "
+                               "(nor Near options). Use **All months**.")
 
             n_hidden = len(stocks) - len(shown)
             _pa_active = pa_filter and any(pa_filter)
@@ -1247,8 +1255,17 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
                              "(candle body/wick shape is near-uncorrelated with it)."),
                     # ── Per-expiry Futures columns (Near / Next / Far) ─────────
                     # Format: "🟢 LB +38%"  /  "🔴 SB -12%"  /  "⚪ +1%"  /  "⟳ rolling"
-                    # On expiry day: Near shows "⟳ rolling" (rollover noise),
-                    # Next shows the REAL fresh positioning — that's the signal to read.
+                    "all_fut_label": _htc(
+                        "Fut All",
+                        help="FUTURES — every listed month together. READ THIS ONE.\n"
+                             "🟢 LB = Long Buildup (OI↑ price↑) · 🔴 SB = Short Buildup (OI↑ price↓)\n"
+                             "🔵 SC = Short Covering (OI↓ price↑) · 🟠 LU = Long Unwinding (OI↓ price↓)\n"
+                             "⚪ = quiet (OI moved under 0.5%, or price under 0.05%)\n"
+                             "✂ = split / bonus / demerger today: units changed, nothing to compare\n\n"
+                             "Months added up hold no rollover, so it works on every day of the "
+                             "cycle. Same number as Futures Analysis → All stocks.\n\n"
+                             "It describes the day. Over 1,213 sessions it did not forecast the next "
+                             "1, 5 or 10 (|t| < 1.5)."),
                     "near_fut_label": _htc(
                         "Fut Near",
                         help="FUTURES — Near-month (current expiry) OI signal:\n"
@@ -1257,7 +1274,8 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
                              "🔵 SC = Short Covering (OI↓ + price↑)\n"
                              "🟠 LU = Long Unwinding (OI↓ + price↓)\n"
                              "⚪ = Neutral (small move: |price|<0.1% or |OI Δ|<0.5%)\n"
-                             "⟳ rolling = expiry rollover in progress — OI unreliable, see Next month\n\n"
+                             "⟳ rolling = 4 sessions or fewer to expiry: 84-93% of ALL stocks read "
+                             "'exit' then, because positions move to the next month → read Fut All\n\n"
                              "Number = OI change % vs yesterday, SAME contract:\n"
                              "    (today's OI − prev-day OI) ÷ prev-day OI × 100\n"
                              "+ve = OI rose (LB/SB build); −ve = OI fell (SC/LU unwind).\n"
@@ -1265,18 +1283,16 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
                              "moves of a given magnitude (e.g. |OI Δ%| ≥ 10%)."),
                     "next_fut_label": _htc(
                         "Fut Next",
-                        help="FUTURES — Next-month OI signal (most informative near expiry):\n"
-                             "When near-month shows '⟳ rolling', THIS column shows where\n"
-                             "real money is being positioned for the coming month.\n"
-                             "🟢 LB = fresh longs in next month → bullish carry-over\n"
-                             "🔴 SB = fresh shorts in next month → bearish positioning\n"
-                             "OI change matched by the SAME next-month expiry_date — no rollover artifacts"),
+                        help="FUTURES — Next-month OI signal.\n\n"
+                             "The next month is filling up: its OI rises on 80-99% of stock-days "
+                             "whatever anyone thinks. A coloured label therefore needs OI growth "
+                             "ABOVE the other stocks' that day; the rest are ⚪. The % is the raw change.\n\n"
+                             "⟳ rolling = 4 sessions or fewer to expiry: everyone's next month "
+                             "jumps (+25% to +106% a day) → read Fut All"),
                     "far_fut_label": _htc(
                         "Fut Far",
-                        help="FUTURES — Far-month OI signal (3rd monthly expiry):\n"
-                             "Speculative / longer-term positioning.\n"
-                             "Lower liquidity — treat as directional context, not a primary signal.\n"
-                             "Large OI build in far month = conviction over the coming 2–3 months"),
+                        help="FUTURES — Far month (3rd expiry): OI change only, no direction, and only "
+                             "where at least 100 contracts traded today. Otherwise '—'."),
                     # ── EXPIRY-CYCLE trend per expiry (the 'Cycle' columns) ────
                     # The Fut Near/Next/Far columns above are a ONE-DAY snapshot:
                     # over 503 sessions that label changes 70.7% of the time and
@@ -1416,29 +1432,22 @@ def _sector_card(row: pd.Series, selected_date: date, min_turnover: float,
                     "near_opt_label": _htc(
                         "Opt Near",
                         help="OPTIONS — Near-month OI+Premium matrix (buying vs writing):\n\n"
-                             "🔥 Bull C.Buy+P.Wrt = Calls being BOUGHT + Puts being WRITTEN\n"
-                             "  → Smart money net LONG: call buyers are bullish; put writers\n"
-                             "    are also bullish (selling puts = accepting downside risk for premium)\n\n"
-                             "❄️ Bear C.Wrt+P.Buy = Calls being WRITTEN + Puts being BOUGHT\n"
-                             "  → Smart money net SHORT: call writers are capping upside;\n"
-                             "    put buyers are hedging/betting on a fall\n\n"
-                             "⚡ Vol Bet C+P.Buy = Both calls AND puts being bought\n"
-                             "  → Straddle / strangle: big move expected, direction unclear\n\n"
-                             "📊 Range C+P.Wrt = Both calls AND puts being written\n"
-                             "  → Iron condor / theta play: low volatility expected\n\n"
-                             "PCR shown as context — the OI-premium signal is the primary read.\n"
-                             "Near expiry: positions rolling → read Opt Next instead"),
+                             "🔥 Bull / ❄️ Bear = both legs lean the same way; the legs are named:\n"
+                             "  C = calls, P = puts · Buy = OI↑ premium↑ · Wrt = OI↑ premium↓\n"
+                             "  Cov = OI↓ premium↑ (writers out) · Exit = OI↓ premium↓ (buyers out)\n"
+                             "⚪ Mixed = the two legs contradict each other\n"
+                             "⚡ Vol Bet = both bought · 📊 Range = both written\n"
+                             "🟢 / 🔴 = one leg only\n\n"
+                             "A premium rises when the stock does, so the colour is the stock's own "
+                             "candle 90% of the time, and it has not led the next days.\n\n"
+                             "'—' in the last 4 sessions before expiry (everyone closes out) and on "
+                             "the first session of a new cycle."),
                     "next_opt_label": _htc(
                         "Opt Next",
-                        help="OPTIONS — Next-month OI+Premium matrix (most reliable near expiry):\n\n"
-                             "Same signal logic as Opt Near but for the next monthly expiry.\n"
-                             "On expiry day, near-month options are closing/rolling — next-month\n"
-                             "shows where FRESH institutional positioning is being built.\n\n"
-                             "🔥 Bull C.Buy+P.Wrt → fresh next-month net longs accumulating\n"
-                             "❄️ Bear C.Wrt+P.Buy → fresh next-month net shorts building\n\n"
-                             "Compare with Fut Next (futures OI direction) for confirmation:\n"
-                             "Fut Next = 🟢 LB + Opt Next = 🔥 Bull → HIGH CONVICTION LONG\n"
-                             "Fut Next = 🔴 SB + Opt Next = ❄️ Bear → HIGH CONVICTION SHORT"),
+                        help="OPTIONS — Next-month OI+Premium matrix, same words as Opt Near.\n\n"
+                             "The next month fills up every day, so a leg counts only when its OI "
+                             "grew more than the other stocks'. Thin for most names: read it with care.\n"
+                             "'—' on the first session of a new cycle."),
                     "far_opt_label": _htc(
                         "Opt Far",
                         help="OPTIONS — Far-month (3rd expiry) PCR-based signal:\n"
@@ -3178,10 +3187,12 @@ A marginal dip (e.g. 98% of average) is treated as normal — only a genuine con
         "🔴 Short Buildup (SB)":  ("Futures", ["SB"], "SB"),
         "🔵 Short Covering (SC)": ("Futures", ["SC"], "SC"),
         "🟠 Long Unwinding (LU)": ("Futures", ["LU"], "LU"),
-        "🔥 Bullish (C.Buy / P.Wrt / C.SC)": ("Options", ["Bull", "C.Buying", "C.SC", "P.SC"], "Opt↑"),
-        "❄️ Bearish (C.Wrt / P.Buy / C.LE)": ("Options", ["Bear", "C.Writing", "C.LE", "P.Buying"], "Opt↓"),
-        "📊 Range (both written)":           ("Options", ["Range"], "Opt-Range"),
-        "⚡ Vol Bet (both bought)":          ("Options", ["Vol"], "Opt-Vol"),
+        # by colour, so the filter can never disagree with the label on screen: token lists let
+        # red "P.SC" rows through as bullish and missed every lone green "P.Writing" / "P.LE"
+        "🔥 Bullish options (🔥 🟢)": ("Options", ["🔥", "🟢"], "Opt↑"),
+        "❄️ Bearish options (❄️ 🔴)": ("Options", ["❄", "🔴"], "Opt↓"),
+        "📊 Range (both written)":           ("Options", ["📊"], "Opt-Range"),
+        "⚡ Vol Bet (both bought)":          ("Options", ["⚡"], "Opt-Vol"),
     }
     # ── Auto-apply model: signals apply to EVERY selected expiry ──────────────
     # Expiry box drives the filter; the plain (non-tagged) signal box says WHAT to
@@ -3208,15 +3219,22 @@ A marginal dip (e.g. 98% of average) is treated as normal — only a genuine con
                  "Options = call/put OI-premium bias. Empty = no F&O filter.")
     _off = not fno_instruments
     with _gcol2:
+        # Far carries no signal (OI change / PCR only): filtering on it always returned nothing
+        _exps = ["All months", "Near month", "Next month"]
+        if "rot_fno_exp" in st.session_state:
+            st.session_state["rot_fno_exp"] = [x for x in st.session_state["rot_fno_exp"] or [] if x in _exps]
         fno_expiries = st.multiselect(
-            "Expiry (one or more)", ["Near month", "Next month", "Far month"],
+            "Expiry (one or more)", _exps,
             key="rot_fno_exp", disabled=_off,
             help="Which expiries the signals must hold in. The Any/All toggle controls "
-                 "how multiple expiries combine. Read 'Next' on expiry day (Near is mid-rollover).")
+                 "how multiple expiries combine. All months = futures only, and the one that works "
+                 "near expiry. Options signals need Near or Next.")
     with _gcol3:
         # Plain signal list (no expiry tag) — the chosen signals auto-apply to EVERY
         # expiry picked in the Expiry box. Options are filtered to the chosen instruments.
         _avail = [k for k, v in _SIG_MAP.items() if v[0] in fno_instruments]
+        if "rot_fno_sig" in st.session_state:
+            st.session_state["rot_fno_sig"] = [x for x in st.session_state["rot_fno_sig"] or [] if x in _avail]
         _sel = st.multiselect(
             "F&O signal", _avail, key="rot_fno_sig", disabled=_off,
             help="Pick one or more signals (e.g. Long Buildup + Short Covering). They apply "
@@ -3225,8 +3243,10 @@ A marginal dip (e.g. 98% of average) is treated as normal — only a genuine con
         for _e in fno_expiries:
             for _s in _sel:
                 _instr, _toks, _short = _SIG_MAP[_s]
-                if _instr in fno_instruments:
+                if _instr in fno_instruments and not (_e == "All months" and _instr == "Options"):
                     fno_filter.setdefault(_e, []).append((_instr, _toks, _short))
+        if fno_expiries and _sel and not fno_filter:
+            st.warning("Options signals exist per month: add Near or Next month. No F&O filter is applied.")
         # ── Cross-expiry combine mode ──────────────────────────────────────────
         # Enabled once 2+ expiries carry signals. With one expiry the choice is a
         # no-op (defaults to All so behaviour is unchanged).

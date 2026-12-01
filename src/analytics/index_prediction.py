@@ -868,7 +868,7 @@ def _compute_constituent_stats(symbols: tuple, trade_date: date) -> _Constituent
             ORDER BY trade_date DESC LIMIT 2
         )
         SELECT f.symbol, f.trade_date, f.expiry_date,
-               f.open_interest, f.settle_price
+               f.open_interest, f.close_price
         FROM fno_bhavcopy f
         WHERE f.instrument = 'FUTSTK'
           AND f.symbol IN ({_ph})
@@ -910,7 +910,7 @@ def _compute_constituent_stats(symbols: tuple, trade_date: date) -> _Constituent
                 if tr["expiry_date"] != pr["expiry_date"]:
                     continue
                 oi_t = float(tr["open_interest"]); oi_p = float(pr["open_interest"])
-                sp_t = float(tr["settle_price"]);  sp_p = float(pr["settle_price"])
+                sp_t = float(tr["close_price"]);  sp_p = float(pr["close_price"])
                 if oi_p <= 0 or sp_p <= 0:
                     continue
                 oi_chg = (oi_t - oi_p) / oi_p * 100
@@ -954,10 +954,10 @@ def _compute_constituent_stats(symbols: tuple, trade_date: date) -> _Constituent
             ne.near_expiry,
             f.option_type,
             SUM(f.open_interest) AS total_oi,
-            SUM(CASE WHEN f.contracts > 0 AND f.settle_price > 0
-                     THEN (f.close_price - f.settle_price) * f.contracts
+            SUM(CASE WHEN f.contracts > 0 AND y.contracts > 0 AND y.close_price > 0
+                     THEN (f.close_price - y.close_price) * f.contracts
                      ELSE 0 END
-            ) / NULLIF(SUM(CASE WHEN f.contracts > 0 AND f.settle_price > 0
+            ) / NULLIF(SUM(CASE WHEN f.contracts > 0 AND y.contracts > 0 AND y.close_price > 0
                                 THEN f.contracts ELSE 0 END), 0) AS wt_prem_chg,
             SUM(f.contracts) AS total_contracts
         FROM fno_bhavcopy f
@@ -965,6 +965,10 @@ def _compute_constituent_stats(symbols: tuple, trade_date: date) -> _Constituent
             ON  f.symbol     = ne.symbol
             AND f.trade_date = ne.trade_date
             AND f.expiry_date= ne.near_expiry
+        LEFT JOIN fno_bhavcopy y
+            ON  y.trade_date = (SELECT MIN(trade_date) FROM last2) AND y.trade_date < f.trade_date
+            AND y.instrument = f.instrument AND y.symbol = f.symbol AND y.expiry_date = f.expiry_date
+            AND y.option_type = f.option_type AND y.strike_price = f.strike_price
         WHERE f.instrument = 'OPTSTK'
           AND f.open_interest > 0
         GROUP BY f.symbol, f.trade_date, ne.near_expiry, f.option_type

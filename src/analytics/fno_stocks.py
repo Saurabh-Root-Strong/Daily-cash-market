@@ -1,14 +1,28 @@
 """
-FNO Stock Signals — OI-based buy/sell classification per stock, by sector/subsector.
+Stock F&O positioning — the Futures / Options columns of the Sector Rotation drill-down.
 
-Signal logic (standard F&O analysis):
-  Long Buildup:   OI ↑ + Price ↑  → fresh longs entering  (Bullish)
-  Short Buildup:  OI ↑ + Price ↓  → fresh shorts entering  (Bearish)
-  Short Covering: OI ↓ + Price ↑  → shorts exiting         (Mildly Bullish)
-  Long Unwinding: OI ↓ + Price ↓  → longs exiting          (Mildly Bearish)
+  Long Buildup:   OI ↑ + Price ↑      Short Buildup:  OI ↑ + Price ↓
+  Short Covering: OI ↓ + Price ↑      Long Unwinding: OI ↓ + Price ↓
 
-Price direction uses near-month FUTSTK: close_price vs settle_price
-(settle_price confirmed = previous day's settlement, ~equal to cash prev_close).
+Measured on 1,217 sessions x ~200 stocks, Jan 2022 - Nov 2026; every rule below exists for one
+of these numbers:
+
+1. `settle_price` is not read. Before Jul 2024 it was the same-day settlement, so a change
+   against it was ~0 and 92% of price directions were wrong. Prices here are today's close
+   against the same contract's stored close, both sessions traded.
+2. NEAR month, last sessions before expiry: 92-93% of stocks read "exit" at 0-3 sessions left,
+   84% at 4 (67% at 5). That is the roll, not a view: no label there.
+3. NEAR month AFTER the roll is clean (48/45/42/41% build on sessions 0-3 against 40% later):
+   the old code blanked those four sessions and showed the bad ones.
+4. NEXT month "builds" on 80-99% of stock-days because it is filling up, so a raw label only
+   repeats the sign of the price. A label needs OI growth above the other stocks' that day.
+5. ALL months together has no roll in it (35-53% build on every day of the cycle). It is the
+   column to read, and it is the same number as the Futures Analysis scan.
+6. A split / bonus / demerger / rights ex-date changes the contract's units (TECHM 30 Nov 2026
+   read "SB +95%"): nothing is compared across one.
+
+None of it forecasts: all-months lean, next 1 / 5 / 10 days +0.02 / +0.01 / -0.17%, |t| < 1.5.
+By sector the IC of +0.066 is the day's price; beyond price it is +0.002 (t 0.3, F&O names).
 """
 from __future__ import annotations
 
@@ -23,28 +37,17 @@ import pandas as pd
 from src.data.repository import query_dataframe
 
 __all__ = [
-    "get_fno_stock_oi_signals",
-    "get_sector_oi_summary",
     "get_fno_positioning_by_symbol",
     "get_sector_fno_aggregate",
     "get_fno_expiry_breakdown_by_symbol",
     "get_expiry_oi_trend",
 ]
 
-_SIGNAL_SCORE = {
-    "Long Buildup":   2,
-    "Short Covering": 1,
-    "Neutral":        0,
-    "Long Unwinding": -1,
-    "Short Buildup":  -2,
-}
-
-
 def _as_date(d) -> date:
     return d.date() if hasattr(d, "date") else d
 
 
-_POST_EXPIRY_WINDOW = 3   # trading days after a monthly roll where futures OI-change is unreliable
+_ROLL_WINDOW = 4          # sessions left at or under which one month alone only shows the roll
 
 
 def _trading_days_since_roll(as_of_date: date) -> int | None:
@@ -54,9 +57,7 @@ def _trading_days_since_roll(as_of_date: date) -> int | None:
 
     A "roll" is the trade_date on which the market-wide near (minimum) FUTSTK
     expiry_date stepped UP to a new month — i.e. the old monthly contract expired.
-    For ~_POST_EXPIRY_WINDOW trading days after that, stock-futures OI is still
-    migrating into the new contract, so day-over-day OI change is noise, not
-    conviction. Returns 0 on the roll day itself, 1 the next session, etc.
+    Returns 0 on the roll day itself, 1 the next session, etc.
     """
     df = query_dataframe("""
         SELECT trade_date, MIN(expiry_date) AS near_exp
@@ -81,237 +82,6 @@ def _trading_days_since_roll(as_of_date: date) -> int | None:
     return None
 
 
-def _classify_signal(price_chg: float | None, oi_chg: float | None) -> str:
-    if price_chg is None or oi_chg is None:
-        return "Neutral"
-    if oi_chg > 0 and price_chg > 0:
-        return "Long Buildup"
-    if oi_chg > 0 and price_chg <= 0:
-        return "Short Buildup"
-    if oi_chg < 0 and price_chg > 0:
-        return "Short Covering"
-    if oi_chg < 0 and price_chg <= 0:
-        return "Long Unwinding"
-    return "Neutral"
-
-
-def get_fno_stock_oi_signals(
-    trade_date: date,
-    min_fut_oi: int = 50_000,
-) -> pd.DataFrame:
-    """
-    OI-based buy/sell signals for all F&O stocks on trade_date.
-
-    Returns columns:
-        symbol, company_name, sector, industry,
-        fut_oi, chg_in_oi, oi_chg_pct,
-        close_price, settle_price, price_chg_pct,
-        call_oi, put_oi, stock_pcr,
-        fut_volume, call_vol, put_vol,
-        oi_signal, signal_score
-    """
-    trade_date = _as_date(trade_date)
-
-    df = query_dataframe("""
-        WITH near_expiry AS (
-            SELECT symbol, MIN(expiry_date) AS near_exp
-            FROM fno_bhavcopy
-            WHERE trade_date   = ?
-              AND instrument   = 'FUTSTK'
-              AND expiry_date >= ?
-            GROUP BY symbol
-        ),
-        prev_date AS (
-            SELECT MAX(trade_date) AS prev_dt
-            FROM fno_bhavcopy
-            WHERE trade_date < ?
-              AND instrument  = 'FUTSTK'
-        ),
-        near_futures AS (
-            SELECT f.symbol,
-                   SUM(f.open_interest)  AS fut_oi,
-                   SUM(f.contracts)      AS fut_volume,
-                   SUM(f.close_price  * GREATEST(f.contracts, 1)) /
-                       SUM(GREATEST(f.contracts, 1))              AS close_price,
-                   SUM(f.settle_price * GREATEST(f.contracts, 1)) /
-                       SUM(GREATEST(f.contracts, 1))              AS settle_price
-            FROM fno_bhavcopy f
-            INNER JOIN near_expiry ne
-                    ON f.symbol = ne.symbol AND f.expiry_date = ne.near_exp
-            WHERE f.trade_date  = ?
-              AND f.instrument  = 'FUTSTK'
-            GROUP BY f.symbol
-        ),
-        prev_futures AS (
-            SELECT f.symbol,
-                   SUM(f.open_interest)  AS prev_oi
-            FROM fno_bhavcopy f
-            INNER JOIN near_expiry ne
-                    ON f.symbol = ne.symbol AND f.expiry_date = ne.near_exp
-            CROSS JOIN prev_date pd
-            WHERE f.trade_date  = pd.prev_dt
-              AND f.instrument  = 'FUTSTK'
-            GROUP BY f.symbol
-        ),
-        stock_options AS (
-            SELECT symbol,
-                   SUM(CASE WHEN option_type='CE' THEN open_interest ELSE 0 END) AS call_oi,
-                   SUM(CASE WHEN option_type='PE' THEN open_interest ELSE 0 END) AS put_oi,
-                   SUM(CASE WHEN option_type='CE' THEN contracts     ELSE 0 END) AS call_vol,
-                   SUM(CASE WHEN option_type='PE' THEN contracts     ELSE 0 END) AS put_vol
-            FROM fno_bhavcopy
-            WHERE trade_date  = ?
-              AND instrument  = 'OPTSTK'
-            GROUP BY symbol
-        )
-        SELECT
-            nf.symbol,
-            COALESCE(sm.company_name, nf.symbol)                    AS company_name,
-            COALESCE(sm.sector,   'Others')                         AS sector,
-            COALESCE(sm.industry, 'Others')                         AS industry,
-            nf.fut_oi,
-            COALESCE(pf.prev_oi, nf.fut_oi)                        AS prev_oi,
-            nf.fut_oi - COALESCE(pf.prev_oi, nf.fut_oi)            AS chg_in_oi,
-            nf.fut_volume,
-            nf.close_price,
-            nf.settle_price,
-            COALESCE(so.call_oi,  0)                                AS call_oi,
-            COALESCE(so.put_oi,   0)                                AS put_oi,
-            COALESCE(so.call_vol, 0)                                AS call_vol,
-            COALESCE(so.put_vol,  0)                                AS put_vol
-        FROM near_futures nf
-        LEFT JOIN prev_futures pf ON nf.symbol = pf.symbol
-        LEFT JOIN stock_options so ON nf.symbol = so.symbol
-        LEFT JOIN v_sector_master sm ON nf.symbol = sm.symbol
-        WHERE nf.fut_oi >= ?
-        ORDER BY nf.fut_oi DESC
-    """, [
-        trade_date, trade_date,   # near_expiry
-        trade_date,               # prev_date
-        trade_date,               # near_futures join
-        trade_date,               # stock_options
-        min_fut_oi,
-    ])
-
-    if df.empty:
-        return df
-
-    # Price change from futures (settle_price = previous day settlement)
-    df["price_chg_pct"] = (
-        (df["close_price"] - df["settle_price"])
-        / df["settle_price"].replace(0, float("nan")) * 100
-    ).round(2)
-
-    # OI change % (chg_in_oi = today_oi - prev_oi, computed in SQL from actual yesterday data)
-    df["oi_chg_pct"] = (
-        df["chg_in_oi"] / df["prev_oi"].replace(0, float("nan")) * 100
-    ).round(2)
-
-    # Stock-level PCR (options only)
-    df["stock_pcr"] = (
-        df["put_oi"] / df["call_oi"].replace(0, float("nan"))
-    ).round(2)
-
-    # OI signal using percentage change (scale-invariant across lots vs units formats)
-    df["oi_signal"] = df.apply(
-        lambda r: _classify_signal(r["price_chg_pct"], r["oi_chg_pct"]),
-        axis=1,
-    )
-    df["signal_score"] = df["oi_signal"].map(_SIGNAL_SCORE).fillna(0).astype(int)
-
-    # Price signal: today's futures directional move (always available)
-    def _price_signal(chg: float | None) -> str:
-        if chg is None or pd.isna(chg):
-            return "Neutral"
-        if chg > 1.0:
-            return "Bullish"
-        if chg < -1.0:
-            return "Bearish"
-        if chg > 0.25:
-            return "Mildly Bullish"
-        if chg < -0.25:
-            return "Mildly Bearish"
-        return "Neutral"
-
-    df["price_signal"] = df["price_chg_pct"].apply(_price_signal)
-
-    # PCR signal: contrarian interpretation
-    def _pcr_signal(pcr) -> str:
-        if pcr is None or pd.isna(pcr):
-            return "—"
-        if pcr > 1.3:
-            return "Put Heavy"    # bearish hedging / contrarian bullish
-        if pcr < 0.5:
-            return "Call Heavy"   # bullish speculation / contrarian bearish
-        return "Neutral"
-
-    df["pcr_signal"] = df["stock_pcr"].apply(_pcr_signal)
-
-    # Combined signal: price direction + PCR confirmation
-    def _combined_signal(row) -> str:
-        p = row["price_signal"]
-        pcr = row["stock_pcr"]
-        if p in ("Bullish", "Mildly Bullish") and isinstance(pcr, float) and pcr > 1.0:
-            return "Long Buildup"      # price up + put heavy = real buying
-        if p in ("Bearish", "Mildly Bearish") and isinstance(pcr, float) and pcr < 0.7:
-            return "Short Buildup"     # price down + call heavy = real selling
-        if p in ("Bullish", "Mildly Bullish"):
-            return "Bullish"
-        if p in ("Bearish", "Mildly Bearish"):
-            return "Bearish"
-        return "Neutral"
-
-    df["combined_signal"] = df.apply(_combined_signal, axis=1)
-
-    return df.reset_index(drop=True)
-
-
-def get_sector_oi_summary(
-    trade_date: date,
-    min_fut_oi: int = 50_000,
-) -> pd.DataFrame:
-    """
-    Sector-level aggregation of OI signals.
-
-    Returns per sector:
-        sector, stock_count, long_buildup, short_buildup,
-        short_covering, long_unwinding, neutral,
-        total_fut_oi, dominant_signal, net_score,
-        bullish_pct
-    """
-    df = get_fno_stock_oi_signals(trade_date, min_fut_oi=min_fut_oi)
-    if df.empty:
-        return pd.DataFrame()
-
-    records = []
-    for sector, grp in df.groupby("sector"):
-        sig_counts  = grp["combined_signal"].value_counts().to_dict()
-        dominant    = grp["combined_signal"].mode().iloc[0] if not grp.empty else "Neutral"
-        bullish     = sig_counts.get("Long Buildup", 0) + sig_counts.get("Bullish", 0)
-        bearish     = sig_counts.get("Short Buildup", 0) + sig_counts.get("Bearish", 0)
-        total       = len(grp)
-        # net_score: +2 LB, +1 Bullish, 0 Neutral, -1 Bearish, -2 SB
-        cscore_map  = {"Long Buildup": 2, "Bullish": 1, "Neutral": 0, "Bearish": -1, "Short Buildup": -2}
-        net_score   = int(grp["combined_signal"].map(cscore_map).fillna(0).sum())
-        records.append({
-            "sector":          sector,
-            "stock_count":     total,
-            "long_buildup":    sig_counts.get("Long Buildup",  0),
-            "bullish":         sig_counts.get("Bullish",       0),
-            "short_buildup":   sig_counts.get("Short Buildup", 0),
-            "bearish":         sig_counts.get("Bearish",       0),
-            "neutral":         sig_counts.get("Neutral",       0),
-            "total_fut_oi":    int(grp["fut_oi"].sum()),
-            "dominant_signal": dominant,
-            "net_score":       net_score,
-            "bullish_pct":     round(bullish / total * 100, 1) if total else 0.0,
-        })
-
-    result = pd.DataFrame(records)
-    result = result.sort_values("net_score", ascending=False).reset_index(drop=True)
-    return result
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTOR-ROTATION F&O OVERLAY  (per-symbol positioning + sector aggregate)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -321,10 +91,6 @@ def get_sector_oi_summary(
 # gets an aggregate "F&O edge" badge. Non-F&O stocks simply have no row here
 # (the caller LEFT JOINs, so they render blank).
 #
-# CRITICAL: fno_bhavcopy.chg_in_oi is 0 for every row (the NSE DAT column is not
-# populated). Day-over-day OI change MUST be recomputed as today_OI - prev_OI on
-# the SAME (near) contract. Forgetting this silently yields "Neutral" everywhere.
-
 _FUT_SIGNAL_SCORE = {
     "Long Buildup": 2, "Short Covering": 1, "Neutral": 0,
     "Long Unwinding": -1, "Short Buildup": -2,
@@ -361,217 +127,168 @@ def _opt_signal(pcr: float | None) -> str:
     return "Balanced"
 
 
+_STATE_SIGNAL = {"Long build-up": "Long Buildup", "Short build-up": "Short Buildup",
+                 "Short covering": "Short Covering", "Long unwinding": "Long Unwinding",
+                 "Quiet": "Neutral", "Unclear": "OI N/A"}
+
+
+def _peer_z(v: pd.Series) -> pd.Series:
+    """Distance from the day's median in MADs; NaN when there are too few peers to rank."""
+    med = v.median()
+    mad = (v - med).abs().median()
+    if v.notna().sum() < _MIN_PEERS or not (pd.notna(mad) and mad > 0):
+        return pd.Series(np.nan, index=v.index)
+    return (v - med) / mad
+
+
+def _fill_up_signal(price_chg, oi_chg_pct, z) -> str:
+    """A month that is filling up: OI must move its own way AND more than the other stocks'."""
+    s = _fut_signal(price_chg, oi_chg_pct)
+    if s in ("Neutral",) or pd.isna(z):
+        return "Neutral"
+    return s if (z > _TREND_Z if oi_chg_pct > 0 else z < -_TREND_Z) else "Neutral"
+
+
+def _previous_session(as_of: date) -> date | None:
+    """The exchange's previous session, or None when the F&O store does not hold it."""
+    from src.analytics import options_board as ob
+    d = query_dataframe("SELECT MAX(trade_date) d FROM fno_bhavcopy WHERE trade_date < ? "
+                        "AND instrument = 'FUTSTK'", [as_of])
+    if d.empty or pd.isna(d["d"].iloc[0]):
+        return None
+    prev = _as_date(pd.to_datetime(d["d"].iloc[0]))
+    between = [x for x in ob._session_days() if prev < x < as_of]
+    return None if between else prev
+
+
 def get_fno_positioning_by_symbol(as_of_date: date) -> pd.DataFrame:
     """
-    Per-symbol F&O positioning for every F&O stock on as_of_date — the building
-    block for the Sector Rotation overlay.
+    Per-symbol futures positioning for every F&O stock on as_of_date.
 
-    One row per F&O underlying with:
-        symbol,
-        fut_oi (near), fut_oi_total (near+next+far), fut_oi_value_cr,
-        fut_oi_chg_pct (recomputed vs prev day, near contract),
-        fut_price_chg_pct, fut_signal,
-        call_oi, put_oi, pcr, opt_signal,
-        near_oi, next_oi, far_oi   (per-expiry futures OI, for hover)
+        symbol, units_changed (split / bonus / ... ex-date today), rolling, days_since_roll,
+        fut_oi, fut_oi_total, fut_oi_value_cr, near_oi / next_oi / far_oi,
+        {all,near,next,far}_oi_chg_pct, {all,near,next}_price_chg_pct, {all,near,next}_signal,
+        far_vol, fut_signal + fut_score (all months), call_oi, put_oi, pcr (near month)
     """
+    from src.analytics import futures_board as fb, options_board as ob
     as_of_date = _as_date(as_of_date)
+    raw = query_dataframe("""
+        SELECT trade_date, symbol, expiry_date, close_price, contracts, open_interest, value_lacs
+        FROM fno_bhavcopy
+        WHERE instrument = 'FUTSTK' AND expiry_date >= ? AND trade_date <= ?
+          AND (trade_date = ? OR trade_date = (SELECT MAX(trade_date) FROM fno_bhavcopy
+                                               WHERE trade_date < ? AND instrument = 'FUTSTK'))
+    """, [as_of_date] * 4)
+    if raw.empty:
+        return pd.DataFrame()
+    raw["trade_date"] = pd.to_datetime(raw["trade_date"])
+    raw["expiry_date"] = pd.to_datetime(raw["expiry_date"])
+    raw = raw.drop_duplicates(["trade_date", "symbol", "expiry_date"], keep="last")
+    day = pd.Timestamp(as_of_date)
+    key = ["symbol", "expiry_date"]
+    t = raw[raw["trade_date"] == day].copy()
+    if t.empty:
+        return pd.DataFrame()
+    prev_day = _previous_session(as_of_date)
+    p = raw[raw["trade_date"] == pd.Timestamp(prev_day)] if prev_day else raw.iloc[:0]
+    t = t.merge(p[key + ["close_price", "contracts", "open_interest"]]
+                .rename(columns={"close_price": "px0", "contracts": "vol0", "open_interest": "oi0"}),
+                on=key, how="left").sort_values(key)
+    t["rank"] = t.groupby("symbol").cumcount() + 1
+    ok = (t["contracts"] > 0) & (t["vol0"] > 0) & (t["close_price"] > 0) & (t["px0"] > 0)
+    t["d_px"] = (t["close_price"] - t["px0"]).where(ok)
+    t["px_pct"] = t["d_px"] / t["px0"].where(ok) * 100
+    t["oi_pct"] = (t["open_interest"] / t["oi0"].where(t["oi0"] > 0) - 1) * 100
 
-    df = query_dataframe("""
-        WITH expiries AS (   -- rank each symbol's futures expiries: 1=near,2=next,3=far
-            SELECT symbol, expiry_date,
-                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY expiry_date) AS exp_rank
-            FROM (
-                SELECT DISTINCT symbol, expiry_date
-                FROM fno_bhavcopy
-                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ?
-            ) e
-        ),
-        prev_date AS (
-            SELECT MAX(trade_date) AS prev_dt
-            FROM fno_bhavcopy WHERE trade_date < ? AND instrument = 'FUTSTK'
-        ),
-        fut AS (   -- today's futures, joined to expiry rank
-            SELECT f.symbol, x.exp_rank,
-                   f.open_interest AS oi, f.value_lacs,
-                   f.close_price, f.settle_price
-            FROM fno_bhavcopy f
-            JOIN expiries x ON f.symbol = x.symbol AND f.expiry_date = x.expiry_date
-            WHERE f.trade_date = ? AND f.instrument = 'FUTSTK'
-        ),
-        fut_agg AS (
-            SELECT symbol,
-                   SUM(oi)                                          AS fut_oi_total,
-                   SUM(value_lacs) / 100.0                          AS fut_oi_value_cr,
-                   SUM(CASE WHEN exp_rank = 1 THEN oi ELSE 0 END)   AS near_oi,
-                   SUM(CASE WHEN exp_rank = 2 THEN oi ELSE 0 END)   AS next_oi,
-                   SUM(CASE WHEN exp_rank = 3 THEN oi ELSE 0 END)   AS far_oi,
-                   -- near/next-month price (one expiry each, but guard against dups).
-                   -- settle_price = prev-day close for futures, so (close-settle) = today's move.
-                   MAX(CASE WHEN exp_rank = 1 THEN close_price  END) AS near_close,
-                   MAX(CASE WHEN exp_rank = 1 THEN settle_price END) AS near_settle,
-                   MAX(CASE WHEN exp_rank = 2 THEN close_price  END) AS next_close,
-                   MAX(CASE WHEN exp_rank = 2 THEN settle_price END) AS next_settle
-            FROM fut GROUP BY symbol
-        ),
-        near_contract AS (   -- the specific expiry_date that is "near" TODAY
-            SELECT symbol, expiry_date FROM expiries WHERE exp_rank = 1
-        ),
-        prev_near AS (
-            -- prev-day OI on the SAME contract (matched by expiry_date, not by
-            -- rank). After a monthly expiry the "near" label jumps to a new
-            -- contract, so rank-matching would compare two DIFFERENT contracts
-            -- and report the rollover as a huge OI surge. Matching the expiry_date
-            -- compares the June contract to the June contract. If that contract
-            -- did not yet trade on the prev day (brand-new far month), prev is
-            -- absent and we treat OI change as unknown, not as a spike.
-            SELECT f.symbol, SUM(f.open_interest) AS prev_near_oi
-            FROM fno_bhavcopy f
-            JOIN near_contract nc ON f.symbol = nc.symbol AND f.expiry_date = nc.expiry_date
-            CROSS JOIN prev_date pd
-            WHERE f.trade_date = pd.prev_dt AND f.instrument = 'FUTSTK'
-            GROUP BY f.symbol
-        ),
-        opt AS (   -- near-month stock options call/put OI
-            SELECT o.symbol,
-                   SUM(CASE WHEN o.option_type = 'CE' THEN o.open_interest ELSE 0 END) AS call_oi,
-                   SUM(CASE WHEN o.option_type = 'PE' THEN o.open_interest ELSE 0 END) AS put_oi
-            FROM fno_bhavcopy o
-            JOIN expiries x ON o.symbol = x.symbol AND o.expiry_date = x.expiry_date
-            WHERE o.trade_date = ? AND o.instrument = 'OPTSTK' AND x.exp_rank = 1
-            GROUP BY o.symbol
-        )
-        SELECT a.symbol,
-               a.near_oi AS fut_oi, a.fut_oi_total, a.fut_oi_value_cr,
-               a.near_oi, a.next_oi, a.far_oi,
-               a.near_close, a.near_settle, a.next_close, a.next_settle,
-               p.prev_near_oi,   -- NULL when the near contract didn't trade prev day (post-expiry)
-               COALESCE(o.call_oi, 0) AS call_oi,
-               COALESCE(o.put_oi, 0)  AS put_oi
-        FROM fut_agg a
-        LEFT JOIN prev_near p ON a.symbol = p.symbol
-        LEFT JOIN opt       o ON a.symbol = o.symbol
-    """, [as_of_date, as_of_date, as_of_date, as_of_date, as_of_date])
+    g = t.groupby("symbol")
+    df = pd.DataFrame({"fut_oi_total": g["open_interest"].sum(),
+                       "fut_oi_value_cr": g["value_lacs"].sum() / 100.0})
+    for k, pfx in ((1, "near"), (2, "next"), (3, "far")):
+        r = t[t["rank"] == k].set_index("symbol")
+        df[f"{pfx}_oi"] = r["open_interest"].reindex(df.index).fillna(0)
+        df[f"{pfx}_oi_chg_pct"] = r["oi_pct"].reindex(df.index).round(2)
+        df[f"{pfx}_price_chg_pct"] = r["px_pct"].reindex(df.index).round(2)
+        df[f"{pfx}_vol"] = r["contracts"].reindex(df.index).fillna(0)
+    df["fut_oi"] = df["near_oi"]
 
-    if df.empty:
-        return df
+    # All months together. A contract that expired since is in neither side; one listed today
+    # is all new OI. Price: the nearest month that does not expire today.
+    was = g["oi0"].sum(min_count=1)
+    df["all_oi_chg_pct"] = ((df["fut_oi_total"] / was.where(was > 0) - 1) * 100).round(2)
+    live = t[t["expiry_date"] > day]
+    live = live.drop_duplicates("symbol").set_index("symbol").reindex(df.index)
+    df["all_price_chg_pct"] = live["px_pct"].round(2)
+    states = [fb.state_of(a, b, c, d) for a, b, c, d in
+              zip(live["d_px"], df["fut_oi_total"] - was, live["close_price"], df["fut_oi_total"])]
+    df["all_signal"] = [_STATE_SIGNAL.get(s, "Neutral") for s in states]
 
-    df["fut_price_chg_pct"] = (
-        (df["near_close"] - df["near_settle"])
-        / df["near_settle"].replace(0, float("nan")) * 100
-    ).round(2)
-    # Next-month price change — computed from TODAY's next-month close/settle (settle =
-    # prev-day close for futures). Previously the breakdown derived this from prev-day
-    # rows in supp_fut, which yielded YESTERDAY's move (corr ~0 with today, 43% sign-flips).
-    df["next_price_chg_pct"] = (
-        (df["next_close"] - df["next_settle"])
-        / df["next_settle"].replace(0, float("nan")) * 100
-    ).round(2)
-    # OI change vs SAME contract prev day. NaN when prev OI is missing (the near
-    # contract is brand-new, i.e. we are right after a monthly expiry) — in that
-    # window OI change is not meaningful and must NOT be turned into a signal.
-    df["fut_oi_chg_pct"] = (
-        (df["fut_oi"] - df["prev_near_oi"])
-        / df["prev_near_oi"].replace(0, float("nan")) * 100
-    ).round(2)
-    df["pcr"] = (df["put_oi"] / df["call_oi"].replace(0, float("nan"))).round(2)
+    near_exp = t["expiry_date"].min()
+    rolling = ob.sessions_left(as_of_date, near_exp) <= _ROLL_WINDOW
+    adj = ob.adjustments(prev_day, as_of_date) if prev_day else {}
+    df["units_changed"] = df.index.isin(list(adj))
+    chg = [c for c in df.columns if c.endswith("_chg_pct")]
+    df.loc[df["units_changed"], chg] = np.nan
+    df.loc[df["units_changed"], "all_signal"] = "Units changed"
 
-    # Market-wide post-expiry window: for ~3 sessions after a monthly roll, every
-    # stock's futures OI is migrating into the new contract, so OI-change is noise
-    # for ALL of them — not just rows with a missing prev contract. In that window
-    # suppress the futures-OI signal entirely (the options/PCR signal is unaffected
-    # and still shown). Per-row missing prev OI is the other unreliable case.
-    days_since_roll = _trading_days_since_roll(as_of_date)
-    in_post_expiry  = days_since_roll is not None and days_since_roll <= _POST_EXPIRY_WINDOW
-    df["oi_reliable"] = df["prev_near_oi"].notna() & (not in_post_expiry)
+    df["near_signal"] = [_fut_signal(a, b) if pd.notna(b) else "OI N/A"
+                         for a, b in zip(df["near_price_chg_pct"], df["near_oi_chg_pct"])]
+    z = _peer_z(df["next_oi_chg_pct"])
+    df["next_signal"] = [_fill_up_signal(a, b, c) if pd.notna(b) else "OI N/A"
+                         for a, b, c in zip(df["next_price_chg_pct"], df["next_oi_chg_pct"], z)]
+    if rolling:
+        df[["near_signal", "next_signal"]] = "Rolling"
+    df.loc[df["units_changed"], ["near_signal", "next_signal"]] = "Units changed"
+    df["fut_signal"] = df["all_signal"]
+    df["fut_score"] = df["all_signal"].map(_FUT_SIGNAL_SCORE).fillna(0).astype(int)
+    df["rolling"] = rolling
+    since = _trading_days_since_roll(as_of_date)
+    df["days_since_roll"] = since if since is not None else -1
 
-    def _row_fut_signal(r):
-        if not r["oi_reliable"] or pd.isna(r["fut_oi_chg_pct"]):
-            return "OI settling (post-expiry)" if in_post_expiry else "OI N/A"
-        return _fut_signal(r["fut_price_chg_pct"], r["fut_oi_chg_pct"])
-
-    df["fut_signal"]      = df.apply(_row_fut_signal, axis=1)
-    df["opt_signal"]      = df["pcr"].apply(_opt_signal)
-    df["fut_score"]       = df["fut_signal"].map(_FUT_SIGNAL_SCORE).fillna(0).astype(int)
-    df["post_expiry"]     = in_post_expiry
-    df["days_since_roll"] = days_since_roll if days_since_roll is not None else -1
-
-    return df.drop(
-        columns=["near_close", "near_settle", "next_close", "next_settle", "prev_near_oi"]
-    ).reset_index(drop=True)
+    opt = query_dataframe("""
+        WITH near AS (SELECT symbol, MIN(expiry_date) e FROM fno_bhavcopy
+                      WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ? GROUP BY 1)
+        SELECT o.symbol,
+               SUM(CASE WHEN o.option_type = 'CE' THEN o.open_interest ELSE 0 END) AS call_oi,
+               SUM(CASE WHEN o.option_type = 'PE' THEN o.open_interest ELSE 0 END) AS put_oi
+        FROM fno_bhavcopy o JOIN near n ON o.symbol = n.symbol AND o.expiry_date = n.e
+        WHERE o.trade_date = ? AND o.instrument = 'OPTSTK' GROUP BY 1
+    """, [as_of_date] * 3).set_index("symbol").reindex(df.index).fillna(0)
+    df["call_oi"], df["put_oi"] = opt["call_oi"], opt["put_oi"]
+    df["pcr"] = (df["put_oi"] / df["call_oi"].replace(0, np.nan)).round(2)
+    df["opt_signal"] = df["pcr"].apply(_opt_signal)
+    return df.rename_axis("symbol").reset_index()
 
 
 def get_sector_fno_aggregate(as_of_date: date) -> pd.DataFrame:
     """
-    Roll up per-symbol F&O positioning to the sector level — the "F&O edge" badge.
-
-    One row per sector (only sectors containing F&O stocks) with:
-        sector, fno_stock_count,
-        n_long_buildup, n_short_buildup, n_short_covering, n_long_unwinding,
-        fut_oi_value_cr, sector_pcr,
-        fno_net_score (sum of per-stock fut_score),
-        fno_bias  (LONG BUILDUP / SHORT BUILDUP / MIXED ... — dominant read)
+    Per-sector roll-up of the all-months futures signal. Not shown on any page: by sector it is
+    the day's price again (module note); scripts/fno_sector_ic_diagnostic.py re-tests it.
     """
     pos = get_fno_positioning_by_symbol(as_of_date)
     if pos.empty:
         return pd.DataFrame()
-
-    # Attach sector via the analytics-layer aggregator's master (keeps SQL in data layer)
-    sec = query_dataframe(
-        "SELECT symbol, sector FROM v_sector_master WHERE sector IS NOT NULL", []
-    )
+    sec = query_dataframe("SELECT symbol, sector FROM v_sector_master WHERE sector IS NOT NULL", [])
     pos = pos.merge(sec, on="symbol", how="left")
     pos = pos[~pos["sector"].isin(["ETF", "Others"]) & pos["sector"].notna()]
-    if pos.empty:
-        return pd.DataFrame()
-
-    in_post_expiry = bool(pos["post_expiry"].iloc[0]) if "post_expiry" in pos.columns else False
-
     records = []
     for sector, g in pos.groupby("sector"):
-        n = len(g)
+        n, net = len(g), int(g["fut_score"].sum())
         sc = g["fut_signal"].value_counts().to_dict()
-        call = float(g["call_oi"].sum())
-        put = float(g["put_oi"].sum())
-        net = int(g["fut_score"].sum())
-        avg = net / n if n else 0.0
-        sector_pcr = round(put / call, 2) if call > 0 else None
-
-        if in_post_expiry:
-            # Futures OI unreliable this window — derive bias from sector PCR
-            # (contrarian): high PCR = downside hedged = bullish lean, low = bearish.
-            if sector_pcr is None:
-                bias = "⚪ OI settling (post-expiry)"
-            elif sector_pcr >= 1.1:
-                bias = "🟡 Bullish (PCR, fut OI settling)"
-            elif sector_pcr <= 0.6:
-                bias = "🟠 Bearish (PCR, fut OI settling)"
-            else:
-                bias = "⚪ Neutral (fut OI settling)"
-        else:
-            bias = ("🟢 Long Buildup" if avg >= 0.75 else
-                    "🔴 Short Buildup" if avg <= -0.75 else
-                    "🟡 Mild Long" if avg >= 0.25 else
-                    "🟠 Mild Short" if avg <= -0.25 else
-                    "⚪ Mixed / Neutral")
+        call, put, avg = float(g["call_oi"].sum()), float(g["put_oi"].sum()), net / n
         records.append({
-            "sector":            sector,
-            "fno_stock_count":   n,
-            "n_long_buildup":    sc.get("Long Buildup", 0),
-            "n_short_buildup":   sc.get("Short Buildup", 0),
-            "n_short_covering":  sc.get("Short Covering", 0),
-            "n_long_unwinding":  sc.get("Long Unwinding", 0),
-            "fut_oi_value_cr":   round(float(g["fut_oi_value_cr"].sum()), 1),
-            "sector_pcr":        sector_pcr,
-            "fno_net_score":     net,
-            "fno_avg_score":     round(avg, 2),
-            "fno_bias":          bias,
-            "post_expiry":       in_post_expiry,
-        })
-
-    sort_col = "sector_pcr" if in_post_expiry else "fno_avg_score"
-    return pd.DataFrame(records).sort_values(
-        sort_col, ascending=False, na_position="last"
-    ).reset_index(drop=True)
+            "sector": sector, "fno_stock_count": n,
+            "n_long_buildup": sc.get("Long Buildup", 0), "n_short_buildup": sc.get("Short Buildup", 0),
+            "n_short_covering": sc.get("Short Covering", 0), "n_long_unwinding": sc.get("Long Unwinding", 0),
+            "fut_oi_value_cr": round(float(g["fut_oi_value_cr"].sum()), 1),
+            "sector_pcr": round(put / call, 2) if call > 0 else None,
+            "fno_net_score": net, "fno_avg_score": round(avg, 2),
+            "fno_bias": ("🟢 Long Buildup" if avg >= 0.75 else "🔴 Short Buildup" if avg <= -0.75 else
+                         "🟡 Mild Long" if avg >= 0.25 else "🟠 Mild Short" if avg <= -0.25 else
+                         "⚪ Mixed / Neutral"),
+            "post_expiry": False})
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).sort_values("fno_avg_score", ascending=False).reset_index(drop=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -600,9 +317,9 @@ def get_sector_fno_aggregate(as_of_date: date) -> pd.DataFrame:
 #   │  OI ↓      │ Premium ↓     │ LONG EXITING — buyers exit     │
 #   └─────────────────────────────────────────────────────────────┘
 #
-#   Premium change uses (close_price - settle_price) from today's bhavcopy row,
-#   which IS yesterday's settlement — so no separate prev-day options query needed.
-#   OI change still needs prev-day OI (opt_prev CTE).
+#   Premium change = today's close - the SAME strike's close of the previous session, both
+#   traded; settle_price is not read. NB: that makes the colour the stock's candle 90% of the
+#   time (Jan 2025 - Nov 2026) — calls gain when the stock does. It describes, it does not lead.
 #
 #   Combined call+put signal:
 #     Call Buying  + Put Writing  → 🔥 Strong Bull (net long)
@@ -613,8 +330,12 @@ def get_sector_fno_aggregate(as_of_date: date) -> pd.DataFrame:
 
 def _compact_fut_label(signal: str, oi_chg_pct: float | None) -> str:
     """Single-cell text for a futures expiry: emoji + signal abbrev + OI change %."""
-    if signal in ("OI N/A", "OI settling (post-expiry)"):
+    if signal == "Rolling":
         return "⟳ rolling"
+    if signal == "Units changed":
+        return "✂ split / bonus"
+    if signal == "OI N/A" and (oi_chg_pct is None or pd.isna(oi_chg_pct)):
+        return "—"
     icons = {
         "Long Buildup":   "🟢 LB",
         "Short Buildup":  "🔴 SB",
@@ -646,15 +367,16 @@ def _opt_oi_prem_signal(
 ) -> str:
     """
     OI-premium matrix for a single option type (calls or puts).
-    Premium change = volume-weighted (close - settle) across all strikes at this expiry.
-    settle_price in NSE bhavcopy = previous-day settlement → no extra query needed.
+    Premium change = volume-weighted change against the same strikes' previous session.
     """
-    if any(x is None or (isinstance(x, float) and pd.isna(x)) for x in [oi_chg_pct, prem_chg]):
+    if any(x is None or pd.isna(x) for x in [oi_chg_pct, prem_chg]):
         return "—"
     t     = "C" if opt_type == "CE" else "P"
     oi_up = oi_chg_pct  >  0.5
     oi_dn = oi_chg_pct  < -0.5
     pr_up = prem_chg    >  0
+    if prem_chg == 0:
+        return f"{t}.Neutral"
     if oi_up and pr_up:   return f"{t}.Buying"    # demand → OI↑, premium↑
     if oi_up and not pr_up: return f"{t}.Writing"  # supply → OI↑, premium↓
     if oi_dn and pr_up:   return f"{t}.SC"         # short covering → OI↓, premium↑
@@ -668,6 +390,10 @@ def _opt_oi_prem_signal(
 #   Puts:  Writing ↑bull · Buying ↓bear · LE (buyers exit) ↑bull · SC (writers buy back) ↓bear
 _OPT_BULLISH = {"C.Buying", "C.SC", "P.Writing", "P.LE"}
 _OPT_BEARISH = {"C.Writing", "C.LE", "P.Buying", "P.SC"}
+
+
+_LEG_SHORT = {f"{s}.{a}": f"{s}.{b}" for s in "CP" for a, b in
+              (("Buying", "Buy"), ("Writing", "Wrt"), ("SC", "Cov"), ("LE", "Exit"))}
 
 
 def _opt_sentiment(sig: str) -> int:
@@ -700,11 +426,16 @@ def _combined_opt_label(call_sig: str, put_sig: str, pcr: float | None) -> str:
         return f"📊 Range C+P.Wrt{pcr_s}"        # both written → short volatility / range
 
     cb, pb = _opt_sentiment(call_sig), _opt_sentiment(put_sig)
-    # Net directional bias: both legs agree.
+    # Net directional bias: both legs agree. The legs are NAMED: "Bull C.Buy+P.Wrt" used to be
+    # printed for closing legs too (31% of the bull labels held a covering or an exit).
+    legs = "+".join(_LEG_SHORT.get(x, x) for x in (call_sig, put_sig))
     if cb > 0 and pb > 0:
-        return f"🔥 Bull C.Buy+P.Wrt{pcr_s}"
+        return f"🔥 Bull {legs}{pcr_s}"
     if cb < 0 and pb < 0:
-        return f"❄️ Bear C.Wrt+P.Buy{pcr_s}"
+        return f"❄️ Bear {legs}{pcr_s}"
+    # The legs contradict each other: no colour (the call leg alone used to give one).
+    if cb * pb < 0:
+        return f"⚪ Mixed {legs}{pcr_s}"
 
     # Single-sided / mixed → lead with the informative leg, colour by TRUE sentiment.
     dominant = call_sig if call_sig not in ("—", "C.Neutral") else put_sig
@@ -722,7 +453,8 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
     Avoids one large complex CTE that caused Cloud-specific DuckDB failures.
 
     Returns one row per F&O underlying:
-        symbol, post_expiry,
+        symbol, rolling,
+        all_fut_label            — every listed month together (the column to read)
         near/next/far_fut_label  — compact futures signal string
         near/next_opt_label      — call+put OI-premium combined signal
         far_opt_label            — far-month PCR only
@@ -734,39 +466,8 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
     if base.empty:
         return pd.DataFrame()
 
-    days_since_roll = _trading_days_since_roll(as_of_date)
-    in_post_expiry  = days_since_roll is not None and days_since_roll <= _POST_EXPIRY_WINDOW
-
-    # ── Step 2: Supplementary — next/far prev OI for OI change % ─────────────
-    supp_fut = query_dataframe("""
-        WITH expiries AS (
-            SELECT symbol, expiry_date,
-                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY expiry_date) AS exp_rank
-            FROM (
-                SELECT DISTINCT symbol, expiry_date
-                FROM fno_bhavcopy
-                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ?
-            ) e
-        ),
-        prev_date AS (
-            SELECT MAX(trade_date) AS prev_dt
-            FROM fno_bhavcopy WHERE trade_date < ? AND instrument = 'FUTSTK'
-        )
-        SELECT f.symbol,
-               SUM(CASE WHEN x.exp_rank = 2 THEN f.open_interest END) AS next_prev_oi,
-               SUM(CASE WHEN x.exp_rank = 3 THEN f.open_interest END) AS far_prev_oi
-        FROM fno_bhavcopy f
-        JOIN expiries x ON f.symbol = x.symbol AND f.expiry_date = x.expiry_date
-        CROSS JOIN prev_date pd
-        WHERE f.trade_date = pd.prev_dt AND f.instrument = 'FUTSTK'
-        GROUP BY f.symbol
-    """, [as_of_date, as_of_date, as_of_date])
-
-    if not supp_fut.empty:
-        base = base.merge(supp_fut, on="symbol", how="left")
-    else:
-        for c in ["next_prev_oi", "far_prev_oi"]:
-            base[c] = float("nan")
+    days_since_roll = int(base["days_since_roll"].iloc[0])
+    rolling = bool(base["rolling"].iloc[0])
 
     # ── Step 3: Supplementary — options OI + premium change per expiry ────────
     supp_opt = query_dataframe("""
@@ -785,7 +486,7 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
         ),
         opt_prev_strike AS (   -- prev-day option close per strike (true premium-change base)
             SELECT o.symbol, o.expiry_date, o.option_type, o.strike_price,
-                   o.close_price AS prev_close
+                   CASE WHEN o.contracts > 0 THEN o.close_price END AS prev_close
             FROM fno_bhavcopy o
             CROSS JOIN prev_date pd
             WHERE o.trade_date = pd.prev_dt AND o.instrument = 'OPTSTK'
@@ -856,41 +557,20 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
             base[c] = float("nan")
 
     df = base.copy()
-    df["post_expiry"] = in_post_expiry
+    # a units change or a hole in the store: yesterday's OI is not comparable
+    bad = df["units_changed"] | (_previous_session(as_of_date) is None)
+    df.loc[bad, [c for c in df.columns if c.endswith(("_call_prev_oi", "_put_prev_oi"))]] = np.nan
     # Day 0 of a new cycle: the near contract changed identity since the previous
     # session. Used by the options block below — see the note there.
     on_roll_day = days_since_roll == 0
 
     # ── Futures labels (near uses proven base data; next/far computed here) ───
-    # Near: base already has fut_signal (near) and fut_oi_chg_pct
-    df["near_fut_label"] = df.apply(
-        lambda r: _compact_fut_label(
-            str(r.get("fut_signal", "Neutral")), r.get("fut_oi_chg_pct")
-        ), axis=1,
-    )
-    # Next: OI change vs prev-day same contract
-    df["next_oi_chg_pct"] = (
-        (df["next_oi"] - df["next_prev_oi"])
-        / df["next_prev_oi"].replace(0, float("nan")) * 100
-    ).round(1)
-    # next_price_chg_pct now comes from the base query (today's next-month close/settle),
-    # not from supp_fut's prev-day rows — see get_fno_positioning_by_symbol.
-    df["next_fut_label"] = df.apply(
-        lambda r: _compact_fut_label(
-            _fut_signal(r.get("next_price_chg_pct"), r.get("next_oi_chg_pct")),
-            r.get("next_oi_chg_pct"),
-        ), axis=1,
-    )
-    # Far: OI change only (no price — far month price less meaningful)
-    df["far_oi_chg_pct"] = (
-        (df["far_oi"] - df["far_prev_oi"])
-        / df["far_prev_oi"].replace(0, float("nan")) * 100
-    ).round(1)
-    df["far_fut_label"] = df["far_oi_chg_pct"].apply(
-        lambda v: (f"⚪ {v:+.0f}%" if abs(v) < 0.5 else
-                   f"🟢 +{v:.0f}%" if v > 0 else f"🔴 {v:.0f}%")
-        if pd.notna(v) else "—"
-    )
+    for pfx in ("all", "near", "next"):
+        df[f"{pfx}_fut_label"] = [_compact_fut_label(a, b) for a, b in
+                                  zip(df[f"{pfx}_signal"], df[f"{pfx}_oi_chg_pct"])]
+    # Far: OI only and no colour — a green "+40%" read as bullish, on 33 contracts a day
+    df["far_fut_label"] = [f"OI {v:+.0f}%" if pd.notna(v) and n >= _FAR_MIN_VOL else "—"
+                           for v, n in zip(df["far_oi_chg_pct"], df["far_vol"])]
 
     # ── Options OI-premium signals (near / next; far = PCR only) ─────────────
     for pfx in ("near", "next"):
@@ -899,6 +579,13 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
                 (df[f"{pfx}_{opt}_oi"] - df[f"{pfx}_{opt}_prev_oi"])
                 / df[f"{pfx}_{opt}_prev_oi"].replace(0, float("nan")) * 100
             ).round(1)
+            if pfx == "next":
+                # filling up: OI "rises" on 81-96% of legs, so only growth above the other
+                # stocks' that day counts as a move
+                v = df[f"{pfx}_{opt}_oi_chg_pct"]
+                z = _peer_z(v)
+                own = ((v > 0) & (z > _TREND_Z)) | ((v < 0) & (z < -_TREND_Z))
+                df[f"{pfx}_{opt}_oi_chg_pct"] = v.where(own | v.isna(), 0.0)
         df[f"{pfx}_call_sig"] = df.apply(
             lambda r, p=pfx: _opt_oi_prem_signal(
                 r.get(f"{p}_call_oi_chg_pct"), r.get(f"{p}_call_prem_chg"), "CE"
@@ -916,14 +603,16 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
         # change is +1.0% on 492 ordinary sessions and +25.8% on the 26 roll
         # days -- a 26x inflation confined to that one session (day+1 and day+2
         # sit inside the ordinary population, so the guard is deliberately one
-        # day wide, not _POST_EXPIRY_WINDOW wide).
+        # day wide).
         #
         # The futures cycle read already refuses this comparison via
         # _TREND_MIN_BASE; the options path had no equivalent and printed a
         # confident bull label on exactly the days the futures columns blanked.
         # Both legs to "—" so _combined_opt_label resolves to "—": we do not
         # know, which is not the same as no positioning.
-        if on_roll_day:
+        # LAST SESSIONS: near-month options close out (exit 71% of legs at 4 sessions left, 96%
+        # on expiry day) exactly as the near future does.
+        if on_roll_day or (pfx == "near" and rolling):
             df[f"{pfx}_call_sig"] = "—"
             df[f"{pfx}_put_sig"]  = "—"
         call = df.get(f"{pfx}_call_oi", pd.Series(0, index=df.index)).fillna(0)
@@ -936,6 +625,7 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
         )
 
     far_call = df.get("far_call_oi", pd.Series(0, index=df.index)).fillna(0)
+    df["rolling"] = rolling
     far_put  = df.get("far_put_oi",  pd.Series(0, index=df.index)).fillna(0)
     df["far_pcr"]       = (far_put / far_call.replace(0, float("nan"))).round(2)
     df["far_opt_label"] = df["far_pcr"].apply(_compact_pcr_label)
@@ -953,7 +643,7 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
             df[c] = df[c].fillna("—").astype(str)
 
     keep = [
-        "symbol", "post_expiry",
+        "symbol", "rolling", "all_fut_label", "all_oi_chg_pct",
         "near_fut_label", "next_fut_label", "far_fut_label",
         "near_oi_chg_pct", "next_oi_chg_pct", "far_oi_chg_pct",
         "near_opt_label", "next_opt_label", "far_opt_label",
@@ -1282,14 +972,16 @@ def get_expiry_opt_trend(as_of_date: date) -> pd.DataFrame:
                SUM(a.open_interest)                                        AS oi,
                SUM(p.open_interest)                                        AS prev_oi,
                SUM(a.contracts)                                            AS side_vol,
-               COUNT(*) FILTER (WHERE p.close_price > 0 AND a.contracts > 0)
+               COUNT(*) FILTER (WHERE p.close_price > 0 AND a.contracts > 0 AND p.contracts > 0)
                                                                            AS n_strikes,
                SUM(CASE WHEN p.close_price > 0
+                        AND p.contracts > 0
                         THEN (a.close_price - p.close_price) * a.contracts END)
-                 / NULLIF(SUM(CASE WHEN p.close_price > 0
+                 / NULLIF(SUM(CASE WHEN p.close_price > 0 AND p.contracts > 0
                         THEN a.contracts END), 0)                          AS prem_chg,
-               SUM(CASE WHEN p.close_price > 0 THEN p.close_price * a.contracts END)
-                 / NULLIF(SUM(CASE WHEN p.close_price > 0
+               SUM(CASE WHEN p.close_price > 0 AND p.contracts > 0
+                        THEN p.close_price * a.contracts END)
+                 / NULLIF(SUM(CASE WHEN p.close_price > 0 AND p.contracts > 0
                         THEN a.contracts END), 0)                          AS prem_base
         FROM o a
         JOIN prev pr ON pr.trade_date = a.trade_date
@@ -1349,9 +1041,12 @@ def get_expiry_opt_trend(as_of_date: date) -> pd.DataFrame:
     daily["state"] = [_opt_day_state(a, b)
                       for a, b in zip(daily["oi_pct"], daily["prem_pct"])]
     daily.loc[thin, "state"] = "Thin"          # excluded from the count entirely
+    from src.analytics.options_board import adjustments
+    for sym, ex in adjustments(cycle_start, as_of_date).items():     # units changed that session
+        daily.loc[(daily["symbol"] == sym) & (daily["trade_date"] == pd.Timestamp(ex)), "state"] = "Thin"
     daily = daily[daily["state"] != "Thin"]
     if daily.empty:
-        return pd.DataFrame()
+        return _blank()
     daily["bull"] = [_OPT_BULL_SIGN.get((t, s), 0)
                      for t, s in zip(daily["option_type"], daily["state"])]
 
@@ -1517,6 +1212,9 @@ def get_expiry_oi_trend(as_of_date: date, seq_n: int = _SEQ_N) -> pd.DataFrame:
     n_back = len(sessions) - 1 if cycle_days is None else min(cycle_days, len(sessions) - 1)
     base_dt = sessions[-(n_back + 1)] if n_back >= _TREND_MIN_DAYS else None
 
+    from src.analytics.options_board import adjustments
+    ex_dates = adjustments(_as_date(pd.Timestamp(sessions[0])), as_of_date)
+
     out = pd.DataFrame({"symbol": sorted(raw["symbol"].unique())})
     out["trend_window"] = n_back
 
@@ -1551,6 +1249,9 @@ def get_expiry_oi_trend(as_of_date: date, seq_n: int = _SEQ_N) -> pd.DataFrame:
             # blanks the next month late in a cycle and the far month nearly always.
             f.loc[b_oi < _TREND_MIN_BASE * now["oi"], "oi_pct"] = float("nan")
             f.loc[b_oi.isna(), "oi_pct"] = float("nan")
+            # A split / bonus inside the window: base and today are in different units.
+            changed = [s for s, d in ex_dates.items() if pd.Timestamp(d) > pd.Timestamp(base_dt)]
+            f.loc[f.index.isin(changed), ["oi_pct", "px_pct"]] = float("nan")
             # Pre-expiry guard: in the last few sessions the near contract is being
             # closed out market-wide, so its cumulative is a rollover artefact.
             if rank == 1 and pre_expiry:
@@ -1563,6 +1264,9 @@ def get_expiry_oi_trend(as_of_date: date, seq_n: int = _SEQ_N) -> pd.DataFrame:
         piv = R.pivot_table(index="symbol", columns="trade_date", values="oi",
                             aggfunc="last").reindex(idx)
         steps = piv.pct_change(axis=1) * 100
+        for s, d in ex_dates.items():
+            if s in steps.index and pd.Timestamp(d) in steps.columns:
+                steps.loc[s, pd.Timestamp(d)] = float("nan")
         tail = steps[steps.columns[-seq_n:]]
         f["seq"] = [_seq_str(r) for r in tail.to_numpy()]
 
@@ -1587,7 +1291,7 @@ def get_expiry_oi_trend(as_of_date: date, seq_n: int = _SEQ_N) -> pd.DataFrame:
             liquid = f["med_vol"] >= _FAR_MIN_VOL
             f.loc[~liquid, "oi_pct"] = float("nan")
             f["label"] = [
-                ((f"{'🟢' if v > 0 else '🔴' if v < 0 else '⚪'} {v:+.0f}% | {s}")
+                ((f"OI {v:+.0f}% | {s}")
                  if pd.notna(v) else (f"— | {s}" if ok else "—"))
                 for v, s, ok in zip(f["oi_pct"], f["seq"], liquid)
             ]
