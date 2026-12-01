@@ -38,7 +38,7 @@ __all__ = [
     "classify_expiries", "sessions_left", "infer_lot", "prepare_chain", "build_state",
     "apply_states", "pick_center", "ladder_strikes", "listed_step", "gap_choices", "auto_gap",
     "bucket_map", "drill_strikes", "bucket_table", "strike_table", "bull_bear", "net_driver",
-    "day_flow", "max_pain", "implied_vol", "session_summary", "unusual_cells",
+    "day_flow", "max_pain", "implied_vol", "session_summary", "unusual_cells", "view_ladder",
     "cycle_records", "strike_verdict", "headline", "split_center", "adjustments", "blank_prev",
 ]
 
@@ -50,6 +50,7 @@ INDEX_NAME = {
 INDEX_ORDER = list(INDEX_NAME)
 
 BAND = 8                  # strikes either side of the centre: 17 on the ladder
+BAND_MIN, BAND_MAX = 4, 20   # what the page's slider may show instead (view_ladder)
 OI_FLOOR = 0.02           # a session's OI change under 2% of the strike's OI = quiet
 IV_BAND = 0.5             # vol points: an IV pressure under this = unclear
 TRADING_YEAR = 252.0
@@ -427,6 +428,24 @@ def ladder_strikes(strikes, center: float, step: Optional[float], band: int = BA
         return []
     i = int(np.abs(np.array(gk) - center).argmin())
     return gk[max(0, i - band):i + band + 1]
+
+
+def view_ladder(board: dict, band: int = BAND) -> dict:
+    """The strikes to DRAW: `band` either side of the same centre, on the same gap.
+
+    Only the view moves. board['ladder'] (the 17 strikes the walls, "who was active", the
+    yardstick of unusual moves and the cycle record are measured on) stays as it is, so
+    sliding wider can never turn an ordinary day into an unusual one or move a wall.
+    below / above = strikes there are on each side; a chain can end before `band` does."""
+    c = board["center"]
+    if c is None:
+        return dict(strikes=list(board["ladder"]), below=0, above=0)
+    day = board["chain"]
+    day = day[day["trade_date"] == _day(board["day"])]
+    oi = day.groupby("K")["oi"].sum()
+    band = int(min(max(band, BAND_MIN), BAND_MAX))
+    ks = ladder_strikes(oi[oi > 0].index, c, board["gap"], band)
+    return dict(strikes=ks, below=sum(k < c for k in ks), above=sum(k > c for k in ks))
 
 
 def pick_center(strikes, level: Optional[float]) -> Optional[float]:
@@ -862,13 +881,14 @@ def _yardstick(symbol: str, instrument: str, day, kind: str, left: int, gap, pas
 
 
 def unusual_cells(day: pd.DataFrame, strikes: list, yard: dict, lot,
-                  min_lots: float = 500) -> pd.DataFrame:
-    """Today's ladder cells that dwarf the same day-to-expiry of past expiries."""
+                  min_lots: float = 500, core=None) -> pd.DataFrame:
+    """Today's cells that dwarf the same day-to-expiry of past expiries. `strikes` are judged;
+    the share of OI is always taken of `core` (the 17-strike ladder the yardstick rests on)."""
     cols = ["K", "side", "d_oi", "state", "lean", "ratio", "typical", "share", "is_new"]
     if not yard or day.empty:
         return pd.DataFrame(columns=cols)
     d = day[day["K"].isin(strikes)]
-    side_oi = d.groupby("side")["oi"].sum()
+    side_oi = day[day["K"].isin(core if core is not None else strikes)].groupby("side")["oi"].sum()
     out = []
     for r in d.itertuples():
         typ = yard.get(r.side, np.nan)

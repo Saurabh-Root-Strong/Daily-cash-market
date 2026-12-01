@@ -37,6 +37,7 @@ _WHO = {"Buyers in": "#2e86de", "Buyers out": "#9cc8f0",
         "Writers in": "#e67e22", "Writers out": "#f5c89a"}
 _Y_W = 92                      # one label gutter on every chart, so the columns line up
 _ALERT_SHOW = 6
+_PANELS = 12                   # per-strike panels drawn unasked: 41 of them freeze a laptop browser
 
 
 # ── small helpers ───────────────────────────────────────────────────────────────────────
@@ -112,7 +113,7 @@ def _page(selected_date: date) -> None:
     # Streamlit forgets a widget the moment a view does not draw it: coming back from All stocks
     # would reset the symbol, expiry and gap. Re-assigning keeps them for the session.
     for k in list(st.session_state):
-        if str(k).startswith(('oa_index', 'oa_stock', 'oa_exp_', 'oa_gap_',)) \
+        if str(k).startswith(('oa_index', 'oa_stock', 'oa_exp_', 'oa_gap_', 'oa_band',)) \
                 and k != "oa_exp_idx":
             st.session_state[k] = st.session_state[k]
     uni = cached_option_universe(day)
@@ -172,11 +173,26 @@ def _board_page(day: date, symbol: str, inst: str, c_exp, c_gap) -> None:
         help="Auto = the narrowest gap whose 8 strikes either side reach the move the straddle "
              "prices. Round strikes hold most of the open interest.")
     b = probe if gap is None else cached_options_board(day, symbol, exp, float(gap))
+    # kept across indices, expiries and dates; a value from outside (an old session) is reset
+    if not ob.BAND_MIN <= (st.session_state.get("oa_band") or 0) <= ob.BAND_MAX:
+        st.session_state["oa_band"] = ob.BAND
+    band = st.slider(
+        "Strikes each side of ATM", ob.BAND_MIN, ob.BAND_MAX, key="oa_band",
+        help=f"How many strikes to draw either side of the money (At The Money), on the gap chosen above. "
+             f"{ob.BAND} = {2 * ob.BAND + 1} strikes. It changes what is shown, never what is measured: walls, "
+             f"'who was active', ⚡ unusual moves and 🏆 records stay on the {2 * ob.BAND + 1} strikes nearest the money.")
+    view = ob.view_ladder(b, band)
+    b = {**b, "shown": view["strikes"]}
     s = ob.apply_states(b["chain"])
     h = ob.headline(b, s)
+    short = [f"{n} {w}" for n, w in ((view["below"], "below"), (view["above"], "above")) if n < band]
+    if short and b["center"] is not None:
+        st.caption(f"Asked for {band} each side; this expiry has open positions on only {' and '.join(short)} "
+                   f"{_k(b['center'])}" + (f" at a gap of {_k(b['gap'])}." if b["gap"] else ".")
+                   + (" A smaller strike gap shows more." if b["gap"] and b["gap"] > min(b["gaps"], default=0) else ""))
     _headline(b, h)
     _plain_words(b, h, s)
-    if len(b["ladder"]) < 2:
+    if len(b["shown"]) < 2:
         st.info("Too few strikes are open in this expiry to draw a ladder.")
         return
     pick, clicked, bmap = _buckets(b, s)
@@ -221,6 +237,20 @@ def _headline(b: dict, h: dict) -> None:
                   help="Strike where option holders collect least at expiry.")
 
 
+def _far_walls(b: dict, s: pd.DataFrame, h: dict) -> str:
+    """Strikes the wider view reveals that hold more than the walls near the money."""
+    core, out = set(b["ladder"]), []
+    d = s[(s["trade_date"] == pd.Timestamp(b["day"])) & s["K"].isin([k for k in b["shown"] if k not in core])]
+    for side, w, nm in (("PE", h["put_wall"], "puts"), ("CE", h["call_wall"], "calls")):
+        x = d[(d["side"] == side) & ((d["K"] < h["spot"]) if side == "PE" else (d["K"] > h["spot"]))]
+        if len(x) and x["oi"].max() > (w["oi"] if w else 0):
+            r = x.loc[x["oi"].idxmax()]
+            out.append(f"{nm} at **{_k(r['K'])}** ({r['oi']:,.0f} contracts, {abs(r['K'] / h['spot'] - 1):.1%} away; "
+                       f"today {_who(side, r['state'])})")
+    return ("**Further out** (strikes your wider view adds) there is more: " + ", ".join(out)
+            + ". Far round strikes mostly hold cheap wings and hedges.") if out else ""
+
+
 def _plain_words(b: dict, h: dict, s: pd.DataFrame) -> None:
     nm, left = _name(b["symbol"]), h["left"]
     out = []
@@ -240,7 +270,7 @@ def _plain_words(b: dict, h: dict, s: pd.DataFrame) -> None:
         sh = h["bull"] / tot
         side = ("🟢 mostly bullish positions" if sh >= 0.6 else "🔴 mostly bearish positions"
                 if sh <= 0.4 else "⚪ both sides about equal")
-        out.append(f"**Who was active** (17-strike ladder): {side} — {h['bull']:,.0f} contracts "
+        out.append(f"**Who was active** ({len(b['ladder'])} strikes nearest the money): {side} — {h['bull']:,.0f} contracts "
                    f"helping it up, {h['bear']:,.0f} pushing it down. Calls "
                    f"{_n(h['d_call'], '+,.0f')}, puts {_n(h['d_put'], '+,.0f')} across the whole expiry.")
     cw, pw = h["call_wall"], h["put_wall"]
@@ -249,6 +279,9 @@ def _plain_words(b: dict, h: dict, s: pd.DataFrame) -> None:
             f"**Heaviest strikes:** puts at **{_k(pw['K'])}** ({(h['spot'] - pw['K']) / h['spot'] * 100:.1f}% "
             f"below; today {_who('PE', pw['state'])}), calls at **{_k(cw['K'])}** "
             f"({(cw['K'] - h['spot']) / h['spot'] * 100:.1f}% above; today {_who('CE', cw['state'])}).")
+    far = _far_walls(b, s, h)
+    if far:
+        out.append(far)
     if np.isfinite(h["max_pain"]) and 0 < left <= 3 and b["symbol"] in ("NIFTY", "BANKNIFTY"):
         out.append(f"**Max pain {_k(h['max_pain'])}** is {abs(h['max_pain'] - h['spot']) / h['spot'] * 100:.1f}% "
                    f"{'above' if h['max_pain'] > h['spot'] else 'below'}. In the last 3 sessions "
@@ -293,12 +326,17 @@ def _plain_words(b: dict, h: dict, s: pd.DataFrame) -> None:
 # ── buckets ─────────────────────────────────────────────────────────────────────────────
 def _buckets(b: dict, s: pd.DataFrame) -> tuple:
     day = s[s["trade_date"] == pd.Timestamp(b["day"])]
-    bmap = ob.bucket_map(b["ladder"], b["center"])
+    bmap = ob.bucket_map(b["shown"], b["center"])
     bt = ob.bucket_table(day, bmap, b["center"])
+    if len(bt) > 1:
+        # every strike on screen as one row: it adds up the buckets above and opens all of them
+        bt = pd.concat([bt, _all_row(bt, b["shown"], b["center"])], ignore_index=True)
+    n_good = sum(1 for x in bmap.values() if x == "Good")
     st.markdown("#### Strike buckets — Best / Better / Good")
     st.caption(f"By distance from the money, centred on **{_k(b['center'])}** (the open strike nearest "
                "the close): **Best** = centre ± 3 strikes, **Better** = the next 2 either side, "
-               "**Good** = the outer 3. Click a row to open that bucket below.")
+                              + (f"**Good** = the {n_good} beyond" if n_good else "no strikes beyond (slide wider for **Good**)")
+               + ", **All** = every strike shown. Click a row to open it below.")
     cc = st.column_config
     whole, chg = "%,.0f", "%+,.0f"
     cfg = {c: cc.NumberColumn(c, format=whole, help="Contracts, every strike of the bucket.")
@@ -314,23 +352,45 @@ def _buckets(b: dict, s: pd.DataFrame) -> tuple:
                                  "mirrors the move rather than leading it.")
     ev = st.dataframe(bt, column_config=cfg, hide_index=True, width="stretch", on_select="rerun",
                       selection_mode="single-row",
-                      key=f"oa_bkt_{b['symbol']}_{b['expiry']}_{b['day']}_{b['gap']}")
+                      key=(tkey := f"oa_bkt_{b['symbol']}_{b['expiry']}_{b['day']}_{b['gap']}_{len(b['shown'])}"))
     rows = list(ev.selection.rows)
     ok = bool(rows) and rows[0] < len(bt)
-    return (str(bt["Bucket"].iloc[rows[0]]) if ok else str(bt["Bucket"].iloc[0])), ok, bmap
+    names = bt["Bucket"].tolist()
+    pick = names[rows[0]] if ok else names[0]
+    # the table is a new widget when the slider, gap, expiry or date moves, and a new widget has
+    # no selection: carry the open bucket over instead of jumping back to Best on every step.
+    last = st.session_state.get("_oa_pick")
+    if not ok and last and last[0] != tkey and last[1] in names:
+        pick = last[1]
+        st.session_state["_oa_carry"] = tkey
+    elif not ok and last and st.session_state.get("_oa_carry") == tkey and last[1] in names:
+        pick = last[1]                         # later reruns of the same, still untouched, table
+    elif ok:
+        st.session_state["_oa_carry"] = None
+    st.session_state["_oa_pick"] = (tkey, pick)
+    return pick, ok or pick != names[0], bmap
+
+
+def _all_row(bt: pd.DataFrame, ks: list, center) -> pd.DataFrame:
+    t = {c: bt[c].sum(min_count=1) for c in ("Call OI", "Put OI", "Call OI change", "Put OI change",
+                                             "Calls − puts", "Call volume", "Put volume")}
+    co, po, cd, pdl = (float(t[c]) for c in ("Call OI", "Put OI", "Call OI change", "Put OI change"))
+    return pd.DataFrame([{**t, "Bucket": "All", "Strikes": ob.split_center(ks, center), "Today": ob._lean_word(cd, pdl),
+                          "PCR": po / co if co > 0 else np.nan,
+                          "PCR yesterday": (po - pdl) / (co - cd) if co - cd > 0 else np.nan}])[list(bt.columns)]
 
 
 # ── drill-down ──────────────────────────────────────────────────────────────────────────
 def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin) -> None:
     now = b["summary"].iloc[-1]
-    ks, added = ob.drill_strikes(bmap, pick, now["low"], now["high"])
+    ks, added = (sorted(bmap), []) if pick == "All" else ob.drill_strikes(bmap, pick, now["low"], now["high"])
     title = f"{pick} + {len(added)} toward the day's range" if added else pick
     with st.container(border=True):
         st.markdown(f"#### 🔎 {title} — {len(ks)} strikes, one by one"
-                    + ("" if clicked else " · :gray[click a row above to open Better or Good]"))
+                    + ("" if clicked else " · :gray[click a row above to open Better, Good or All]"))
         if added:
             st.caption(f"The day ran {_n(now['low'])}–{_n(now['high'])}, so {', '.join(map(_k, added))} "
-                       f"{'is' if len(added) == 1 else 'are'} added: two strikes always stay beyond the one nearest the low and the high.")
+                       f"{'is' if len(added) == 1 else 'are'} added: two strikes stay beyond the one nearest the low and the high, as far as the strikes shown reach.")
         c1, c2 = st.columns(2)
         by = c1.segmented_control(
             "Judge by", ["premium", "IV"], default="premium", key="oa_by",
@@ -356,10 +416,14 @@ def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin
         blk = {d: f"{d:%d %b}" for d in days}
         yard = b["yard"]
         today = s[s["trade_date"] == pd.Timestamp(b["day"])]
-        al = ob.unusual_cells(today, b["ladder"], yard, b["lot"], ob.ALERT_MIN_LOTS[b["inst"]])
+        # judged: the 17 nearest the money always, plus whatever the wider view adds
+        al = ob.unusual_cells(today, sorted({*b["ladder"], *b["shown"]}), yard, b["lot"],
+                              ob.ALERT_MIN_LOTS[b["inst"]], b["ladder"])
         flagged = set(zip(al["K"], al["side"]))
-        near = ob.pick_center(ks, h["spot"])
-        op = ob.pick_center(ks, now["open"]) if np.isfinite(now["open"]) else None
+        # nearest over EVERYTHING shown: inside Better or Good alone, the closest of THEIR strikes
+        # used to wear the ◀ although the close was three strikes away
+        near = ob.pick_center(b["shown"], h["spot"])
+        op = ob.pick_center(b["shown"], now["open"]) if np.isfinite(now["open"]) else None
 
         def lab(k):
             return _k(k) + (" ★" if k == op else "") + (" ◀" if k == near else "")
@@ -405,7 +469,7 @@ def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin
 
 def _strike_table(b: dict, s: pd.DataFrame, ks: list, by: str, h: dict) -> None:
     t = ob.strike_table(s[s["trade_date"] == pd.Timestamp(b["day"])], ks)
-    near = ob.pick_center(ks, h["spot"])
+    near = ob.pick_center(b["shown"], h["spot"])
     t.insert(0, "Strike", [_k(k) + (" ◀" if k == near else "") for k in t["K"]])
     lead = ["Strike", "Call who", "Put who", "Strike says", "Call OI change", "Put OI change",
             "Calls − puts"]
@@ -429,7 +493,8 @@ def _strike_table(b: dict, s: pd.DataFrame, ks: list, by: str, h: dict) -> None:
                                      "from the out-of-the-money side.")
         elif c == "Strike says":
             cfg[c] = cc.TextColumn(c, help=f"Call and put states together, judged by {by}.")
-    st.dataframe(t, column_config=cfg, hide_index=True, width="stretch", height="content")
+    st.dataframe(t, column_config=cfg, hide_index=True, width="stretch",
+                 height="content" if len(t) <= 21 else 780)
 
 
 def _index_strip(b: dict, days: list, blk: dict, x) -> None:
@@ -535,7 +600,7 @@ def _grid(b: dict, d: pd.DataFrame, ks: list, lab, blk: dict, x, flagged: set, b
           + base.transform_filter("datum.here").mark_rect(filled=False, stroke="#ffb74d", strokeWidth=2)
           + base.mark_text(fontSize=12 if n <= 11 else 10, fontWeight="bold", color="#ffffff")
           .encode(text="cell:N"))
-    st.altair_chart(ch.properties(height=38 * len(ks) + 26), width="stretch")
+    st.altair_chart(ch.properties(height=(38 if len(ks) <= 17 else 27) * len(ks) + 26), width="stretch")
 
 
 def _day_total(today: pd.DataFrame, ks: list, lab, title: str) -> None:
@@ -599,12 +664,12 @@ def _alerts(b: dict, al: pd.DataFrame, bmap: dict) -> None:
         st.caption(f"⚡ No unusual move today. {rule}")
         return
     with st.container(border=True):
-        st.markdown(f"**⚡ Unusual moves today — all {len(b['ladder'])} strikes** ({len(al)})")
+        st.markdown(f"**⚡ Unusual moves today — {len({*b['ladder'], *b['shown']})} strikes judged** ({len(al)})")
         lines = [(f"{'🟢' if r.lean > 0 else '🔴' if r.lean < 0 else '⚪'} **{_k(r.K)} · {_who(r.side, r.state)} "
                   f"{r.d_oi:+,.0f}** — {r.ratio:.1f}× the usual big move ({r.typical:,.0f}), {r.share:.1%} of "
                   f"the ladder's {'call' if r.side == 'CE' else 'put'} OI · "
                   + {1: "helps it UP", -1: "pushes it DOWN", 0: "no clear effect"}[int(r.lean)]
-                  + f" · :gray[{bmap.get(r.K, '')}]") for r in al.itertuples()]
+                  + f" · :gray[{bmap.get(r.K, 'not among the strikes shown')}]") for r in al.itertuples()]
         for ln in lines[:_ALERT_SHOW]:
             st.markdown(ln)
         if len(lines) > _ALERT_SHOW:
@@ -643,6 +708,11 @@ def _records(b: dict, s: pd.DataFrame) -> None:
 
 
 def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, h: dict, now) -> None:
+    if len(ks) > _PANELS and not st.toggle(
+            f"Draw the per-strike panels for all {len(ks)} strikes (slow)", key="oa_panels"):
+        ks = sorted(sorted(ks, key=lambda k: (abs(k - h["spot"]), k))[:_PANELS])
+        st.caption(f"Panels: the {_PANELS} strikes nearest the close.")
+        v = v[v["K"].isin(ks)]
     nd = ob.net_driver(v)
     if nd.empty:
         return
@@ -727,17 +797,17 @@ def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, 
 
 # ── whole-ladder profile and history ────────────────────────────────────────────────────
 def _profile(b: dict, s: pd.DataFrame) -> None:
-    st.markdown(f"#### Where the open interest sits — {len(b['ladder'])} strikes")
+    st.markdown(f"#### Where the open interest sits — {len(b['shown'])} strikes")
     what = st.segmented_control("Show", ["Open interest", "OI change today", "Volume today"],
                                 default="Open interest", key="oa_prof") or "Open interest"
     col = {"Open interest": "oi", "OI change today": "d_oi", "Volume today": "vol"}[what]
-    d = s[(s["trade_date"] == pd.Timestamp(b["day"])) & s["K"].isin(b["ladder"])].copy()
-    near = ob.pick_center(b["ladder"], float(b["summary"]["spot"].iloc[-1]))
-    lab = {k: _k(k) + (" ◀" if k == near else "") for k in b["ladder"]}
+    d = s[(s["trade_date"] == pd.Timestamp(b["day"])) & s["K"].isin(b["shown"])].copy()
+    near = ob.pick_center(b["shown"], float(b["summary"]["spot"].iloc[-1]))
+    lab = {k: _k(k) + (" ◀" if k == near else "") for k in b["shown"]}
     d["strike"], d["panel"] = d["K"].map(lab), d["side"].map({"CE": "Calls", "PE": "Puts"})
     d["v"] = d[col]
     ch = alt.Chart(d[["strike", "panel", "v", "word"]]).mark_bar().encode(
-        x=alt.X("strike:N", sort=[lab[k] for k in b["ladder"]], title=None, axis=alt.Axis(labelAngle=-35)),
+        x=alt.X("strike:N", sort=[lab[k] for k in b["shown"]], title=None, axis=alt.Axis(labelAngle=-35)),
         xOffset=alt.XOffset("panel:N", sort=["Calls", "Puts"]),
         y=alt.Y("v:Q", title="contracts", axis=alt.Axis(format="~s")),
         color=alt.Color("panel:N", title=None, scale=alt.Scale(domain=["Calls", "Puts"], range=[_CE, _PE]),
