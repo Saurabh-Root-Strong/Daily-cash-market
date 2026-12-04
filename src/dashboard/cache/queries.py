@@ -421,6 +421,14 @@ def cached_options_board(trade_date: date, symbol: str, expiry: date, gap: float
 
 
 @st.cache_data(ttl=_TTL)
+def cached_stage_yards(trade_date: date, symbol: str, inst: str, kind: str, lefts: tuple,
+                       gap: float | None) -> dict:
+    """Yardsticks for every sessions-to-expiry the ranked list needs (one query)."""
+    from src.analytics.options_board import stage_yards
+    return stage_yards(symbol, inst, trade_date, kind, list(lefts), gap)
+
+
+@st.cache_data(ttl=_TTL)
 def cached_stock_option_scan(trade_date: date) -> pd.DataFrame:
     from src.analytics.options_board import get_stock_option_scan
     return get_stock_option_scan(trade_date)

@@ -23,7 +23,7 @@ import streamlit as st
 from src.analytics import options_board as ob
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_option_universe, cached_options_board,
-    cached_option_expiry_table, cached_stock_option_scan,
+    cached_option_expiry_table, cached_stage_yards, cached_stock_option_scan,
 )
 
 _NAMES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty",
@@ -454,7 +454,7 @@ def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin
             "⚡ unusual. Hover a cell for the numbers.")
         _day_total(today[today["K"].isin(ks)], ks, lab, title)
         _tug(v, blk, x, title)
-        _alerts(b, al, bmap)
+        _alerts(b, s, by, al, days, "this cycle" if span == "cycle" else f"the last {len(days)} sessions")
         _records(b, s)
         _drivers(b, v, ks, lab, days, flagged, h, now)
         st.caption(
@@ -649,62 +649,508 @@ def _tug(v: pd.DataFrame, blk: dict, x, title: str) -> None:
                + "**. OI activity grows toward expiry, so later bars are taller by nature.")
 
 
-def _alerts(b: dict, al: pd.DataFrame, bmap: dict) -> None:
+# ── ⚡ unusual moves + every strike-session ranked (the Index F&O page's ranked blocks) ──────
+# One session here is one block there. "Unusual for its time" = against the SAME stage
+# (sessions left to expiry) of the last 8 expiries of the same kind: OI activity grows toward
+# expiry, so a raw size ranking is mostly a calendar of the last days.
+_TIP_CSS = """<style>
+.oal{position:relative;display:block}
+.oah{border-bottom:1px dotted #8b98a5;cursor:help}
+.oah>.oat{display:none;position:absolute;left:0;top:100%;z-index:9999;max-width:640px;
+padding:8px 12px;border-radius:6px;background:#22303f;color:#f2f5f8;font-size:13px;
+font-weight:400;line-height:1.45;border:1px solid #5b6b7b;white-space:normal}
+.oah:hover>.oat,.oah:focus>.oat{display:block}
+</style>"""
+_RANK_STYLE = ("color:#4da3ff;font-weight:700;display:inline-block;min-width:3.2em;"
+               "font-variant-numeric:tabular-nums")
+_LEAN_COLOR = {True: "#21c354", False: "#ff4b4b"}
+_NOTE_ORANGE = "#ffbd45"
+_WHO_NOTE = ("**Who traded is not in NSE's data.** Every contract has a buyer and a writer; the "
+             "word after → is an inference, not a fact. Opened or closed comes from the OI; buyers "
+             "or writers from the premium (or, judged by IV, from IV pressure). Hover it for how it "
+             "was reached and what it is worth, and the other dotted words for their numbers. Never "
+             "a forecast: the day's colour matched the index candle on 91% of Nifty days "
+             "(Jan 2022 – Nov 2026) and said nothing about the next day.")
+
+
+def _tip(text: str, tip: str) -> str:
+    """Text with a hover box (focusable: a tap works too)."""
+    if not tip:
+        return text
+    tip = tip.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f'<span class="oah" tabindex="0">{text}<span class="oat">{tip}</span></span>'
+
+
+def _tip_line(ln: str) -> None:
+    st.markdown(f'<span class="oal">{ln}</span>' if 'class="oah"' in ln else ln,
+                unsafe_allow_html=True)
+
+
+def _fin(x) -> bool:
+    return x is not None and not pd.isna(x) and np.isfinite(float(x))
+
+
+def _dm(d) -> str:
+    return f"{pd.Timestamp(d):%d %b}"
+
+
+def _stage(left: int) -> str:
+    return {0: "expiry day", 1: "the day before expiry"}.get(int(left), f"{int(left)} sessions before expiry")
+
+
+def _at(left: int) -> str:
+    return "on " + _stage(left) if int(left) <= 1 else "at " + _stage(left)
+
+
+def _back_note(tb) -> str:
+    """What became of a session's OI change since, in contracts. Empty while it mostly stands
+    (75-150% left) and half was never gone. An opening move can be closed again or grow on; a
+    closing one can be refilled — partly, back to where it started, or past it — or go on."""
+    if not tb:
+        return ""
+    d, left = tb["d_oi"], tb["left"]
+    a, since, opened = abs(d), (left - 1) * d, d > 0
+    if tb["t"] is None and 0.75 <= left < 1.5:
+        return ""
+    if left >= 1.5:
+        s = f"built again: {since:+,.0f} more since" if opened else f"closing went on: {since:+,.0f} more since"
+        return (f"half of it was gone by {_dm(tb['t'])}, " if tb["t"] is not None and opened
+                else f"half refilled by {_dm(tb['t'])}, " if tb["t"] is not None else "") + s
+    if left <= 0:
+        when = f" by {_dm(tb['t0'])}" if tb.get("t0") is not None else ""
+        beyond = -left * a
+        if opened:
+            return f"all of it closed again{when}" + (f" · OI now {beyond:,.0f} below where it started"
+                                                       if left < -0.05 else "")
+        return f"refilled{when}" + (f" · now {beyond:+,.0f} above where it started" if left < -0.05
+                                    else " · back where it started")
+    pre = ((f"half of it was gone by {_dm(tb['t'])} · " if opened else f"half refilled by {_dm(tb['t'])} · ")
+           if tb["t"] is not None else "")
+    return pre + (f"{since:+,.0f} since · {left * a:,.0f} of it still there ({left:.0%})" if opened else
+                  f"{since:+,.0f} since · {left * a:,.0f} still closed ({left:.0%})")
+
+
+def _back_tip(tb, side: str) -> str:
+    if not tb:
+        return ""
+    nm = "call" if side == "CE" else "put"
+    d, end, now, left = tb["d_oi"], tb["end"], tb["now"], tb["left"]
+    a, pre, since = abs(d), end - d, now - end
+    if d > 0:
+        s = (f"That session the strike's open {nm}s went up by {a:,.0f} ({pre:,.0f} → {end:,.0f}): "
+             f"{a:,.0f} new contracts were opened. At the close of {_dm(tb['tn'])} there are {now:,.0f} "
+             f"({since:+,.0f} since). ")
+        s += (f"More were opened after it: {since:,.0f} on top of the session's {a:,.0f}." if left >= 1.5 else
+              f"So all {a:,.0f} have closed again" + (f" by {_dm(tb['t0'])}" if tb.get("t0") is not None else "")
+              + (f", and {-left * a:,.0f} more besides." if left < -0.05 else ".") if left <= 0 else
+              f"So {left * a:,.0f} of the {a:,.0f} still stand ({left:.0%})." if left < 1 else
+              f"So all {a:,.0f} still stand, and {since:,.0f} more were opened.")
+    else:
+        s = (f"That session the strike's open {nm}s went down by {a:,.0f} ({pre:,.0f} → {end:,.0f}): "
+             f"{a:,.0f} contracts were closed. At the close of {_dm(tb['tn'])} there are {now:,.0f} "
+             f"({since:+,.0f} since). ")
+        s += (f"Closing went on after it: {-since:,.0f} more closed." if left >= 1.5 else
+              f"So new contracts replaced all {a:,.0f}" + (f" by {_dm(tb['t0'])}" if tb.get("t0") is not None else "")
+              + (f", and {-left * a:,.0f} more were opened on top." if left < -0.05 else ".") if left <= 0 else
+              f"So {(1 - left) * a:,.0f} have been replaced and {left * a:,.0f} are still closed ({left:.0%})."
+              if left < 1 else f"So none were replaced, and {-since:,.0f} more closed.")
+    return s + (" OI activity grows toward expiry, so far-from-expiry moves are usually built on. NSE gives "
+                "one total per strike: this shows how that total moved, not whether the same traders "
+                "came back or left.")
+
+
+def _cell_tips(r, b: dict, by: str) -> dict:
+    nm, t = "call" if r.side == "CE" else "put", {}
+    who = _name(b["symbol"])
+    if _fin(r.d_px) and _fin(r.px0):
+        s = f"This {nm} closed at {r.px:,.2f}, from {r.px0:,.2f} the session before."
+        if _fin(r.d_spot):
+            s += f" {who} moved {r.d_spot:+,.2f} that session"
+            dd = np.sign(r.d_spot) * (1 if r.side == "CE" else -1) * np.sign(r.d_px)
+            s += (", which by itself moves this premium that way: the premium alone does not say who "
+                  "traded." if dd > 0 else ", which by itself moves this premium the OTHER way: something "
+                  "besides the price moved it (demand, supply, or time running out)." if dd < 0 else ".")
+        t["px"] = s
+    if _fin(r.d_iv):
+        s = (f"IV is the price with {who}'s move taken out, one per strike (from its out-of-the-money "
+             f"side). It went from {r.iv0:.1f}% to {r.iv:.1f}%: "
+             + ("dearer, which points to buyers pushing (or writers buying back)." if r.d_iv > 0 else
+                "cheaper, which points to writers pushing (or buyers selling out)."))
+        if _fin(r.ivp):
+            s += (f" With the slide along the smile taken out (IV pressure, what 'Judge by IV' uses) it is "
+                  f"{r.ivp:+.1f} pts" + (f", under {ob.IV_BAND} pts: too small to call." if abs(r.ivp) < ob.IV_BAND else "."))
+        t["iv"] = s
+    if _fin(r.vol) and r.vol > 0:
+        t["vol"] = (f"{r.vol:,.0f} contracts traded and OI changed by {r.a:,.0f} ({r.a / r.vol:.1%} of it). "
+                    "The rest changed hands, or was opened and closed inside the session: it left no position.")
+    if r.state in ob._NAMED:
+        up = r.lean > 0
+        s = f"Contracts were {'OPENED' if r.d_oi > 0 else 'CLOSED'}: the OI says so. "
+        s += ("Buyers or writers comes from the premium: up = the keener side paid up, down = it sold. A "
+              "premium mostly follows the price: on this page the day's colour had the index candle's sign "
+              "on 91% of Nifty days and 92% of Bank Nifty days (Jan 2022 – Nov 2026), and said nothing about "
+              "the next day." if by == "premium" else
+              "Buyers or writers comes from IV pressure: dearer for its risk = buyers pushing, cheaper = "
+              "writers. Tested Jan 2022 – Nov 2026 on this page: nothing for the next day (t −0.2 / +0.2).")
+        t["who"] = s + (f" {'Green' if up else 'Red'} is what the word means by the textbook "
+                        f"({'up' if up else 'down'} for {who}: call buying, put writing and their unwinding "
+                        "read as up), not a forecast.")
+    return t
+
+
+def _cant_tell(r, by: str) -> str:
+    if r.is_new:
+        return "new strike: nothing to compare"
+    if r.state == "Quiet":
+        return "small for the strike's OI"
+    if by == "IV":
+        return ("expiry day: IV has no meaning" if r.left == 0 else
+                "IV pressure too small or not computed")
+    return "it did not trade on both sessions, so no premium to compare"
+
+
+def _cell_line(r, b: dict, by: str, rank=None, bucket: bool = True) -> str:
+    """One strike-session: facts first, then the reading, how unusual, what became of it."""
+    nm = "call" if r.side == "CE" else "put"
+    today = pd.Timestamp(b["day"])
+    when = "today" if r.trade_date == today else f"{r.trade_date:%a %d %b}"
+    tp = _cell_tips(r, b, by)
+    k = _k(r.K) + (" ◀" if r.K == r.center else "")
+    s = f"**{when} · {k} · {nm} OI {r.d_oi:+,.0f}**"
+    if _fin(r.d_px):
+        s += " · " + _tip(f"premium {r.d_px:+,.2f}", tp.get("px", ""))
+    if _fin(r.d_iv):
+        s += " · " + _tip(f"IV {round(r.d_iv, 1) + 0.0:+.1f}", tp.get("iv", ""))
+    if _fin(r.vol) and r.vol > 0:
+        s += " · " + _tip(f"{r.vol:,.0f} traded", tp.get("vol", ""))
+    if r.state in ob._NAMED:
+        up = r.lean > 0
+        word = (f'<span style="color:{_LEAN_COLOR[up]};font-weight:600">{"▲" if up else "▼"} '
+                f'{_who(r.side, r.state)}</span>')
+        s += " → " + _tip(word, tp.get("who", ""))
+    else:
+        s += f" → can't tell who: {_cant_tell(r, by)}"
+    if _fin(r.ratio):
+        floored = _fin(r.raw_typical) and r.raw_typical < r.typical
+        # truncated, not rounded: 1.96 must not read '2.0×' under a 'none reaches 2×' heading
+        s += (f" — {np.floor(r.ratio * 10) / 10:.1f}× the usual big move {_at(r.left)} "
+              f"({b['expiry']:%d %b} expiry; usual {r.typical:,.0f}"
+              + (f", a floor: the usual is only {r.raw_typical:,.0f}" if floored else "") + ")")
+    else:
+        s += (f" — no × ({b['expiry']:%d %b} expiry, {_stage(r.left)}: "
+              f"{b.get('_nox') or 'too few earlier expiries at this stage'})")
+    if _fin(r.share):
+        s += f", {r.share:.1%} of the ladder's {nm} OI"
+    notes = []
+    tb = ob.taken_back(b["_states"], r.K, r.side, r.trade_date, r.d_oi, b["day"])
+    if _back_note(tb):
+        notes.append(_tip(_back_note(tb), _back_tip(tb, r.side)))
+    if r.left == 0:
+        notes.append("expiry day: closing — mostly settlement and roll" if r.d_oi < 0
+                     else "expiry day: opened on the contract's last day")
+    elif r.left <= 2 and r.d_oi < 0:
+        notes.append("last sessions: part of the closing may be rollover")
+    pe = b.get("prev_expiry")
+    if pe is not None and r.d_oi > 0 and r.trade_date <= pd.Timestamp(pe):
+        gap = sum(1 for d in b["_days"] if r.trade_date < d <= pd.Timestamp(pe))
+        if gap <= 2:
+            notes.append(f"roll days of the previous ({_dm(pe)} expiry) contract: part may be moved over from it")
+    if r.after_gap:
+        notes.append("no F&O file for the session before: premium change unknown")
+    if notes:
+        j = " · ".join(notes)
+        s += (f' · <span style="color:{_NOTE_ORANGE}">{j}</span>' if 'class="oah"' in j else f" · :orange[{j}]")
+    if bucket and isinstance(r.bucket, str):
+        s += f" · :gray[{r.bucket}{'' if r.trade_date == today else ' that day'}]"
+    if rank is not None:
+        s = f'<span style="{_RANK_STYLE}">{rank} →</span> ' + s
+    return s
+
+
+def _pick(where, kind: str, key: str, label: str, opts: list, default, **kw):
+    """A control whose remembered value may have left the options (another session, contract or
+    ranking): forget it rather than let Streamlit error."""
+    if st.session_state.get(key, default) not in opts:
+        st.session_state.pop(key, None)
+    if kind == "seg":
+        return where.segmented_control(label, opts, default=default, key=key, **kw)
+    return where.selectbox(label, opts, index=opts.index(default), key=key, **kw)
+
+
+def _yards(b: dict, days: list) -> dict:
+    if b["adjusted"]:
+        return {}
+    sm = b["summary"].set_index("trade_date")
+    lefts = tuple(sorted({int(sm.at[d, "left"]) for d in days if d in sm.index}))
+    return cached_stage_yards(b["day"], b["symbol"], b["inst"], b["kind"], lefts, b["gap"]) if lefts else {}
+
+
+def _top_box(b: dict, s: pd.DataFrame, by: str, days: list, span: str, quiet: str | None = None) -> None:
+    """Every strike-session of the window ranked: top 5/10/20/50, by × or by contracts, for the
+    whole window, session by session, or one session; both sides, calls or puts."""
+    c1, c2, c3, c4 = st.columns([2, 3, 2, 2.4])
+    n = _pick(c1, "seg", "oa_top_n", "Show top", list(ob.RANK_TOP), 5) or 5
+    rb = _pick(c2, "seg", "oa_top_by", "Rank by", list(ob.RANK_BY), "x", format_func=ob.RANK_BY.get,
+               help="× = the OI change against the big moves (90% point) at the SAME stage — sessions "
+                    "left to expiry — of the last 8 expiries: fair to a quiet session far from expiry. "
+                    "Contracts = the raw OI change: the last sessions before expiry fill it.") or "x"
+    side = _pick(c3, "seg", "oa_top_side", "Side", list(ob.RANK_SIDE), "both", format_func=ob.RANK_SIDE.get,
+                 help="Calls or puts alone: the same ranking with the other side taken out. "
+                      "1 = that side's top.") or "both"
+    yards = _yards(b, days)
+    no_x = rb == "x" and not yards
+    if no_x:                                   # a split, or too few earlier expiries: × cannot be had
+        rb = "oi"
+    allr = ob.ranked_cells(s, b["summary"], yards, b["gap"], b["lot"], days, rb,
+                           st.session_state.get("oa_band") or ob.BAND,
+                           ob.RANK_MIN_LOTS[b["inst"]], b["missing"])
+    if side != "both":
+        allr = allr[allr["side"] == side].reset_index(drop=True)
+    sm = b["summary"].set_index("trade_date")
+    have = sorted(set(allr["trade_date"]), reverse=True)
+    hsel = _pick(c4, "box", "oa_top_d", "Sessions", ["all", "each"] + have, "all",
+                 format_func=lambda h: ("Whole window" if h == "all" else "Session by session" if h == "each"
+                                        else f"{h:%a %d %b} · {_stage(sm.at[h, 'left'])}"))
+    sw = {"both": "", "CE": "call ", "PE": "put "}[side]
+    what = f"most unusual {sw}strike-sessions" if rb == "x" else f"biggest {sw}strike-sessions by contracts"
+    head = "⚡ No unusual move today — " if quiet else "📊 "
+    floor = ob.RANK_MIN_LOTS[b["inst"]]
+    no_x_why = ("a split / bonus in the window" if b["adjusted"] else
+                "too few earlier expiries of this kind at these stages")
+    if allr.empty:
+        st.markdown(f"**{head}nothing of {floor}+ contracts{' ' + sw.strip() if sw else ''} in {span}**")
+        return
+    b = {**b, "_states": s, "_days": sorted({*s["trade_date"].unique()}), "_nox": no_x_why if no_x else None}
+
+    def show(rows: pd.DataFrame) -> None:
+        # picked by rank, listed newest first like every list on the page; the number keeps the rank
+        rows = rows.assign(rank=range(1, len(rows) + 1)).sort_values(["trade_date", "rank"], ascending=[False, True])
+        for r in rows.itertuples():
+            _tip_line(_cell_line(r, b, by, r.rank))
+
+    if hsel == "all":
+        rows = allr.head(n)
+        title = f"the {len(rows)} {what} of {span}"
+    elif hsel == "each":
+        title = f"the {what}, top {n} in each session of {span}"
+    else:
+        rows = allr[allr["trade_date"] == hsel].head(n)
+        title = f"the {len(rows)} {what} on {hsel:%a %d %b}"
+    title += f" — {b['expiry']:%d %b} expiry contract"
+    st.markdown(f"**{head}{title if quiet else title[0].upper() + title[1:]}**"
+                + (f" · :gray[none today reaches {ob.ALERT_X:.0f}×]" if quiet else "")
+                + (f" · :orange[no × here ({no_x_why}): ranked by contracts]" if no_x else ""))
+    st.markdown(_TIP_CSS, unsafe_allow_html=True)
+    if hsel == "each":
+        for h in have:
+            g = allr[allr["trade_date"] == h]
+            st.markdown(f"**{'Today' if h == pd.Timestamp(b['day']) else format(h, '%a %d %b')} · "
+                        f"{_stage(sm.at[h, 'left'])}** · :gray[top {min(n, len(g))} of {len(g)}]")
+            show(g.head(n))
+    else:
+        show(rows)
+        pool = allr if hsel == "all" else allr[allr["trade_date"] == hsel]
+        if len(pool) > len(rows):
+            st.caption(f":gray[{len(pool) - len(rows)} more ranked below these — pick a bigger top.]")
+    if rb == "x":
+        rule = (f"× ranks each strike-session against the 90% point of |OI change| on the 17-strike ladders "
+                f"of the same stage (sessions left to expiry) in the last {ob.ALERT_EXPIRIES} {b['kind']} "
+                "expiries, each on its own ladder around its own close — so the same size counts for more far "
+                "from expiry than on the last days. A stage with too few earlier expiries is not ranked by ×. "
+                f"The yardstick never goes under {floor} contracts (thin contracts). The yardsticks use "
+                "every expiry before the session on screen."
+                + (" A monthly stage counted in sessions lands on the previous contract's expiry or roll "
+                   "days in some months: those sessions carry rollover." if b["kind"] == "monthly" else ""))
+    else:
+        rule = ("Ranked by the raw OI change in contracts; the × after it is still the stage measure. "
+                "Activity grows toward expiry, so the last sessions fill this list.")
+    st.caption((f"Listed for a quiet day: {quiet}. " if quiet else "")
+               + "Newest first; the number before → is the rank, 1 = the top of the "
+               + ("whole window" if hsel == "all" else "session") + " (ties go to the newer session)"
+               + (f", among {ob.RANK_SIDE[side]} only" if side != "both" else "") + ". " + rule
+               + f" Each session is judged on the strikes either side of its own close (◀ = the strike "
+               f"nearest it; Best / Better / Good as that day); changes under {floor} contracts are not "
+               "listed. The window follows 'Sessions' above. " + _WHO_NOTE)
+
+
+def _alerts(b: dict, s: pd.DataFrame, by: str, al: pd.DataFrame, days: list, span: str) -> None:
     y = b["yard"]
     ok = y and (np.isfinite(y.get("CE", np.nan)) or np.isfinite(y.get("PE", np.nan)))
     left = int(b["summary"]["left"].iloc[-1])
+    rule = (f"A strike-side is unusual when its OI change is ≥ {ob.ALERT_X:.0f}× the big moves (90th "
+            f"percentile) at the SAME point — {_left(left)} — of the last {y.get('n', 0) if y else 0} {b['kind']} "
+            f"expiries, and ≥ {ob.ALERT_MIN_SHARE:.0%} of that side's ladder OI.")
     if not ok:
         st.caption("⚡ Unusual moves are not judged here: too few past expiries of this kind, too "
                    "few strikes, or a split / bonus in the window.")
+        with st.expander("📊 Rank every strike-session — top 5 / 10 / 20 / 50, by contracts"):
+            _top_box(b, s, by, days, span)
         return
-    rule = (f"A strike-side is unusual when its OI change is ≥ {ob.ALERT_X:.0f}× the big moves (90th "
-            f"percentile) at the SAME point — {_left(left)} — of the last {y['n']} {b['kind']} "
-            f"expiries, and ≥ {ob.ALERT_MIN_SHARE:.0%} of that side's ladder OI.")
     if al.empty:
-        st.caption(f"⚡ No unusual move today. {rule}")
+        with st.container(border=True):
+            _top_box(b, s, by, days, span,
+                     quiet=f"no strike-side today is ≥ {ob.ALERT_X:.0f}× the usual big move {_at(left)} "
+                           f"and ≥ {ob.ALERT_MIN_SHARE:.0%} of its side's ladder OI, so nothing is flagged")
         return
+    today = pd.Timestamp(b["day"])
+    cells = ob.ranked_cells(s, b["summary"], {left: y}, b["gap"], b["lot"], [today], "oi",
+                            st.session_state.get("oa_band") or ob.BAND, 0, b["missing"])
+    rows = cells.merge(al[["K", "side"]], on=["K", "side"]).sort_values("ratio", ascending=False)
+    bb = {**b, "_states": s, "_days": sorted({*s["trade_date"].unique()})}
     with st.container(border=True):
-        st.markdown(f"**⚡ Unusual moves today — {len({*b['ladder'], *b['shown']})} strikes judged** ({len(al)})")
-        lines = [(f"{'🟢' if r.lean > 0 else '🔴' if r.lean < 0 else '⚪'} **{_k(r.K)} · {_who(r.side, r.state)} "
-                  f"{r.d_oi:+,.0f}** — {r.ratio:.1f}× the usual big move ({r.typical:,.0f}), {r.share:.1%} of "
-                  f"the ladder's {'call' if r.side == 'CE' else 'put'} OI · "
-                  + {1: "helps it UP", -1: "pushes it DOWN", 0: "no clear effect"}[int(r.lean)]
-                  + f" · :gray[{bmap.get(r.K, 'not among the strikes shown')}]") for r in al.itertuples()]
+        st.markdown(f"**⚡ Unusual moves today — {len({*b['ladder'], *b['shown']})} strikes judged** ({len(rows)})")
+        st.markdown(_TIP_CSS, unsafe_allow_html=True)
+        lines = ["▪ " + _cell_line(r, bb, by) for r in rows.itertuples()]
         for ln in lines[:_ALERT_SHOW]:
-            st.markdown(ln)
+            _tip_line(ln)
         if len(lines) > _ALERT_SHOW:
             with st.expander(f"{len(lines) - _ALERT_SHOW} more"):
                 for ln in lines[_ALERT_SHOW:]:
-                    st.markdown(ln)
-        st.caption(rule + (" Last 25 sessions (to 30 Nov 2026): 0.7 a day on Nifty, 1.9 on Bank Nifty." if b["symbol"] in ("NIFTY", "BANKNIFTY") else "")
+                    _tip_line(ln)
+        st.caption(rule + (" Last 25 sessions (to 30 Nov 2026): 0.7 a day on Nifty, 1.9 on Bank Nifty."
+                           if b["symbol"] in ("NIFTY", "BANKNIFTY") else "")
                    + " Size is not direction: on Nifty a day with such a move was followed by a "
-                     "SMALLER range (rank −0.12, t −3.9; Bank Nifty nothing).")
+                     "SMALLER range (rank −0.12, t −3.9; Bank Nifty nothing). " + _WHO_NOTE)
+    with st.expander("📊 Rank every strike-session — top 5 / 10 / 20 / 50, whole window or session by session"):
+        _top_box(b, s, by, days, span)
+
+
+_DOMINATES = 2.0      # one side's biggest move this many times the other's: that side sets the read
+
+
+def _today_read(rec: dict, y: dict, lot, floor: float) -> str:
+    """One line: what today's biggest call move and biggest put move say together, bullish /
+    bearish / range, with each side's size against the usual big move at this stage. The
+    standard OI reading of the SAME session; not a forecast."""
+    now = {sd: rec[sd]["now"] for sd in ("CE", "PE") if rec.get(sd)}
+    if not now:
+        return ""
+    size = float(lot or 1)
+    x = {}
+    for sd, r in now.items():
+        u = (y or {}).get(sd, np.nan)
+        x[sd] = r["a"] / max(u / size, floor) if u is not None and np.isfinite(u) else np.nan
+
+    def side(sd):
+        r, nm = now[sd], "calls" if sd == "CE" else "puts"
+        emo = "🟢" if r["lean"] > 0 else "🔴" if r["lean"] < 0 else "⚪"
+        xx = f", {np.floor(x[sd] * 10) / 10:.1f}× the usual" if np.isfinite(x[sd]) else ""
+        return f"{nm} {emo} {_k(r['K'])} · {_who(sd, r['state'])} {r['d_oi']:+,.0f}{xx}"
+
+    c, p = now.get("CE"), now.get("PE")
+    lc = c["lean"] if c else 0
+    lp = p["lean"] if p else 0
+    why = ""
+    if lc == 0 and lp == 0:
+        v = "⚪ CAN'T TELL"
+        why = "neither side's biggest move shows who did it (expiry day has no IV; or price and OI disagree)"
+    elif lc == 0 or lp == 0:
+        v = "🟢 BULLISH" if (lc or lp) > 0 else "🔴 BEARISH"
+        why = f"only the {'calls' if lc else 'puts'} say anything; the {'puts' if lc else 'calls'} can't tell"
+    elif np.sign(lc) == np.sign(lp):
+        v = "🟢 BULLISH" if lc > 0 else "🔴 BEARISH"
+        why = "both sides agree"
+    else:
+        big, small = ("CE", "PE") if c["a"] >= p["a"] else ("PE", "CE")
+        ratio = now[big]["a"] / max(now[small]["a"], 1e-9)
+        if ratio >= _DOMINATES:
+            v = "🟢 BULLISH" if now[big]["lean"] > 0 else "🔴 BEARISH"
+            why = (f"the sides disagree, but the {'calls' if big == 'CE' else 'puts'}' move is "
+                   f"{np.floor(ratio * 10) / 10:.1f}× the {'puts' if big == 'CE' else 'calls'}', so it leads")
+        elif c["state"] == "Short build-up" and p["state"] == "Short build-up":
+            v = "⚪ RANGE"
+            why = (f"writers on both sides: calls capping at {_k(c['K'])}, puts flooring at {_k(p['K'])}"
+                   if c["K"] > p["K"] else "writers on both sides at about the same strike")
+        elif c["state"] == "Long build-up" and p["state"] == "Long build-up":
+            v = "⚪ BIG MOVE, EITHER WAY"
+            why = "buyers on both sides: paying for a move, not a direction"
+        else:
+            v = "⚪ MIXED"
+            why = "the sides disagree and neither is twice the other"
+    weak = [sd for sd in now if np.isfinite(x[sd]) and x[sd] < 1]
+    soft = (" :gray[— " + ("both moves are" if len(weak) == len(now) == 2 else
+                            f"the {'call' if weak[0] == 'CE' else 'put'} move is") +
+            " under the usual big move for this stage: a weak read]") if weak else ""
+    return (f"**Today's read: {v}** — {why}.{soft}  \n" +
+            " · ".join(side(sd) for sd in ("CE", "PE") if sd in now))
 
 
 def _records(b: dict, s: pd.DataFrame) -> None:
-    r = ob.cycle_records(s, b["summary"], b["gap"], b["cycle_start"], b["day"])
-    if r["sessions"] < 2 or not (r.get("CE") or r.get("PE")):
-        st.caption("🏆 Biggest of the cycle: this is the cycle's first session, so there is nothing "
-                   "earlier to beat.")
+    """🏆 Today's biggest move per side against the biggest at the SAME stage of the last 8
+    expiries, then the cycle's own record (which clusters near expiry)."""
+    y = b["yard"] or {}
+    left = int(b["summary"]["left"].iloc[-1])
+    rec = ob.stage_record(s, b["summary"], y, b["gap"], b["lot"], b["day"])
+    stage = _stage(left)
+    cyc = ob.cycle_records(s, b["summary"], b["gap"], b["cycle_start"], b["day"])
+    cyc_txt = ""
+    if cyc["sessions"] >= 2 and (cyc.get("CE") or cyc.get("PE")):
+        parts = []
+        for sd, nm in (("CE", "calls"), ("PE", "puts")):
+            c = cyc.get(sd)
+            if c:
+                p = c["prev"]
+                w = c["now"] if c["record"] else p
+                tag = f"{_effect(int(w['lean']))[0]} {_who(sd, w['state'])}"
+                parts.append(f"{nm} — today's {c['now']['d_oi']:+,.0f} ({tag}) is the cycle's biggest" if c["record"]
+                             else f"{nm} — the cycle's biggest stands at {_dm(p['day'])} · {_k(p['K'])} "
+                                  f"{p['d_oi']:+,.0f} ({tag})")
+        cyc_txt = (f"**Since the cycle opened** ({cyc['start']:%a %d %b}, {cyc['sessions']} sessions): "
+                   + "; ".join(parts) + ". :gray[Activity grows toward expiry, so cycle records cluster in "
+                   "the last sessions.]")
+    if not rec:
+        st.caption(f"🏆 Biggest for this stage ({stage}): needs {4} earlier {b['kind']} expiries with this "
+                   "stage in the archive" + (" and no split / bonus in the window" if b["adjusted"] else "") + ".")
+        if cyc_txt:
+            st.markdown(cyc_txt)
         return
+    n, dates = y.get("n", 0), y.get("dates", [])
+    wk = ", ".join(f"{d:%a %d %b}" for d in dates) if len(dates) <= 4 else \
+        f"{dates[0]:%d %b} … {dates[-1]:%d %b}"
+    hits = [sd for sd in ("CE", "PE") if rec.get(sd, {}).get("record")]
     with st.container(border=True):
-        st.markdown(f"**🏆 Biggest of the cycle — {b['expiry']:%d %b} contract, since "
-                    f"{r['start']:%a %d %b} · {r['sessions']} sessions**"
-                    + (" · :orange[expiry day]" if b["summary"]["left"].iloc[-1] == 0 else ""))
+        st.markdown(f"**🏆 Biggest for this stage — {b['expiry']:%d %b} contract, {stage} · against the same "
+                    f"session of {n} earlier {b['kind']} expiries ({wk})** · 17 strikes nearest each session's close · "
+                    + (f"{len(hits)} record{'s' if len(hits) > 1 else ''} today" if hits else "no record today"))
+        read = _today_read(rec, y, b["lot"], ob.RANK_MIN_LOTS[b["inst"]])
+        if read:
+            st.markdown(read)
+        parts = []
         for sd, nm in (("CE", "call"), ("PE", "put")):
-            c = r.get(sd)
+            c = rec.get(sd)
             if not c:
                 continue
-            n, p = c["now"], c["prev"]
-            was = f"{p['day']:%d %b} · {_k(p['K'])} {_who(sd, p['state'])} {p['d_oi']:+,.0f}"
+            nw, p = c["now"], c["prev"]
+            was = f"{p['day']:%a %d %b} · {_k(p['K'])} {nm}, {p['expiry']:%d %b} expiry"
             if c["record"]:
-                st.markdown(f"{_effect(n['lean'])[0]} **{_k(n['K'])} · {_who(sd, n['state'])} {n['d_oi']:+,.0f}** — "
-                            f"biggest {nm} move of the cycle ({n['a'] / max(p['a'], 1e-9):.1f}× the "
-                            f"previous record: {was}) · {_effect(n['lean'])[2:]}")
+                note = (" · :orange[expiry day: closing — mostly settlement and roll]" if left == 0 and nw["d_oi"] < 0
+                        else "")
+                st.markdown(f"{_effect(nw['lean'])[0]} **{_k(nw['K'])} · {_who(sd, nw['state'])} {nw['d_oi']:+,.0f}** — "
+                            f"biggest {nm} move {_at(left)} in {n + 1} expiries ({nw['a'] / max(p['a'], 1e-9):.1f}× the "
+                            f"previous record {p['d_oi']:+,.0f}, {was}) · {_effect(nw['lean'])[2:]}{note}")
             else:
-                st.markdown(f"⚪ No {nm} record today — the record stands at {was}.")
-        st.caption("Each session is measured on its own 17 strikes around its own close. OI activity "
-                   "grows toward expiry, so records cluster in the last sessions.")
+                parts.append(f"{nm}s **{p['d_oi']:+,.0f}** ({was}; today's biggest {_effect(nw['lean'])[0]} "
+                             f"{nw['d_oi']:+,.0f} = "
+                             f"{nw['a'] / max(p['a'], 1e-9):.1f}×)")
+        if parts:
+            st.markdown(("Nothing today beats the biggest move of the earlier expiries at this stage — "
+                         if not hits else "Still standing at this stage — ") + " · ".join(parts) + ".")
+        if cyc_txt:
+            st.markdown(cyc_txt)
+        st.caption(f"Each side's biggest single OI change today, on the 17 strikes nearest the close, set "
+                   f"against the biggest on the session that stood at the same stage ({stage}) in each of the "
+                   f"last {ob.ALERT_EXPIRIES} {b['kind']} expiries, each on its own 17 strikes near its own "
+                   "close. Contracts at this contract's lot (the archive counts shares, so a lot change does "
+                   f"not distort it). With {n} earlier expiries a record lands by chance on about 1 session in "
+                   f"{n + 1} per side; measured Jun 2025 – Dec 2026 it came on 14% of Nifty, 8% of Bank Nifty "
+                   "and 14% of Reliance sessions per side: common, not rare. Size is not direction. "
+                   "Today's read is the standard OI reading of today's session (call writers in or put "
+                   "buyers in = bearish; put writers in or call buyers in = bullish; writers on both sides "
+                   "= range). It describes today, it does not call tomorrow: tested Jun 2025 – Dec 2026 on "
+                   "458 bullish / bearish reads, it matched today's own close 92% of the time (Nifty 96%, "
+                   "Bank Nifty 94%, Reliance 87%) but the next session's only 46%: a coin flip."
+                   + (" A monthly stage counted in sessions lands on the previous contract's expiry or roll "
+                      "days in some months: rollover can set the record." if b["kind"] == "monthly" else ""))
 
 
 def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, h: dict, now) -> None:

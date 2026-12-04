@@ -40,6 +40,7 @@ __all__ = [
     "bucket_map", "drill_strikes", "bucket_table", "strike_table", "bull_bear", "net_driver",
     "day_flow", "max_pain", "implied_vol", "session_summary", "unusual_cells", "view_ladder",
     "cycle_records", "strike_verdict", "headline", "split_center", "adjustments", "blank_prev",
+    "stage_yards", "ranked_cells", "taken_back", "stage_record",
 ]
 
 INDEX_NAME = {
@@ -832,51 +833,89 @@ def _yardstick(symbol: str, instrument: str, day, kind: str, left: int, gap, pas
     """|OI change| of every ladder cell at the SAME sessions-to-expiry in the last 8 expiries
     of the same kind, in shares. OI activity grows toward expiry, so judging a contract only
     against its own past flags every last day."""
+    return stage_yards(symbol, instrument, day, kind, [left], gap, past).get(int(left), {})
+
+
+def stage_yards(symbol: str, instrument: str, day, kind: str, lefts, gap, past=None) -> dict:
+    """{left: yardstick} for every sessions-to-expiry in `lefts`, one query for all of them.
+
+    yardstick = {n, dates, expiries, CE, PE, max}: CE / PE = the 90th percentile of |OI change|
+    (SHARES) over the 17-strike ladder of the session `left` sessions before each of the last 8
+    expiries of the same kind, each session on its own ladder around its own close; NaN under
+    ALERT_MIN_CELLS cells. max = {side: the single biggest cell: day, expiry, K, d_oi, a}.
+    A stage with fewer than 4 such sessions is left out. Only expiries before `day`; for a
+    stock, sessions before a split / bonus / demerger are dropped (another unit)."""
+    if past is None:
+        past = _past_expiries(symbol, instrument, day)
     ex = [e for e, k in zip(past["expiry"], past["kind"]) if k == kind][-ALERT_EXPIRIES:]
-    if len(ex) < 4:
+    want = sorted({int(x) for x in lefts if x is not None and np.isfinite(x) and x >= 0})
+    if len(ex) < 4 or not want:
         return {}
     cal = query_dataframe(
         """SELECT DISTINCT trade_date FROM fno_bhavcopy WHERE symbol = ? AND instrument = ?
            AND trade_date <= ? AND trade_date >= ? ORDER BY 1""",
-        [symbol, instrument, _as_date(day), (_day(ex[0]) - pd.Timedelta(days=200)).date()])
+        [symbol, instrument, _as_date(day),
+         (_day(ex[0]) - pd.Timedelta(days=200 + 2 * max(want))).date()])
     cal = [_as_date(x) for x in cal["trade_date"]]
-    pairs = []
-    for e in ex:
-        if e in cal:
-            i = cal.index(e) - left
-            if i >= 0:
-                pairs.append((cal[i], e))
+    pos = {d: i for i, d in enumerate(cal)}
+    pairs = {}                                  # (session, expiry) -> sessions left
+    for L in want:
+        for e in ex:
+            if e in pos and pos[e] - L >= 0:
+                pairs[(cal[pos[e] - L], e)] = L
     if not pairs:
         return {}
-    # a split or demerger anywhere back there: those cells are in another unit
     since = min(p[0] for p in pairs)
     if instrument == "OPTSTK":
+        # a split or demerger anywhere back there: those cells are in another unit
         cut = _adjustment_after(symbol, since, day)
-        pairs = [p for p in pairs if cut is None or p[0] >= cut]
-        if len(pairs) < 4:
+        pairs = {p: L for p, L in pairs.items() if cut is None or p[0] >= cut}
+        if not pairs:
             return {}
+        since = min(p[0] for p in pairs)
     sp = _spot_frame(symbol, since, _as_date(day))
-    cond = " OR ".join("(trade_date = ? AND expiry_date = ?)" for _ in pairs)
+    dates = sorted({p[0] for p in pairs})
+    exps = sorted({p[1] for p in pairs})
     raw = query_dataframe(
-        f"""SELECT trade_date, strike_price K, option_type side, open_interest oi,
+        f"""SELECT trade_date, expiry_date, strike_price K, option_type side, open_interest oi,
                    chg_in_oi d_oi FROM fno_bhavcopy
-            WHERE symbol = ? AND instrument = ? AND ({cond})""",
-        [symbol, instrument, *[x for p in pairs for x in p]])
+            WHERE symbol = ? AND instrument = ?
+              AND trade_date IN ({",".join("?" * len(dates))})
+              AND expiry_date IN ({",".join("?" * len(exps))})""",
+        [symbol, instrument, *dates, *exps])
+    if raw.empty:
+        return {}
     raw["trade_date"] = pd.to_datetime(raw["trade_date"])
-    cells = {"CE": [], "PE": []}
-    used = 0
-    for d, g in raw.groupby("trade_date"):
-        if d not in sp.index:
+    raw["expiry_date"] = pd.to_datetime(raw["expiry_date"])
+    acc: dict = {}
+    for (d, e), g in raw.groupby(["trade_date", "expiry_date"]):
+        L = pairs.get((_as_date(d), _as_date(e)))
+        if L is None or d not in sp.index:
             continue
-        ks = ladder_strikes(g["K"], float(sp.loc[d, "close"]), gap)
-        g = g[g["K"].isin(ks)]
-        used += 1
-        for sd in cells:
-            cells[sd].append(g.loc[g["side"] == sd, "d_oi"].abs().to_numpy(dtype="float64"))
-    out = {"n": used, "dates": sorted(_as_date(p[0]) for p in pairs)}
-    for sd, v in cells.items():
-        v = np.concatenate(v) if v else np.array([])
-        out[sd] = float(np.quantile(v, ALERT_Q)) if len(v) >= ALERT_MIN_CELLS else np.nan
+        g = g[g["K"].isin(ladder_strikes(g["K"], float(sp.loc[d, "close"]), gap))
+              & g["d_oi"].notna()]
+        a = acc.setdefault(L, {"n": 0, "dates": [], "expiries": [], "CE": [], "PE": [], "max": {}})
+        a["n"] += 1
+        a["dates"].append(_as_date(d))
+        a["expiries"].append(_as_date(e))
+        for sd in ("CE", "PE"):
+            h = g[g["side"] == sd]
+            v = h["d_oi"].abs().to_numpy(dtype="float64")
+            a[sd].append(v)
+            if len(v) and v.max() > a["max"].get(sd, {}).get("a", 0.0):
+                r = h.iloc[int(v.argmax())]
+                a["max"][sd] = dict(day=_as_date(d), expiry=_as_date(e), K=float(r["K"]),
+                                    d_oi=float(r["d_oi"]), a=float(v.max()))
+    out = {}
+    for L, a in acc.items():
+        if a["n"] < 4:
+            continue
+        y = {"n": a["n"], "dates": sorted(a["dates"]), "expiries": sorted(a["expiries"]),
+             "max": a["max"]}
+        for sd in ("CE", "PE"):
+            v = np.concatenate(a[sd]) if a[sd] else np.array([])
+            y[sd] = float(np.quantile(v, ALERT_Q)) if len(v) >= ALERT_MIN_CELLS else np.nan
+        out[L] = y
     return out
 
 
@@ -930,6 +969,148 @@ def cycle_records(states: pd.DataFrame, summary: pd.DataFrame, gap, start, day) 
             top = p.loc[p["a"].idxmax()]
             out[sd] = dict(now=t.iloc[0].to_dict(), prev=top.to_dict(),
                            record=bool(t.iloc[0]["a"] > top["a"]), n=int(len(p)))
+    return out
+
+
+# ── every strike-session ranked (the Index F&O page's ranked blocks, one session = one block) ──
+RANK_TOP = (5, 10, 20, 50)
+RANK_BY = {"x": "most unusual for its stage (×)", "oi": "most contracts"}
+RANK_SIDE = {"both": "both", "CE": "calls", "PE": "puts"}
+RANK_MIN_LOTS = {"OPTIDX": 100, "OPTSTK": 10}     # smaller changes are never listed
+BACK_WITHIN = 3                                    # sessions: 'half of it gone by' must come this soon
+_RANK_COLS = ["trade_date", "left", "K", "side", "d_oi", "a", "oi", "state", "lean", "word",
+              "ratio", "typical", "share", "px", "px0", "d_px", "iv", "iv0", "d_iv", "ivp", "vol",
+              "is_new", "bucket", "center", "spot", "d_spot", "after_gap", "raw_typical"]
+
+
+def ranked_cells(states: pd.DataFrame, summary: pd.DataFrame, yards: dict, gap, lot, days,
+                 by: str = "x", band: int = BAND, min_lots: float = 100, missing=()) -> pd.DataFrame:
+    """Every strike-side of every session in `days`, ranked best first.
+
+    Each session is judged on ITS OWN ladder: the `band` strikes either side of its own close
+    (never fewer than the 17 the yardstick rests on); the share is of that session's 17-strike
+    ladder OI. ratio = |OI change| ÷ the yardstick of its own stage (sessions left, see
+    stage_yards), so the same size counts for more far from expiry than on the last day; the
+    yardstick is never under `min_lots` (raw_typical keeps the real one). by="x": cells with no yardstick drop out; by="oi": the raw |OI change| (ratio kept, NaN
+    allowed). Changes under `min_lots` contracts and cells with no OI change (ex-date) are
+    never listed. Ties: the newer session first. `missing` = sessions with no file."""
+    if states.empty or summary.empty:
+        return pd.DataFrame(columns=_RANK_COLS)
+    sm = summary.set_index("trade_date")
+    days = [d for d in (_day(x) for x in days) if d in sm.index]
+    allday = sorted({*states["trade_date"].unique(), *(_day(m) for m in missing)})
+    prev_of = dict(zip(allday[1:], allday[:-1]))
+    after_gap = {b for a, b in zip(allday[:-1], allday[1:]) if a in {_day(m) for m in missing}}
+    s = states[states["trade_date"].isin(days)].copy()
+    if s.empty:
+        return pd.DataFrame(columns=_RANK_COLS)
+    # the strike's IV one session earlier (the previous SESSION, not the previous row)
+    ivs = states[["trade_date", "K", "side", "iv"]].rename(columns={"trade_date": "_p", "iv": "iv0"})
+    s["_p"] = s["trade_date"].map(prev_of)
+    s = s.merge(ivs, on=["_p", "K", "side"], how="left").drop(columns="_p")
+    s["d_iv"] = s["iv"] - s["iv0"]
+    size = float(lot or 1)
+    out = []
+    for d, g in s.groupby("trade_date"):
+        spot = float(sm.at[d, "spot"])
+        if not np.isfinite(spot):
+            continue
+        p = prev_of.get(d)
+        d_spot = spot - float(sm.at[p, "spot"]) if p is not None and p in sm.index else np.nan
+        listed = g.groupby("K")["oi"].sum()
+        listed = listed[listed > 0].index
+        core = ladder_strikes(listed, spot, gap)
+        judged = ladder_strikes(listed, spot, gap, max(int(band), BAND))
+        if not core:
+            continue
+        center = pick_center(core, spot)
+        bmap = bucket_map(judged, center)
+        side_oi = g[g["K"].isin(core)].groupby("side")["oi"].sum()
+        left = int(sm.at[d, "left"])
+        y = yards.get(left) or {}
+        c = g[g["K"].isin(judged) & g["d_oi"].notna()].copy()
+        c["a"] = c["d_oi"].abs()
+        c = c[(c["a"] >= min_lots) & (c["a"] > 0)]
+        if c.empty:
+            continue
+        raw_typ = c["side"].map(lambda sd: (y.get(sd, np.nan) / size) if np.isfinite(y.get(sd, np.nan))
+                                and y.get(sd, 0) > 0 else np.nan).astype("float64")
+        # a thin contract's usual move can be 2 contracts: x against that is noise, so the
+        # yardstick never goes under the listing floor (Fin Nifty's '+138 = 69x', 27 Nov 2026)
+        typ = raw_typ.clip(lower=max(float(min_lots), 1.0))
+        tot = c["side"].map(side_oi).astype("float64")
+        c = c.assign(left=left, typical=typ, raw_typical=raw_typ, ratio=c["a"] / typ,
+                     share=c["a"] / tot.where(tot > 0), bucket=c["K"].map(bmap), center=center,
+                     spot=spot, d_spot=d_spot, after_gap=d in after_gap)
+        out.append(c)
+    if not out:
+        return pd.DataFrame(columns=_RANK_COLS)
+    r = pd.concat(out, ignore_index=True)
+    for col in _RANK_COLS:
+        if col not in r:
+            r[col] = np.nan
+    r = r[_RANK_COLS]
+    if by == "oi":
+        r = r.sort_values(["a", "trade_date"], ascending=[False, False])
+    else:
+        r = r.dropna(subset=["ratio"]).sort_values(["ratio", "trade_date"], ascending=[False, False])
+    return r.reset_index(drop=True)
+
+
+def taken_back(states: pd.DataFrame, K: float, side: str, d, d_oi: float, upto=None,
+               within: int = BACK_WITHIN) -> Optional[dict]:
+    """What became of one session's OI change in the sessions after it, up to `upto`.
+    {t: first session half of it was gone (within `within` sessions) or None, t0: first session
+    all of it was gone or None, left: share still standing at the last session (can be < 0 or
+    > 1), d_oi, end: OI that session, now: OI at the last session, tn: that session}. None when
+    nothing came after. OI is one net number per strike: this says how much of the CHANGE still
+    stands, not whose contracts closed."""
+    if not d_oi or not np.isfinite(d_oi):
+        return None
+    g = states[(states["K"] == K) & (states["side"] == side)].dropna(subset=["oi"])
+    g = g.sort_values("trade_date")
+    d = _day(d)
+    if upto is not None:
+        g = g[g["trade_date"] <= _day(upto)]
+    a, z = g[g["trade_date"] <= d], g[g["trade_date"] > d]
+    if a.empty or z.empty or a["trade_date"].iloc[-1] != d:
+        return None
+    end = float(a["oi"].iloc[-1])
+    left = 1 + (z["oi"] - end) / d_oi
+    half = z["trade_date"].iloc[:within][(left.iloc[:within] <= 0.5).to_numpy()]
+    full = z["trade_date"][left <= 0]
+    return dict(t=half.iloc[0] if len(half) else None, t0=full.iloc[0] if len(full) else None,
+                left=float(left.iloc[-1]), d_oi=float(d_oi), end=end,
+                now=float(z["oi"].iloc[-1]), tn=z["trade_date"].iloc[-1])
+
+
+def stage_record(states: pd.DataFrame, summary: pd.DataFrame, yard: dict, gap, lot, day) -> dict:
+    """Today's biggest move per side on its 17-strike ladder against the biggest single move
+    at the SAME stage (sessions left) of the last 8 expiries (yard['max'], shares → contracts).
+    {side: {now: {K, d_oi, a, state, lean}, prev: {day, expiry, K, d_oi, a}, record: bool}}."""
+    out: dict = {}
+    mx = (yard or {}).get("max") or {}
+    if not mx:
+        return out
+    sm = summary.set_index("trade_date")
+    d = _day(day)
+    if d not in sm.index or not np.isfinite(sm.at[d, "spot"]):
+        return out
+    g = states[(states["trade_date"] == d) & states["d_oi"].notna()]
+    listed = g.groupby("K")["oi"].sum()
+    core = ladder_strikes(listed[listed > 0].index, float(sm.at[d, "spot"]), gap)
+    g = g[g["K"].isin(core)]
+    size = float(lot or 1)
+    for sd in ("CE", "PE"):
+        p = mx.get(sd)
+        h = g[g["side"] == sd]
+        if not p or h.empty:
+            continue
+        r = h.loc[h["d_oi"].abs().idxmax()]
+        prev = {**p, "d_oi": p["d_oi"] / size, "a": p["a"] / size}
+        now = dict(K=float(r["K"]), d_oi=float(r["d_oi"]), a=abs(float(r["d_oi"])),
+                   state=r["state"], lean=int(r["lean"]))
+        out[sd] = dict(now=now, prev=prev, record=bool(now["a"] > prev["a"]))
     return out
 
 
