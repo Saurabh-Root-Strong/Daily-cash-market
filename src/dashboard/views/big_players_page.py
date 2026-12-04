@@ -848,12 +848,13 @@ def _swing_chart(pb: dict) -> go.Figure:
                  f"<span style='color:#26a69a'>■ {l_name}</span>"
                  f"{' (left axis)' if is_fut else ''} · "
                  f"<span style='color:#ef5350'>■ {s_name}</span>{' (right axis)' if is_fut else ''}"
-                 " · ▲ = position bottom, ▼ = position peak")
+                 " · ▲▼ = position bottom / peak · <b>●</b> = date it was confirmed (known)")
     act_title = act_title + " · <b>— white line = NET</b> (above 0 bullish, below 0 bearish)"
     fig = make_subplots(rows=4, cols=1, shared_xaxes=True, row_heights=[0.29, 0.27, 0.22, 0.22],
                         vertical_spacing=0.05,
                         specs=[[{}], [{"secondary_y": True}], [{}], [{}]],
-                        subplot_titles=("Nifty 50 — each band is one swing, coloured by what FII did during it",
+                        subplot_titles=("Nifty 50 — each band is one swing, coloured by what FII did during it"
+                                        " · ▲▼ turn · <b>●</b> = date the turn was confirmed (3% reversal)",
                                         pos_title, act_title,
                                         f"{(pb.get('book') or {}).get('metric', 'FII long %')}  =  "
                                         f"{(pb.get('book') or {}).get('definition', 'FII longs ÷ (longs + shorts) in index futures')}"
@@ -903,6 +904,35 @@ def _swing_chart(pb: dict) -> go.Figure:
             textposition="top center" if top else "bottom center",
             textfont=dict(size=9.5, color="rgba(255,255,255,0.8)"), hoverinfo="skip"), row=1, col=1)
 
+    # Nifty turns: when was each one actually KNOWN? (first close 3% beyond the turn)
+    closes = h.set_index("date")["close"].astype(float)
+    leg_pct = pb.get("leg_pct", 3.0) / 100
+    for top_kind in (True, False):
+        xs, ys, dx, dy, txt = [], [], [], [], []
+        for g in closed:
+            if (g["dir"] > 0) != top_kind:
+                continue
+            e0 = pd.Timestamp(g["end"])
+            after = closes[closes.index > e0]
+            hit = (after <= g["nifty_to"] * (1 - leg_pct)) if top_kind else (after >= g["nifty_to"] * (1 + leg_pct))
+            if not hit.any():
+                continue
+            cd = hit.idxmax()
+            lag = int((closes.index > e0).cumsum()[closes.index == cd][0])
+            xs += [e0, cd, None]
+            ys += [g["nifty_to"], float(closes[cd]), None]
+            dx.append(cd)
+            dy.append(float(closes[cd]))
+            txt.append(f"{'Top' if top_kind else 'Bottom'} of {e0:%d %b} confirmed {cd:%d %b} — {lag} sessions "
+                       f"later, Nifty {float(closes[cd]):,.0f} ({(float(closes[cd]) / g['nifty_to'] - 1) * 100:+.1f}% "
+                       "from the turn). Only from here could anyone know.")
+        col = "#ef5350" if top_kind else "#26a69a"
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color=col, width=1.3, dash="dot"),
+                                 hoverinfo="skip", showlegend=False), row=1, col=1)
+        fig.add_trace(go.Scatter(x=dx, y=dy, mode="markers", marker=dict(size=8, color=col, line=dict(width=1.5,
+                                 color="white")), text=txt, hovertemplate="%{text}<extra></extra>",
+                                 showlegend=False), row=1, col=1)
+
     # ---- positions panel: what FII HOLDS, each side on its own axis
     Lr = h.get(f"{key}_L", pd.Series(np.nan, index=h.index)).astype(float) / 1000
     Sr = h.get(f"{key}_S", pd.Series(np.nan, index=h.index)).astype(float) / 1000
@@ -951,6 +981,30 @@ def _swing_chart(pb: dict) -> go.Figure:
                    "reader could first have known)" if t.get("confirmed") else "")
                 + "<extra></extra>")),
             row=2, col=1, secondary_y=(t["side"] == "S" and is_fut))
+    # when each position turn was CONFIRMED: dot on the line + dotted link from the turn
+    for side_, col, series_ in (("L", "#26a69a", Lz), ("S", "#ef5350", Sz)):
+        ser_ = pd.Series(series_.values, index=pd.to_datetime(h["date"]).values)
+        xs, ys, dx, dy, txt = [], [], [], [], []
+        for t in pts:
+            if t["side"] != side_ or not t.get("confirmed"):
+                continue
+            cd = pd.Timestamp(t["confirmed"])
+            if cd not in ser_.index or not np.isfinite(ser_[cd]):
+                continue
+            td = pd.Timestamp(t["date"])
+            xs += [td, cd, None]
+            ys += [t["value"] / 1000, float(ser_[cd]), None]
+            dx.append(cd)
+            dy.append(float(ser_[cd]))
+            txt.append(f"{'Peak' if t['kind'] == 'PEAK' else 'Bottom'} of {td:%d %b} confirmed {cd:%d %b} — "
+                       f"{t['lag']} sessions later. Only from here could anyone know.")
+        sec_ = side_ == "S" and is_fut
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color=col, width=1.3, dash="dot"),
+                                 hoverinfo="skip", showlegend=False), row=2, col=1, secondary_y=sec_)
+        fig.add_trace(go.Scatter(x=dx, y=dy, mode="markers", marker=dict(size=8, color=col, line=dict(width=1.5,
+                                 color="white")), text=txt, hovertemplate="%{text}<extra></extra>",
+                                 showlegend=False), row=2, col=1, secondary_y=sec_)
+
     # the CURRENT extreme of each side: not a turn yet -- hollow marker + the level that confirms it
     for side_, n_ in (bk.get("side_now") or {}).items():
         if not n_ or n_.get("extreme_value") is None:
