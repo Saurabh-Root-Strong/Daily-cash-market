@@ -396,6 +396,44 @@ def cached_futures_board(trade_date: date, symbol: str) -> dict:
     return get_futures_board(trade_date, symbol)
 
 
+@st.cache_resource(max_entries=1, show_spinner="Reading every futures month since 2022 "
+                   "(first view after a new F&O file: about 25 seconds)…")
+def cached_stance_panel(latest: date):
+    """One panel per newest F&O file, shared by every session and symbol (not copied per call)."""
+    from src.analytics.futures_stance import get_panel
+    return get_panel(latest)
+
+
+@st.cache_data(ttl=_TTL, max_entries=60)
+def cached_stance_board(trade_date: date, symbol: str, latest: date) -> pd.DataFrame:
+    from src.analytics import futures_stance as fs
+    p = cached_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame()
+    model, n = cached_stance_model(trade_date, latest)
+    out = fs.board(p, symbol, trade_date, model)
+    return out.assign(press_n=n) if len(out) else out
+
+
+@st.cache_data(ttl=_TTL, max_entries=30)
+def cached_stance_model(trade_date: date, latest: date):
+    from src.analytics import futures_stance as fs
+    return fs.pressure_model(cached_stance_panel(latest), trade_date)
+
+
+@st.cache_data(ttl=_TTL)
+def cached_fno_latest() -> date | None:
+    from src.analytics.futures_stance import latest_session
+    return latest_session()
+
+
+@st.cache_data(ttl=_TTL, max_entries=30)
+def cached_futures_sessions(trade_date: date, symbol: str) -> dict:
+    """Per-stock futures money, session by session, for the ranked-sessions box."""
+    from src.analytics.futures_blocks import get_session_flows
+    return get_session_flows(trade_date, symbol)
+
+
 @st.cache_data(ttl=_TTL, max_entries=20)
 def cached_stock_futures_scan(trade_date: date) -> pd.DataFrame:
     from src.analytics.futures_board import get_stock_futures_scan

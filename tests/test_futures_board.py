@@ -238,3 +238,144 @@ def test_split_day_price_is_unknown_not_a_crash(temp_db):
     assert np.isnan(r["price_chg_pct"].iloc[0]) and r["oi_matrix_signal"].iloc[0] == "Neutral"
     scan = fb.get_stock_futures_scan(D[3].date())
     assert scan["state"].iloc[0] == "Unclear" and np.isnan(scan["Day %"].iloc[0]) and "bonus" in scan["Note"].iloc[0]
+
+
+# ── price action candles ────────────────────────────────────────────────────────────────
+def ohlc(d, e, oi, o, h, l, c, vol=1000, chg=0):
+    return {**row(d, e, oi, c, vol, chg), "open_price": o, "high_price": h, "low_price": l}
+
+
+def test_session_ohlc_keeps_only_a_real_candle():
+    m = fb.prepare_months(pd.DataFrame([
+        ohlc(D[0], DEC, 650, 100, 105, 98, 101),        # real
+        ohlc(D[1], DEC, 650, 0, 0, 0, 102),             # old-format zeros
+        ohlc(D[2], DEC, 650, 100, 101, 99, 103),        # high under the close: broken
+        ohlc(D[3], DEC, 650, 100, 105, 98, 101, vol=0),  # did not trade: stale close
+    ]), 65, D[:4]).sort_values("trade_date")
+    assert m["ohlc_ok"].tolist() == [True, False, False, False]
+    assert m["high"].iloc[0] == 105 and m[["open", "high", "low"]].iloc[1:].isna().all().all()
+
+
+def test_prepare_months_without_ohlc_columns_still_works():
+    m = fb.prepare_months(pd.DataFrame([row(D[0], DEC, 650, 100.0)]), 65, D[:1])
+    assert not m["ohlc_ok"].any() and m["open"].isna().all()
+
+
+def test_contract_path_follows_one_contract_with_the_grids_word():
+    raw = pd.DataFrame([ohlc(D[0], DEC, 6500, 100, 101, 99, 100), ohlc(D[1], DEC, 7150, 100, 103, 99, 102),
+                        ohlc(D[2], DEC, 6500, 102, 102, 97, 98), ohlc(D[1], JAN, 650, 101, 104, 100, 103, chg=650)])
+    m = fb.prepare_months(raw, 65, D[:3])
+    g = fb.contract_path(m, D[:3], DEC)
+    assert g["expiry"].eq(DEC).all() and len(g) == 3                  # JAN never stitched in
+    assert g["oi0"].tolist()[1:] == [100.0, 110.0] and g["up"].tolist()[1:] == [True, False]
+    assert g["state"].tolist()[1:] == ["Long build-up", "Long unwinding"]
+    assert np.isnan(g["d_oi"].iloc[0])                                # window's first session: a level only
+    j = fb.contract_path(m, D[:3], JAN)
+    assert len(j) == 1 and j["oi0"].iloc[0] == 0.0                     # listed that day: all of it new
+    assert fb.contract_path(m, D[:3], pd.Timestamp("2027-02-23")).empty
+
+
+def test_all_months_path_is_roll_free_and_settlement_is_a_step_not_unwinding():
+    # D0: NOV 100 + DEC 50 lots · D1 (NOV expiry): 20 roll out of NOV into DEC, NOV 80 settles at the bell
+    # · D2: NOV gone, DEC +10 (a real build)
+    raw = pd.DataFrame([ohlc(D[0], D[1], 6500, 100, 101, 99, 100), ohlc(D[0], DEC, 3250, 100, 101, 99, 101),
+                        ohlc(D[1], D[1], 5200, 100, 101, 99, 100), ohlc(D[1], DEC, 4550, 100, 102, 99, 102),
+                        ohlc(D[2], DEC, 5200, 102, 104, 101, 103)])
+    m = fb.prepare_months(raw, 65, D[:3])
+    hist = fb.session_states(m, spot(D[:3], [100.0, 100.0, 101.0]), "FUTIDX")
+    g = fb.all_months_path(m, hist, D[1:3])
+    assert g["level"].tolist() == [0.0, -70.0]          # base = 150 lots the close before the window
+    assert g["d_oi"].tolist() == [0.0, 10.0]           # the roll nets to nothing; D2's own build is +10
+    assert g["gap"].iloc[1] == -80.0                    # NOV's 80 left at settlement: a step, not D2's word
+    assert g["state"].iloc[1] == "Long build-up"
+    assert g["switch"].tolist() == [False, False]       # both sessions priced off DEC (NOV expires on D1)
+
+
+def test_cycle_as_of_starts_after_the_expiry_and_uses_that_cycles_own_usual():
+    days = [pd.Timestamp(x) for x in ("2026-11-19", "2026-11-20", "2026-11-23", "2026-11-25", "2026-11-26")]
+    hist = pd.DataFrame({"trade_date": days, "is_expiry": [True, False, False, True, False],
+                         "spot": [100.0, 101.0, 102.0, 103.0, 104.0], "prev": [99.0, 100.0, 101.0, 102.0, 103.0],
+                         "oi": [1000.0, 1010.0, 1020.0, 1100.0, 1110.0], "d_oi": [5.0, 10.0, 10.0, 80.0, 10.0],
+                         "state": ["Roll", "Long build-up", "Long build-up", "Roll", "Long build-up"]})
+    usual = {days[1]: {1: 1.0, 2: 1.0}, days[4]: {1: 50.0}}
+    c = fb.cycle_as_of(hist, days[2], usual)                 # cycle from 20 Nov, 2 sessions
+    assert c["start"] == days[1] and c["sessions"] == 2 and c["usual"] == 1.0
+    e = fb.cycle_as_of(hist, days[3], usual)                 # expiry day: left out, still 2 sessions
+    assert e["sessions"] == 2 and e["usual"] == 1.0
+    n = fb.cycle_as_of(hist, days[4], usual)                 # next cycle judged by ITS own usual table
+    assert n["start"] == days[4] and n["usual"] == 50.0
+    assert fb.cycle_as_of(hist, days[0], usual) == {}        # no expiry before it in the history
+
+
+def test_usual_table_matches_usual_growth():
+    rows = []
+    days = list(pd.bdate_range("2026-01-01", periods=140))
+    exps = [days[i] for i in range(19, 140, 20)]
+    for d in days:
+        for e in exps:
+            if e >= d and (e - d).days < 70:
+                rows.append(row(d, e, 6500 + 65 * ((d.dayofyear * 7 + e.month) % 13), 100.0))
+    every = fb.prepare_months(pd.DataFrame(rows), 65, days)
+    starts = [days[e_i + 1] for e_i in (99, 119)]
+    fast = fb.usual_table(every, starts, kmax=12)
+    for s0 in starts:
+        for k in range(1, 13):
+            a, b = fast[s0][k], fb.usual_growth(every, s0, k)
+            assert (np.isnan(a) and np.isnan(b)) or a == pytest.approx(b)
+
+
+# ── the hover's contract life (Index F&O futures tooltip, one session = one candle) ─────────────
+def _every():
+    days = pd.bdate_range("2026-09-01", "2026-12-11")
+    rows = []
+    for e, first in ((pd.Timestamp("2026-11-23"), days[0]), (pd.Timestamp("2026-12-29"), pd.Timestamp("2026-09-30"))):
+        k = 0
+        for d in days:
+            if first <= d <= e:
+                k += 1
+                rows.append(dict(trade_date=d, expiry=e, oi=100.0 * k))
+    return pd.DataFrame(rows), pd.Series(np.linspace(100, 200, len(days)), index=days)
+
+
+def test_life_word_reads_oi_and_price():
+    assert fb.life_word(50, 1000, 5, 100) == "long build-up"
+    assert fb.life_word(50, 1000, -5, 100) == "short build-up"
+    assert fb.life_word(-50, 1000, 5, 100) == "short covering"
+    assert fb.life_word(-50, 1000, -5, 100) == "long unwinding"
+    assert fb.life_word(5, 1000, 5, 100) == "OI flat"                 # under 1% of the OI
+    assert fb.life_word(50, 1000, 0.1, 100).endswith("price flat")    # under 0.3%
+    assert fb.life_word(50, 1000, 5, None) == ""
+
+
+def test_contract_life_listing_previous_contract_and_window():
+    every, spot = _every()
+    life = fb.contract_life(every, spot, "2026-12-29", lot_ratio=0.5)
+    assert life["listed"] and life["dates"][0] == pd.Timestamp("2026-09-30")
+    assert life["oi"][0] == 50.0                                       # own lot
+    assert life["prev_e"] == pd.Timestamp("2026-11-23")
+    assert fb.window_start(life) == pd.Timestamp("2026-10-23")
+    r = fb.contract_runs(life, "2026-12-11")
+    assert "open before" in r["lst"] and r["opens"] is None
+    tot = sum(float(t.split("OI ")[1].split(" ")[0].replace(",", "").replace("−", "-")) for _, t in r["runs"])
+    i0 = next(i for i, d in enumerate(life["dates"]) if d >= pd.Timestamp("2026-10-23"))
+    assert tot == life["oi"][-1] - life["oi"][i0 - 1]                  # the runs add up, back to back
+    assert any("roll (23 Nov expiry)" in t for _, t in r["runs"])
+
+
+def test_first_contract_in_archive_is_not_called_listed():
+    every, spot = _every()
+    life = fb.contract_life(every, spot, "2026-11-23")
+    assert not life["listed"] and "archive" in fb.contract_runs(life, "2026-11-20")["lst"]
+
+
+def test_window_not_open_yet():
+    every, spot = _every()
+    life = fb.contract_life(every, spot, "2026-12-29")
+    life = {**life, "prev_e": pd.Timestamp("2026-12-25")}              # its window opens 25 Nov
+    assert fb.contract_runs(life, "2026-11-02")["opens"] == pd.Timestamp("2026-11-25")
+
+
+def test_life_runs_under_three_sessions():
+    d = list(pd.bdate_range("2026-12-01", periods=2))
+    r = fb.life_runs(d, [10.0, 20.0], [100.0, 101.0], 0, 1, 0.0, 99.0)
+    assert r[2] == ("", "—") and r[0][1].startswith("1 session · OI +10")
