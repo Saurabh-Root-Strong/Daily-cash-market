@@ -418,7 +418,7 @@ def _sector_signal_chart(sec_df: pd.DataFrame) -> None:
         hovermode="x unified",
         hoverlabel=dict(bgcolor="rgba(20,20,20,0.92)", bordercolor="#555", font_size=12),
     )
-    st.plotly_chart(fig, use_container_width=True, key="sector_signal_chart")
+    st.plotly_chart(fig, width="stretch", key="sector_signal_chart")
 
 
 def _sector_oi_chart(df: pd.DataFrame, prefix: str) -> None:
@@ -480,7 +480,7 @@ def _sector_oi_chart(df: pd.DataFrame, prefix: str) -> None:
         hovermode="x unified",
         hoverlabel=dict(bgcolor="rgba(20,20,20,0.92)", bordercolor="#555", font_size=12),
     )
-    st.plotly_chart(fig, use_container_width=True, key=f"sector_oi_chart_{prefix}")
+    st.plotly_chart(fig, width="stretch", key=f"sector_oi_chart_{prefix}")
 
 
 # ── All Stocks tab ────────────────────────────────────────────────────────────
@@ -631,7 +631,7 @@ def _render_all_stocks(df: pd.DataFrame, prefix: str) -> None:
     }
     disp = disp.rename(columns={k: v for k, v in col_rename.items() if k in disp.columns})
 
-    st.dataframe(disp, use_container_width=True, hide_index=True, height=580,
+    st.dataframe(disp, width="stretch", hide_index=True, height=580,
                  column_config={
                      "Roll Signal": _htc("Roll Signal",
                          help="Near vs Next month OI comparison.\n\n"
@@ -725,7 +725,7 @@ def _render_stock_table(df: pd.DataFrame, prefix: str) -> None:
         "score_pcr": "📊", "score_roll": "📊 Roll", "score_mp": "🎯",
     }
     disp = disp.rename(columns={k: v for k, v in rename.items() if k in disp.columns})
-    st.dataframe(disp, use_container_width=True, hide_index=True, column_config=_hcfg(disp))
+    st.dataframe(disp, width="stretch", hide_index=True, column_config=_hcfg(disp))
 
 
 # ── Scanner tab ───────────────────────────────────────────────────────────────
@@ -741,7 +741,7 @@ def _render_scanner(df: pd.DataFrame) -> None:
         if not top_buy.empty:
             st.plotly_chart(
                 _score_bar_chart(top_buy, title="Top Bullish", color="#00C853"),
-                use_container_width=True, key="scanner_bull_chart",
+                width="stretch", key="scanner_bull_chart",
             )
             _scanner_table(top_buy)
         else:
@@ -752,7 +752,7 @@ def _render_scanner(df: pd.DataFrame) -> None:
         if not top_sell.empty:
             st.plotly_chart(
                 _score_bar_chart(top_sell, ascending=True, title="Top Bearish", color="#D50000"),
-                use_container_width=True, key="scanner_bear_chart",
+                width="stretch", key="scanner_bear_chart",
             )
             _scanner_table(top_sell)
         else:
@@ -785,7 +785,7 @@ def _render_scanner(df: pd.DataFrame) -> None:
             height=320, template="plotly_dark",
             xaxis_tickangle=-40, margin=dict(t=50, b=80),
         )
-        st.plotly_chart(fig_heat, use_container_width=True, key="scanner_heatmap")
+        st.plotly_chart(fig_heat, width="stretch", key="scanner_heatmap")
 
     # ── Top OI + roll signal ──────────────────────────────────────────────────
     st.markdown("#### 💎 Highest Futures OI + Roll Signal")
@@ -820,7 +820,7 @@ def _render_scanner(df: pd.DataFrame) -> None:
             yaxis_title="OI (Million)", xaxis_tickangle=-40,
             margin=dict(t=50, b=80),
         )
-        st.plotly_chart(fig_oi, use_container_width=True, key="scanner_oi_chart")
+        st.plotly_chart(fig_oi, width="stretch", key="scanner_oi_chart")
 
     # ── Roll signal breakdown table ───────────────────────────────────────────
     if "roll_signal" in df.columns:
@@ -908,4 +908,4 @@ def _scanner_table(df: pd.DataFrame, show_roll: bool = True) -> None:
         "near_fut_oi": "Near OI", "next_fut_oi": "Next OI", "fut_oi": "Fut OI",
     }
     disp = disp.rename(columns={k: v for k, v in rename.items() if k in disp.columns})
-    st.dataframe(disp, use_container_width=True, hide_index=True, column_config=_hcfg(disp))
+    st.dataframe(disp, width="stretch", hide_index=True, column_config=_hcfg(disp))
