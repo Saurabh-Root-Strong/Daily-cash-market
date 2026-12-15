@@ -801,15 +801,37 @@ def blank_prev(spot: pd.DataFrame, adj) -> pd.DataFrame:
     return spot
 
 
-def contract_lot(raw: pd.DataFrame) -> Optional[int]:
+def contract_lot(raw: pd.DataFrame, fut: Optional[pd.DataFrame] = None) -> Optional[int]:
     """Lot of one expiry from its own rows: today's when enough traded, else its recent
-    sessions together. A far month with two trades gave 100 for Nifty's 50."""
+    sessions together. A far month with two trades gave 100 for Nifty's 50.
+
+    Still too thin: its rows TOGETHER with the same expiry's future (`fut`, same expiry only).
+    The front month's lot is not this one's when NSE revises lots for the later months:
+    on 25 Nov 2026 the new Feb-2027 series took 71,475 for IDEA's 36,125, 625 for
+    CHOLAFIN's 300 (174 contracts across six dates). The options' notional turnover gives a
+    close estimate; the OI of every strike plus the future picks the exact divisor."""
     last = raw["trade_date"].max()
     today = raw[raw["trade_date"] == last]
     if (today["contracts"] > 0).sum() >= 8:
         return infer_lot(today)
     recent = raw[raw["trade_date"].isin(sorted(raw["trade_date"].unique())[-20:])]
-    return infer_lot(recent) if (recent["contracts"] > 0).sum() >= 3 else None
+    if (recent["contracts"] > 0).sum() >= 3:
+        got = infer_lot(recent)
+        # a lot revised mid-contract (ABCAPITAL 3,100 -> 1,550 on 28 Oct 2026): the 20 sessions
+        # vote for the old lot; today's own OI must still divide by it, else today's trades decide
+        if got and (today["contracts"] > 0).any():
+            oi = today["open_interest"][today["open_interest"] > 0].astype("int64")
+            if len(oi) and (oi % got == 0).mean() < 0.95:
+                now = infer_lot(today)
+                if now and (oi % now == 0).mean() > (oi % got == 0).mean():
+                    return now
+        return got
+    if fut is None or fut.empty or not (fut["contracts"] > 0).any():
+        return None
+    f = fut[pd.to_datetime(fut["trade_date"]).isin(set(recent["trade_date"]))]
+    cols = ["strike_price", "close_price", "contracts", "value_lacs", "open_interest"]
+    pool = pd.concat([recent[cols], f.assign(strike_price=0.0)[cols]], ignore_index=True)
+    return infer_lot(pool) if (pool["contracts"] > 0).any() else None
 
 
 def _past_expiries(symbol: str, instrument: str, day, n_days: int = 420) -> pd.DataFrame:
@@ -1006,7 +1028,9 @@ def ranked_cells(states: pd.DataFrame, summary: pd.DataFrame, yards: dict, gap, 
         return pd.DataFrame(columns=_RANK_COLS)
     # the strike's IV one session earlier (the previous SESSION, not the previous row)
     ivs = states[["trade_date", "K", "side", "iv"]].rename(columns={"trade_date": "_p", "iv": "iv0"})
-    s["_p"] = s["trade_date"].map(prev_of)
+    # astype: a contract's listing day has no previous session, and an all-NaN key is float
+    # (the merge then refused: every new month on its first day, 28 Oct 2026)
+    s["_p"] = s["trade_date"].map(prev_of).astype("datetime64[ns]")
     s = s.merge(ivs, on=["_p", "K", "side"], how="left").drop(columns="_p")
     s["d_iv"] = s["iv"] - s["iv0"]
     size = float(lot or 1)
@@ -1133,11 +1157,13 @@ def _front_lot(fut: pd.DataFrame, day) -> Optional[int]:
     return infer_lot(d)
 
 
-def _futures(fut: pd.DataFrame, inst: str, lot) -> pd.DataFrame:
+def _futures(fut: pd.DataFrame, inst: str, lot, sessions=None) -> pd.DataFrame:
     """The futures row over the grids: futures_board's own all-months read, so the two pages
-    can never name the same session differently."""
+    can never name the same session differently. `lot` must be the FRONT future's lot, as on
+    the Futures page: the option expiry's own lot differs after a revision (BHEL Jan-2027
+    1,250 vs 2,625: the row showed futures OI 2.1x too big, and its 10-lot quiet floor moved)."""
     from src.analytics import futures_board as fb
-    m = fb.prepare_months(fut, lot)
+    m = fb.prepare_months(fut, lot, sessions)
     return fb.session_states(m, pd.DataFrame(columns=["open", "high", "low", "close", "prev"]), inst)
 
 
@@ -1172,7 +1198,8 @@ def get_board(trade_date, symbol: str, expiry, gap: Optional[float] = None) -> d
                           [start, day])
     sessions = list(pd.to_datetime(cal["trade_date"])) if not cal.empty else None
     fut = _futures_rows(symbol, inst, max(start, adj) if adj else start, day)
-    lot = contract_lot(raw) or _front_lot(fut, day) or infer_lot(today)
+    same = fut[pd.to_datetime(fut["expiry_date"]) == _day(exp)] if not fut.empty else fut
+    lot = contract_lot(raw, same) or _front_lot(fut, day) or infer_lot(today)
     chain = prepare_chain(raw, lot, sessions)
     if adj:      # the ex-date session compares two units: no change, no word
         first = chain["trade_date"] == chain["trade_date"].min()
@@ -1196,7 +1223,10 @@ def get_board(trade_date, symbol: str, expiry, gap: Optional[float] = None) -> d
     choices = gap_choices(step, symbol)
     auto = auto_gap(choices, step, now["spot"], now["straddle"], symbol)
     g = float(gap) if gap else auto
-    ladder = ladder_strikes(ks, float(now["spot"]), g) if np.isfinite(now["spot"]) else sorted(ks)[:17]
+    # no level at all (no stored close, no strike traded on both sides): the middle of the chain,
+    # not its 17 lowest strikes
+    ladder = ladder_strikes(ks, float(now["spot"]) if np.isfinite(now["spot"])
+                            else float(np.median(ks)) if ks else 0.0, g)
     past = _past_expiries(symbol, inst, day)
     kinds = classify_expiries([*(_as_date(x) for x in _expiry_rows(day, symbol, inst)["expiry_date"]),
                                *past["expiry"]])
@@ -1216,7 +1246,7 @@ def get_board(trade_date, symbol: str, expiry, gap: Optional[float] = None) -> d
         off_money=bool(ladder) and np.isfinite(now["spot"]) and abs(
             pick_center(ladder, now["spot"]) - now["spot"]) > max(g or 0, 0.004 * now["spot"]),
         prev_expiry=prev_exp, cycle_start=cycle_start,
-        missing=miss, yard=yard, adjusted=adj, futures=_futures(fut, inst, lot),
+        missing=miss, yard=yard, adjusted=adj, futures=_futures(fut, inst, _front_lot(fut, day) or lot, sessions),
         known=sessions_known(exp))
 
 
@@ -1273,6 +1303,9 @@ def get_stock_option_scan(trade_date) -> pd.DataFrame:
     y = d[d["trade_date"] != _day(day)][["symbol", "K", "side", "px", "vol"]]
     m = t.merge(y, on=["symbol", "K", "side"], how="left", suffixes=("", "0"))
     m["d_px"] = (m["px"] - m["px0"]).where((m["vol"] > 0) & (m["vol0"] > 0))
+    # an untraded strike's close is an old price carried forward (trap 3): it must not reach the
+    # forward or the straddle (COROMANDEL 4 Dec 2026: expected move 15.2% from stale quotes, 6.3% real)
+    m["px"] = m["px"].where((m["vol"] > 0) & (m["px"] > 0))
     m = m.rename(columns={"chg": "d_oi"})
     for c in ("oi", "d_oi", "px", "vol"):
         m[c] = m[c].astype("float64")

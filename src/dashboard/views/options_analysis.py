@@ -405,8 +405,7 @@ def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin
         if by == "IV" and h["left"] == 0:
             st.caption("⚠️ Expiry day: IV has no meaning with no time left, so today's column is blank.")
         s = ob.apply_states(b["chain"], by)
-        days = sorted(d for d in {*b["chain"]["trade_date"], *b["missing"]} if d <= pd.Timestamp(b["day"]))
-        days = [d for d in days if d >= b["cycle_start"]] if span == "cycle" else days[-int(span):]
+        days = _span_days(b, span)
         _strike_table(b, s, ks, by, h)
 
         v = s[s["K"].isin(ks) & s["trade_date"].isin(days)].copy()
@@ -456,7 +455,7 @@ def _drill(b: dict, h: dict, pick: str, clicked: bool, bmap: dict, et, key, twin
         _tug(v, blk, x, title)
         _alerts(b, s, by, al, days, "this cycle" if span == "cycle" else f"the last {len(days)} sessions")
         _records(b, s)
-        _drivers(b, v, ks, lab, days, flagged, h, now)
+        _drivers(b, s, ks, lab, flagged, h, now, et, key)
         st.caption(
             "⚠️ **What the colours can and cannot tell.** Tested on every session of Jan 2022 – Nov "
             "2026 with this page's own code (nearest expiry, 17 strikes). **Premium:** the day's net "
@@ -1153,22 +1152,125 @@ def _records(b: dict, s: pd.DataFrame) -> None:
                       "days in some months: rollover can set the record." if b["kind"] == "monthly" else ""))
 
 
-def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, h: dict, now) -> None:
-    if len(ks) > _PANELS and not st.toggle(
-            f"Draw the per-strike panels for all {len(ks)} strikes (slow)", key="oa_panels"):
-        ks = sorted(sorted(ks, key=lambda k: (abs(k - h["spot"]), k))[:_PANELS])
-        st.caption(f"Panels: the {_PANELS} strikes nearest the close.")
-        v = v[v["K"].isin(ks)]
-    nd = ob.net_driver(v)
-    if nd.empty:
-        return
-    pos = {d: i for i, d in enumerate(days)}
-    names = [f"{d:%d %b}" for d in days]
+_DRV_STYLES = ("Candles", "Line")
+_DRV_DOJI = 0.012      # a body thinner than this share of the strike's own range is drawn this thick
+_DRV_W = 0.34          # half a candle's width, in sessions
+
+
+def _drv_candles(nd: pd.DataFrame) -> pd.DataFrame:
+    """Candle fields on the per-strike frame (eqbtst's driver candles, one per SESSION): open =
+    where calls − puts stood at the previous session's close (y0), close = this session's.
+    No wicks: the archive holds one OI figure per contract per session, so the swing inside the
+    day is unknown — drawing one would invent it. A flat body keeps a thin visible thickness,
+    sized on the strike's own range (each panel has its own scale). A session after a hole in
+    the archive gets no body: the total across the hole is known, the path is not."""
+    c = nd.copy()
+    lo_b, hi_b = np.fmin(c["y0"], c["level"]), np.fmax(c["y0"], c["level"])
+    g = c.assign(_lo=lo_b, _hi=hi_b).groupby("K")
+    rng = (g["_hi"].transform("max") - g["_lo"].transform("min")).clip(lower=1.0)
+    eps = rng * _DRV_DOJI / 2
+    thin = (hi_b - lo_b) < 2 * eps
+    mid = (lo_b + hi_b) / 2
+    c["b_lo"] = np.where(thin, mid - eps, lo_b)
+    c["b_hi"] = np.where(thin, mid + eps, hi_b)
+    c["xa"], c["xb"] = c["x"] - _DRV_W, c["x"] + _DRV_W
+    c["cand"] = c["effect"] != "gap"
+    c["ohlc"] = [f"{_signed(o)} → {_signed(cl)}" for o, cl in zip(c["y0"], c["level"])]
+    return c
+
+
+def _signed(v) -> str:
+    return ("−" if v < 0 else "+" if v > 0 else "") + _short(v)
+
+
+_SPANS = ["cycle", 5, 10, 20, 40]
+
+
+def _drv_cross(X, Y, tip: list, n: int) -> list:
+    """Dashed crosshair on the session nearest the pointer, in EVERY strike's panel at once (the
+    selection is on the session, so all panels show the same day, each at its own level, printed).
+    An invisible wide point per session catches the pointer and carries the whole tooltip
+    (eqbtst lesson: the nearest-point layer sits over the bodies). Every layer keeps the panel's
+    x / y axis: a helper with axis=None erases it (DCM futures trap, 7 Dec 2026)."""
+    sel = alt.selection_point(nearest=True, on="pointermove", encodings=["x"], empty=False,
+                              clear="pointerout")
+    rs = dict(color="#cfd5df", strokeDash=[3, 3], strokeWidth=1, opacity=0.9)
+    t = dict(dy=-10, fontSize=12, fontWeight="bold", color="#ffffff")
+    lbl = alt.Chart().transform_filter(sel).transform_calculate(
+        xl="datum.sess + '  ' + (datum.level > 0 ? '+' : '') + format(datum.level, ',.0f')")
+    # the printed value grows inward: from the right half of the panel it would run off the edge
+    right = f"datum.x >= {max(n - 1, 1) * 0.6}"
+    out = [alt.Chart().mark_point(opacity=0, size=700).encode(x=X, y=Y, tooltip=tip).add_params(sel),
+           alt.Chart().mark_rule(**rs).encode(x=X).transform_filter(sel),
+           alt.Chart().mark_rule(**rs).encode(y=Y).transform_filter(sel)]
+    # each value twice: a dark outline first, so the white text reads over a green / red body
+    for halo in (dict(stroke="#0e1117", strokeWidth=4, strokeJoin="round"), {}):
+        out += [lbl.transform_filter(f"!({right})").mark_text(align="left", dx=8, **t, **halo)
+                .encode(x=X, y=Y, text="xl:N"),
+                lbl.transform_filter(right).mark_text(align="right", dx=-8, **t, **halo)
+                .encode(x=X, y=Y, text="xl:N")]
+    return out
+
+
+def _span_days(b: dict, span) -> list:
+    """The sessions a Sessions choice covers: every session of this contract in the archive up to
+    the page's day (holes included, so a missing file shows as a gap), the last `span` of them or
+    those since the previous expiry. Never empty while the contract has today."""
+    days = sorted(d for d in {*b["chain"]["trade_date"], *b["missing"]} if d <= pd.Timestamp(b["day"]))
+    pick = [d for d in days if d >= b["cycle_start"]] if span == "cycle" else days[-int(span):]
+    return pick or days[-1:]
+
+
+def _drv_span(where):
+    """Sessions for the per-strike panels alone: follows the page's Sessions until changed here;
+    changing the page's one again brings it back in step. Set through session state only (a keyed
+    widget given default= as well makes Streamlit warn)."""
+    page = st.session_state.get("oa_span", 10) or 10
+    page = page if page in _SPANS else 10
+    if st.session_state.get("_oa_drv_page") != page or st.session_state.get("oa_drv_span") not in _SPANS:
+        st.session_state["oa_drv_span"] = page
+    st.session_state["_oa_drv_page"] = page
+    return where.segmented_control(
+        "Sessions", _SPANS, key="oa_drv_span", format_func=lambda x: "this cycle" if x == "cycle" else f"last {x}",
+        help="Starts as the page's Sessions and follows it when that changes; change it here to widen or "
+             "narrow these panels alone (the grids above keep the page's). This cycle = the sessions since "
+             "the previous expiry.") or page
+
+
+def _drivers(b: dict, s: pd.DataFrame, ks: list, lab, flagged: set, h: dict, now, et=None, key=None) -> None:
     chg = h["spot"] - h["prev"]
     col = "green" if chg > 0 else "red" if chg < 0 else "gray"
     px = (f" · **{_name(b['symbol'])}** prev close **{_n(h['prev'], ',.2f')}** · open **{_n(now['open'], ',.2f')}** "
           f"· close :{col}[**{_n(h['spot'], ',.2f')}** ({_n(chg, '+,.2f')})]")
     st.markdown("**Each strike — calls − puts OI change, and who moved it**" + px)
+    c1, c2, c3 = st.columns([1, 2.4, 2], vertical_alignment="bottom")
+    if et is not None and key in st.session_state:
+        # a third copy of the page's expiry picker, so the contract can be switched while reading the
+        # panels; the page's own picker stays the one source (copied in before drawing, written back
+        # on change), as with the copy above the PUTS grid
+        k3 = key.replace("oa_exp_", "oa_exp3_", 1)
+        st.session_state[k3] = st.session_state[key]
+        _expiry_pick(c3, et, k3, key, "Expiry (changes the whole page)")
+    style = _pick(c1, "seg", "oa_drv_style", "Chart", list(_DRV_STYLES), _DRV_STYLES[0],
+                  help="Candles = one candle per session per strike, from where calls − puts stood at "
+                       "the previous close to where it stands at this one (no wicks: the archive has "
+                       "one OI figure per session). Line = the coloured line.") or _DRV_STYLES[0]
+    candles = style == "Candles"
+    span = _drv_span(c2)
+    days = _span_days(b, span)
+    if span != "cycle" and len(days) < int(span):
+        st.caption(f"The {b['expiry']:%d %b} contract has only {len(days)} session{'s' if len(days) != 1 else ''} "
+                   f"in the archive (since {days[0]:%d %b}): last {span} shows all of them.")
+    if len(ks) > _PANELS and not st.toggle(
+            f"Draw the per-strike panels for all {len(ks)} strikes (slow)", key="oa_panels"):
+        ks = sorted(sorted(ks, key=lambda k: (abs(k - h["spot"]), k))[:_PANELS])
+        st.caption(f"Panels: the {_PANELS} strikes nearest the close.")
+    nd = ob.net_driver(s[s["K"].isin(ks) & s["trade_date"].isin(days)])
+    if nd.empty:
+        st.caption("No positions at these strikes in the sessions chosen.")
+        return
+    pos = {d: i for i, d in enumerate(days)}
+    names = [f"{d:%d %b}" for d in days]
     nd["x"] = nd["trade_date"].map(pos)
     nd["strike"] = [lab(k) for k in nd["K"]]
     g = nd.groupby("K")
@@ -1203,25 +1305,55 @@ def _drivers(b: dict, v: pd.DataFrame, ks: list, lab, days: list, flagged: set, 
            alt.Tooltip("dC:Q", title="calls' OI change", format="+,.0f"), alt.Tooltip("c_word:N", title="calls: who"),
            alt.Tooltip("dP:Q", title="puts' OI change", format="+,.0f"), alt.Tooltip("p_word:N", title="puts: who")]
     X = alt.X("x:Q", title=None, axis=ax, scale=xs)
-    Y = alt.Y("level:Q", title=None, scale=ys, axis=alt.Axis(format="~s", labelFontSize=10))
-    seg = alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
-        x=alt.X("x0:Q", title=None, axis=ax, scale=xs), x2="x:Q",
-        y=alt.Y("y0:Q", title=None, scale=ys), y2="level:Q", tooltip=tip,
-        color=alt.Color("effect:N", title=None, legend=alt.Legend(orient="bottom"), scale=alt.Scale(
-            domain=[*_EFFECT[:2], "small move", _EFFECT[2], "gap"],
-            range=["#22b864", "#e04848", "#8a93a3", "#8a93a3", "#4a505a"])))
+    yax = alt.Axis(format="~s", labelFontSize=10, tickCount=6 if candles else alt.Undefined,
+                   gridOpacity=0.12 if candles else alt.Undefined)
+    Y = alt.Y("level:Q", title=None, scale=ys, axis=yax)
+    col = alt.Color("effect:N", title=None, legend=alt.Legend(orient="bottom"), scale=alt.Scale(
+        domain=[*_EFFECT[:2], "small move", _EFFECT[2], "gap"],
+        range=["#22b864", "#e04848", "#8a93a3", "#8a93a3", "#6b7280" if candles else "#4a505a"]))
+    if candles:
+        nd = _drv_candles(nd)
+        tip.insert(3, alt.Tooltip("ohlc:N", title="candle open → close"))
+        # every layer carries the same x / y axis: one with axis=None erases the panel's axis
+        body_layers = [
+            alt.Chart().transform_filter("!datum.cand").mark_rule(strokeWidth=2, strokeDash=[4, 4]).encode(
+                x=alt.X("x0:Q", title=None, axis=ax, scale=xs), x2="x:Q",
+                y=alt.Y("y0:Q", title=None, scale=ys, axis=yax), y2="level:Q", color=col, tooltip=tip),
+            alt.Chart().transform_filter("datum.cand").mark_bar().encode(
+                x=alt.X("xa:Q", title=None, axis=ax, scale=xs), x2="xb:Q",
+                y=alt.Y("b_lo:Q", title=None, scale=ys, axis=yax), y2="b_hi:Q", color=col, tooltip=tip)]
+    else:
+        body_layers = [alt.Chart().mark_rule(strokeWidth=3, strokeCap="round").encode(
+            x=alt.X("x0:Q", title=None, axis=ax, scale=xs), x2="x:Q",
+            y=alt.Y("y0:Q", title=None, scale=ys, axis=yax), y2="level:Q", tooltip=tip, color=col)]
     txt = dict(fontSize=11, fontWeight="bold", color="#f2f4f7")
     has = alt.Chart().transform_filter("datum.lab != ''")
     ch = alt.layer(
-        alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(y=alt.datum(0)), seg,
-        has.mark_circle(size=60, color="#f2f4f7").encode(x=X, y=Y, tooltip=tip),
+        alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(y=alt.datum(0)), *body_layers,
+        has.mark_circle(size=60, color="#f2f4f7", stroke="#0e1117", strokeWidth=1.5).encode(x=X, y=Y, tooltip=tip),
         has.transform_filter("datum.up").mark_text(dy=-13, **txt).encode(x=X, y=Y, text="lab:N"),
         has.transform_filter("!datum.up").mark_text(dy=15, **txt).encode(x=X, y=Y, text="lab:N"),
-        data=nd.drop(columns=["trade_date"])).properties(width=455, height=190).facet(
+        *_drv_cross(X, Y, tip, len(days)),
+        data=nd.drop(columns=["trade_date"])).properties(width=455, height=230 if candles else 190).facet(
         facet=alt.Facet("strike:N", sort=[lab(q) for q in sorted(ks)], title=None,
                         header=alt.Header(labelFontSize=12, labelFontWeight="bold")),
         columns=2).resolve_scale(y="independent").resolve_axis(x="independent")
-    st.altair_chart(ch, width="content")
+    # keyed by style: a new key = a fresh chart in the browser (eqbtst: the switch did not
+    # repaint the old one, 6 Dec 2026)
+    st.altair_chart(ch, width="content", key=f"oa_drv_{style}")
+    if candles:
+        st.caption(
+            "**Candles: one per session per strike.** Each candle runs from where calls − puts stood "
+            "at the previous session's close (open) to where it stands at this one (close); the first "
+            "opens at 0, the start of the window. A candle rising = more calls added than puts that "
+            "session, falling = more puts. **Colour is NOT up / down** — as on the line, it is what the "
+            "session did to the underlying, both sides counted: 🟢 helps it up, 🔴 pushes it down, grey "
+            "= a small move (under 10% of the strike's biggest). So a red candle rising = call writing; "
+            "a green candle falling = put writing. **No wicks:** NSE's archive keeps one OI figure per "
+            "contract per session, so how far it swung inside the day is not known — the live board "
+            "(Equity BTST → Index F&O) has wicks from its intraday readings, this page cannot. A thin "
+            "bar = the session barely moved it. Dashed = a session missing from the archive (total "
+            "known, path not). Labels: who drove the biggest moves.")
     st.caption("The line = calls' OI change minus puts', added up over the sessions shown (above the "
                "dashed 0 = more calls added). Each piece is one session, coloured by what it did to "
                "the underlying, both sides counted. **A rise is not bullish by itself** — a red rise "

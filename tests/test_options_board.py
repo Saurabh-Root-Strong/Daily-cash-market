@@ -360,3 +360,45 @@ def test_ladder_away_from_the_money_is_said(board_db):
         c.execute("UPDATE fno_bhavcopy SET open_interest = 0 WHERE strike_price BETWEEN 24800 AND 26400 AND instrument = 'OPTIDX'")
     b = ob.get_board(board_db[-1], "NIFTY", date(2026, 12, 1))
     assert b["off_money"]
+
+
+# ── lot of a thin far month (IDEA Feb-2027 on 25 Nov 2026: front lot 71,475, its own 36,125) ──
+def _thin_far_month():
+    lot = 36125
+    opts = pd.DataFrame([row(D1, 12.0, "CE", lot * n, 0.5, vol=0, value=0.0) for n in (3, 7, 11, 17, 4, 9)]
+                        + [row(D1, 11.0, "PE", lot * 5, 0.6, vol=2, value=2 * lot * 11.6 / 1e5)])
+    opts["trade_date"] = pd.to_datetime(opts["trade_date"])
+    fut = pd.DataFrame([dict(trade_date=D1, expiry_date=pd.Timestamp("2027-02-23"), close_price=11.93,
+                             open_interest=lot * 86, chg_in_oi=0, contracts=105,
+                             value_lacs=105 * lot * 12.0 / 1e5)])
+    return opts, fut
+
+
+def test_thin_far_month_takes_its_own_lot_with_its_future():
+    opts, fut = _thin_far_month()
+    assert ob.contract_lot(opts) is None                  # under 3 traded rows: not alone
+    assert ob.contract_lot(opts, fut) == 36125            # with the same expiry's future
+
+
+def test_thin_far_month_without_a_future_stays_unknown():
+    opts, fut = _thin_far_month()
+    assert ob.contract_lot(opts, fut.assign(contracts=0)) is None
+
+
+def test_lot_revised_mid_contract_follows_today():
+    old, new = 3100, 1550
+    rows = [row(D1, 300 + i, "CE", old * (i + 2), 5.0, vol=10, value=10 * old * (305 + i) / 1e5) for i in range(4)]
+    rows += [row(D2, 300 + i, "CE", new * (2 * i + 3), 5.0, vol=0, value=0.0) for i in range(6)]
+    rows += [row(D2, 310, "PE", new * 5, 4.0, vol=2, value=2 * new * 314 / 1e5)]
+    r = pd.DataFrame(rows)
+    r["trade_date"] = pd.to_datetime(r["trade_date"])
+    assert ob.contract_lot(r) == new
+
+
+def test_ranking_on_a_contracts_first_session():
+    c = ob.apply_states(chain([row(D3, k, sd, 6500 * 3, 10.0, chg=6500 * 3) for k in (100, 110, 120, 130, 140)
+                               for sd in ("CE", "PE")]))
+    c["iv"] = np.nan
+    sm = pd.DataFrame(dict(trade_date=[D3], spot=[120.0], left=[20]))
+    r = ob.ranked_cells(c, sm, {}, 10.0, 65, [D3], "oi", 8, 1)
+    assert len(r) == 10

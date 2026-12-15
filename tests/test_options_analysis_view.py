@@ -41,10 +41,34 @@ def _run(**state):
 
 
 @pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
+def test_expiry_picker_by_the_panels_switches_the_whole_page():
+    at = AppTest.from_function(_render_page, default_timeout=300)
+    at.run()
+    assert not at.exception
+    sym = at.session_state["oa_index"]
+    k1, k2, k3 = (f"oa_exp{n}_{sym}" for n in ("", "2", "3"))
+    box = at.selectbox(key=k3)
+    assert box.value == at.session_state[k1]
+    was = box.value
+    box.select_index(0 if box.index else 1).run()
+    assert not at.exception, "; ".join(str(e.message) for e in at.exception)
+    other = at.session_state[k3]
+    assert other != was
+    # the page's own picker and the copy above the PUTS grid follow
+    assert at.session_state[k1] == other
+    assert at.selectbox(key=k1).value == other and at.selectbox(key=k2).value == other
+    assert at.selectbox(key=k3).value == other
+
+
+@pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
 @pytest.mark.parametrize("state", [
     {},
     {"oa_top_by": "oi", "oa_top_side": "PE", "oa_top_d": "each", "oa_top_n": 10, "oa_by": "IV"},
     {"oa_view": "Stock options"},
+    {"oa_drv_style": "Line"},
+    {"oa_drv_style": "Candles", "oa_span": 40},
+    {"oa_span": 5, "_oa_drv_page": 5, "oa_drv_span": 40},      # panels wider than the page
+    {"oa_drv_span": "cycle", "_oa_drv_page": 10},
 ])
 def test_page_renders_with_the_ranked_box(state):
     body = _run(**state)
