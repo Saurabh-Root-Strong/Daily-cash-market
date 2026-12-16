@@ -14,6 +14,7 @@ All numbers come from src/analytics/options_board.py; this file only draws.
 from __future__ import annotations
 
 from datetime import date
+from functools import partial
 
 import altair as alt
 import numpy as np
@@ -21,9 +22,10 @@ import pandas as pd
 import streamlit as st
 
 from src.analytics import options_board as ob
+from src.analytics import options_stance as osn
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_option_universe, cached_options_board,
-    cached_option_expiry_table, cached_stage_yards, cached_stock_option_scan,
+    cached_option_expiry_table, cached_options_stance, cached_stage_yards, cached_stock_option_scan,
 )
 
 _NAMES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty",
@@ -151,6 +153,82 @@ def _expiry_pick(box, et: pd.DataFrame, key: str, twin: str, label: str):
                          on_change=_sync, args=(key, twin))
 
 
+# ── expiry by expiry: one row per contract (the futures page's month-by-month table) ──────
+_SN_TINT = {"▲ BULLISH": "background-color:#1f6f43;color:#fff", "▼ BEARISH": "background-color:#7a2a2a;color:#fff"}
+
+
+def _sn_share(v) -> str:
+    return "—" if not np.isfinite(v) else "under 1%" if 0 < v < 0.01 else f"{v:.0%}"
+
+
+def _sn_cells(r, name: str) -> dict:
+    e = pd.Timestamp(r["expiry"])
+    r = {**r, "oi_share_txt": _sn_share(r["oi_share"])}
+    tag = f" ({r['kind']})" if r["slot"] == "big" else ""
+    con = f"{osn.SLOT_NAME[r['slot']]} · {e:%d %b}{tag} · {_left(int(r['left']), bool(r['left_known']))}"
+    f = lambda v, fmt: format(v, fmt) if v is not None and np.isfinite(v) else "—"   # noqa: E731
+    if not np.isfinite(r.get("spot", np.nan)):
+        return {"Contract": con, "Share of OI": r["oi_share_txt"], "Positions say": "—"}
+    flow = (f"{f(r['flow5'], '+.0%')} over {int(r['n_flow'])} session{'s' if r['n_flow'] != 1 else ''}"
+            f" · today {f(r['flow1'], '+.0%')}").replace("-", "−")
+    rng = (f"{r['lo']:,.0f} – {r['hi']:,.0f} (±{r['move_pct']:.2f}%)" if np.isfinite(r["straddle"])
+           else "— no at-the-money straddle traded")
+    pcr = f"{f(r['pcr'], '.2f')} (was {f(r['pcr_prev'], '.2f')})"
+    walls = f"{_k(r['put_wall'])} · {_k(r['call_wall'])}"
+    base = r["F"] if np.isfinite(r["F"]) else r["spot"]
+    mp = f"{_k(r['max_pain'])} ({(r['max_pain'] / base - 1) * 100:+.1f}%)".replace("-", "−") \
+        if np.isfinite(r["max_pain"]) else "—"
+    sk = r["skew"]
+    skew = ("—" if not np.isfinite(sk) else "even" if abs(sk) < 0.5 else
+            f"puts {sk:.1f} pts dearer" if sk > 0 else f"calls {-sk:.1f} pts dearer")
+    iv = f"{f(r['iv'], '.1f')}% · {skew}"
+    q = r["iv_rv"]
+    word = osn.iv_word(q)
+    vs = f"{q:.2f}× · {word}" if np.isfinite(q) else "—"
+    m = osn.STUDY["wide"].get(r["slot"])
+    mid = r["F"] if np.isfinite(r["F"]) else r["spot"]
+    wide = (f"{mid - m * r['straddle']:,.0f} – {mid + m * r['straddle']:,.0f}" if m and np.isfinite(r["straddle"])
+            else "—")
+    return {"Contract": con, "Share of OI": r["oi_share_txt"],
+            "Positions say": osn.STANCE_CHIP.get(r["stance"], "—"), "Helping − pushing": flow,
+            "Range priced to expiry": rng, "Wider range": wide, "PCR": pcr, "Put wall · call wall": walls, "Max pain": mp,
+            "ATM IV · skew": iv, "Options' price vs recent moves": vs}
+
+
+def _sn_open(key: str, tkey: str, exps: list) -> None:
+    rows = st.session_state.get(tkey, {}).get("selection", {}).get("rows", [])
+    if rows and rows[0] < len(exps):
+        st.session_state[key] = exps[rows[0]]
+
+
+def _expiry_table(day: date, symbol: str, key: str) -> None:
+    t = cached_options_stance(day, symbol)
+    name = _name(symbol)
+    st.markdown(f"**Expiry by expiry — what the positions say** · {name} after the close of {day:%d %b %Y}")
+    if t is None or t.empty:
+        st.caption("No contract with a session left to read.")
+        return
+    rows = pd.DataFrame([_sn_cells(r, name) for _, r in t.iterrows()])
+    sty = rows.style.map(lambda v: _SN_TINT.get(v, ""), subset=["Positions say"])
+    tkey = f"oa_sn_tbl_{symbol}"
+    exps = list(t["expiry"])
+    st.dataframe(sty, hide_index=True, width="stretch", key=tkey, on_select=partial(_sn_open, key, tkey, exps),
+                 selection_mode="single-row",
+                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in osn.COLUMN_HELP.items()})
+    notes = []
+    if ((t["slot"] == "week") & (t["left"] <= 1)).any():
+        notes.append("this week's contract has one session left: its positions are mostly settlement, and its "
+                     "range is one day's")
+    thin = t[t["stance"] == "quiet"]
+    if len(thin):
+        notes.append("QUIET = under " + f"{osn.FLOW_LOTS:,} contracts or {osn.FLOW_MIN:.0%} of the book changed hands "
+                     "with a readable side in 5 sessions: " + ", ".join(f"{pd.Timestamp(e):%d %b}" for e in thin["expiry"]))
+    if notes:
+        st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
+    st.caption(osn.VERDICT_TEXT + " Click a row to open that contract below. Hover a column title for its "
+               "definition and the numbers behind it.")
+
+
 # ── the board ───────────────────────────────────────────────────────────────────────────
 def _board_page(day: date, symbol: str, inst: str, c_exp, c_gap) -> None:
     et = cached_option_expiry_table(day, symbol, inst)
@@ -172,6 +250,8 @@ def _board_page(day: date, symbol: str, inst: str, c_exp, c_gap) -> None:
         format_func=lambda g: f"auto ({_k(probe['auto_gap'])})" if g is None else f"{_k(g)} points",
         help="Auto = the narrowest gap whose 8 strikes either side reach the move the straddle "
              "prices. Round strikes hold most of the open interest.")
+    if inst == "OPTIDX":
+        _expiry_table(day, symbol, key)
     b = probe if gap is None else cached_options_board(day, symbol, exp, float(gap))
     # kept across indices, expiries and dates; a value from outside (an old session) is reset
     if not ob.BAND_MIN <= (st.session_state.get("oa_band") or 0) <= ob.BAND_MAX:
@@ -1184,6 +1264,40 @@ def _signed(v) -> str:
 
 
 _SPANS = ["cycle", 5, 10, 20, 40]
+_IX_COLOR = "#e6d8a8"          # the underlying's line (eqbtst's IX_LINE_COLOR)
+
+
+def _drv_price(b: dict, days: list) -> tuple:
+    """({session: underlying close}, note) for the window, from the board's own session summary
+    (the headline's number). A session where the board had to use the options' own level (no
+    index close, or a series that did not match) is drawn with that level and named in the note;
+    a session with no F&O file has no point (the line joins its neighbours)."""
+    sm = b.get("summary")
+    if sm is None or sm.empty:
+        return {}, ""
+    w = sm[sm["trade_date"].isin(days)]
+    w = w[w["spot"].notna() & (w["spot"] > 0)]
+    px = dict(zip(w["trade_date"], w["spot"].astype(float)))
+    odd = w[w["spot_src"] != "index"]["trade_date"] if "spot_src" in w else []
+    note = ""
+    if len(odd):
+        note = ("the options' own level stands in for the close on " +
+                ", ".join(f"{pd.Timestamp(d):%d %b}" for d in odd))
+    return px, note
+
+
+def _drv_with_price_rows(nd: pd.DataFrame, px: dict, pos: dict, names: list) -> pd.DataFrame:
+    """Every panel gets the whole price line: a strike listed (or empty) on some sessions of the
+    window gets price-only rows there. They carry no OI level, so every OI layer drops them
+    (Vega filters null y) and no label / candle filter passes them."""
+    if not px or nd.empty:
+        return nd
+    have = set(zip(nd["K"], nd["trade_date"]))
+    extra = [dict(K=K, strike=s, trade_date=d, x=pos[d], sess=names[pos[d]], ix=v, lab="", up=False,
+                  cand=False, effect=None)
+             for K, s in nd.groupby("K")["strike"].first().items()
+             for d, v in px.items() if d in pos and (K, d) not in have]
+    return pd.concat([nd, pd.DataFrame(extra)], ignore_index=True) if extra else nd
 
 
 def _drv_cross(X, Y, tip: list, n: int) -> list:
@@ -1294,6 +1408,8 @@ def _drivers(b: dict, s: pd.DataFrame, ks: list, lab, flagged: set, h: dict, now
             nd.at[ix, "lab"] = f"⚡{nd.at[ix, 'code']} {_short(nd.at[ix, 'drv'])}"
     nd["up"] = nd["step"] >= 0
     nd["sess"] = [names[i] for i in nd["x"]]
+    px_by, px_note = _drv_price(b, days)
+    nd["ix"] = nd["trade_date"].map(px_by)
     k = max(1, -(-len(days) // 9))
     ax = alt.Axis(values=list(range(len(days) - 1, -1, -k))[::-1], labelExpr=f"{names!r}[datum.value]",
                   labelFontSize=10, labelColor="#c9ced6", gridOpacity=0.12, labelAngle=0, labelOverlap=True)
@@ -1304,6 +1420,10 @@ def _drivers(b: dict, s: pd.DataFrame, ks: list, lab, flagged: set, h: dict, now
            alt.Tooltip("step:Q", title="that session", format="+,.0f"),
            alt.Tooltip("dC:Q", title="calls' OI change", format="+,.0f"), alt.Tooltip("c_word:N", title="calls: who"),
            alt.Tooltip("dP:Q", title="puts' OI change", format="+,.0f"), alt.Tooltip("p_word:N", title="puts: who")]
+    uname = _name(b["symbol"])
+    pfmt = ",.0f" if px_by and max(px_by.values()) >= 1000 else ",.2f"
+    if px_by:
+        tip.insert(2, alt.Tooltip("ix:Q", title=f"{uname} close", format=pfmt))
     X = alt.X("x:Q", title=None, axis=ax, scale=xs)
     yax = alt.Axis(format="~s", labelFontSize=10, tickCount=6 if candles else alt.Undefined,
                    gridOpacity=0.12 if candles else alt.Undefined)
@@ -1328,13 +1448,27 @@ def _drivers(b: dict, s: pd.DataFrame, ks: list, lab, flagged: set, h: dict, now
             y=alt.Y("y0:Q", title=None, scale=ys, axis=yax), y2="level:Q", tooltip=tip, color=col)]
     txt = dict(fontSize=11, fontWeight="bold", color="#f2f4f7")
     has = alt.Chart().transform_filter("datum.lab != ''")
-    ch = alt.layer(
+    core = alt.layer(
         alt.Chart().mark_rule(color="#555", strokeDash=[3, 3]).encode(y=alt.datum(0)), *body_layers,
         has.mark_circle(size=60, color="#f2f4f7", stroke="#0e1117", strokeWidth=1.5).encode(x=X, y=Y, tooltip=tip),
         has.transform_filter("datum.up").mark_text(dy=-13, **txt).encode(x=X, y=Y, text="lab:N"),
         has.transform_filter("!datum.up").mark_text(dy=15, **txt).encode(x=X, y=Y, text="lab:N"),
-        *_drv_cross(X, Y, tip, len(days)),
-        data=nd.drop(columns=["trade_date"])).properties(width=455, height=230 if candles else 190).facet(
+        *_drv_cross(X, Y, tip, len(days)))
+    data = _drv_with_price_rows(nd, px_by, pos, names).drop(columns=["trade_date"])
+    if px_by:
+        # the underlying's close, under the candles on its own scale at the right (eqbtst's Index
+        # F&O panels); straight session-to-session segments — nothing is known between closes
+        ix_line = (alt.Chart().transform_filter("isValid(datum.ix) && datum.ix > 0")
+                   .mark_line(color=_IX_COLOR, strokeWidth=1.3, opacity=0.6,
+                              point=alt.OverlayMarkDef(size=10, color=_IX_COLOR, opacity=0.6))
+                   .encode(x=X, order="x:Q",
+                           y=alt.Y("ix:Q", title=None, scale=alt.Scale(zero=False, nice=True, padding=10),
+                                   axis=alt.Axis(orient="right", format=pfmt, labelColor=_IX_COLOR,
+                                                 labelFontSize=10, tickCount=5, grid=False))))
+        inner = alt.layer(ix_line, core, data=data).resolve_scale(y="independent")
+    else:
+        inner = alt.layer(core, data=data)
+    ch = inner.properties(width=455, height=230 if candles else 190).facet(
         facet=alt.Facet("strike:N", sort=[lab(q) for q in sorted(ks)], title=None,
                         header=alt.Header(labelFontSize=12, labelFontWeight="bold")),
         columns=2).resolve_scale(y="independent").resolve_axis(x="independent")
@@ -1359,7 +1493,12 @@ def _drivers(b: dict, s: pd.DataFrame, ks: list, lab, flagged: set, h: dict, now
                "the underlying, both sides counted. **A rise is not bullish by itself** — a red rise "
                "is call writing. Up to three big moves per strike are labelled: C/P = calls / puts, "
                "then B+ buyers in · W+ writers in · W− writers out · B− buyers out (PW+ 29k = put "
-               "writers added 29,000). Each panel has its own scale.")
+               "writers added 29,000). Each panel has its own scale."
+               + (f" **Gold line, scale on the right = {uname}'s close each session** (the same in every panel, "
+                  "on its own scale: where it sits against the OI says nothing about size; read the two "
+                  "together — did the positions build into the move, or after it?)." if px_by else
+                  f" No {uname} close for these sessions, so no price line.")
+               + (f" ⚠ {px_note}." if px_note else ""))
     st.markdown("**Each strike — calls − puts OI change** (above 0 = more calls added)" + px)
     bars = alt.Chart().mark_bar(opacity=0.85).encode(
         x=alt.X("sess:O", title=None, sort=names, scale=alt.Scale(domain=names),

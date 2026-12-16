@@ -483,6 +483,15 @@ def cached_options_board(trade_date: date, symbol: str, expiry: date, gap: float
     return get_board(trade_date, symbol, expiry, gap)
 
 
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_options_stance(trade_date: date, symbol: str) -> pd.DataFrame:
+    """Expiry-by-expiry rows for one index; each contract read from the same cached board the
+    page draws, so the table and the board below it agree."""
+    from src.analytics.options_stance import index_table
+    return index_table(trade_date, symbol, get_board=lambda d, s, e: cached_options_board(d, s, e, None),
+                       et=cached_option_expiry_table(trade_date, symbol, "OPTIDX"))
+
+
 @st.cache_data(ttl=_TTL)
 def cached_stage_yards(trade_date: date, symbol: str, inst: str, kind: str, lefts: tuple,
                        gap: float | None) -> dict:

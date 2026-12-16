@@ -64,5 +64,35 @@ def test_span_days_last_n_cycle_and_holes():
     assert _span_days(b, "cycle") == ds[-1:]
 
 
+def test_price_from_summary_with_substitutes_named():
+    from src.dashboard.views.options_analysis import _drv_price
+    ds = list(pd.bdate_range("2026-12-01", periods=4))
+    sm = pd.DataFrame({"trade_date": ds, "spot": [25000.0, np.nan, 25100.0, 0.0],
+                       "spot_src": ["index", "index", "options", "index"]})
+    px, note = _drv_price({"summary": sm}, ds[:3])
+    assert px == {ds[0]: 25000.0, ds[2]: 25100.0}           # NaN and 0 dropped, outside window dropped
+    assert note.startswith("the options' own level") and f"{ds[2]:%d %b}" in note
+    assert _drv_price({"summary": pd.DataFrame()}, ds) == ({}, "")
+
+
+def test_every_panel_gets_the_whole_price_line():
+    from src.dashboard.views.options_analysis import _drv_with_price_rows
+    ds = list(pd.bdate_range("2026-12-01", periods=3))
+    pos = {d: i for i, d in enumerate(ds)}
+    nd = pd.DataFrame({"K": [100.0, 100.0, 100.0, 200.0], "strike": ["100", "100", "100", "200"],
+                       "trade_date": [ds[0], ds[1], ds[2], ds[2]], "x": [0, 1, 2, 2],
+                       "level": [1.0, 2.0, 3.0, 5.0], "lab": ["", "", "", "CW+ 1k"]})
+    px = {d: 25000.0 + i for i, d in enumerate(ds)}
+    nd["ix"] = nd["trade_date"].map(px)
+    out = _drv_with_price_rows(nd, px, pos, ["a", "b", "c"])
+    k200 = out[out["K"] == 200.0].sort_values("x")
+    assert list(k200["x"]) == [0, 1, 2] and list(k200["ix"]) == [25000.0, 25001.0, 25002.0]
+    added = k200[k200["level"].isna()]
+    # price-only rows carry no OI and pass no label / candle filter
+    assert len(added) == 2 and (added["lab"] == "").all() and (~added["cand"].astype(bool)).all()
+    assert len(out[out["K"] == 100.0]) == 3                   # nothing added where the strike has a row
+    assert _drv_with_price_rows(nd, {}, pos, ["a", "b", "c"]) is nd
+
+
 def test_signed():
     assert _signed(-123456) == "−1.2L" and _signed(2500) == "+2k" and _signed(0) == "0"

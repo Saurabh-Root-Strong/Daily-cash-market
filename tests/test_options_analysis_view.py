@@ -41,6 +41,22 @@ def _run(**state):
 
 
 @pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
+@pytest.mark.parametrize("index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"])
+def test_expiry_table_on_every_index(index):
+    at = AppTest.from_function(_render_page, default_timeout=300)
+    at.session_state["oa_index"] = index
+    at.run()
+    assert not at.exception, "; ".join(str(e.message) for e in at.exception)
+    assert any("Expiry by expiry" in m.value for m in at.markdown)
+    df = [d for d in at.dataframe if "Positions say" in getattr(d.value, "columns", [])]
+    assert df, "table missing"
+    v = df[0].value
+    assert 1 <= len(v) <= 5 and v["Contract"].str.contains("month|week|beyond").all()
+    if index == "NIFTY":                       # Nifty has weeklies: a week row unless the month ends this week
+        assert v["Contract"].str.startswith(("this week", "current month")).iloc[0]
+
+
+@pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
 def test_expiry_picker_by_the_panels_switches_the_whole_page():
     at = AppTest.from_function(_render_page, default_timeout=300)
     at.run()
