@@ -123,6 +123,123 @@ COLUMN_HELP = {
         "(both halves). 'Above' (≥ 1.25×) = options price more than the index has been moving."),
 }
 
+# ── stocks (same study, OPTSTK): the 40 stocks with the most option contracts in Jan-Jun 2023,
+#    monthly contracts Jan 2023 – Dec 2026; contracts living through a split / bonus / demerger /
+#    rights left out. Re-run `study_options_stance.py build stk` + `report stk` to update.
+STUDY_STK = {
+    "stance_hit": (0.513, 0.502, 1.18, 45326),    # to expiry: hit, base rate, t, n reads (halves t +0.05 / +1.55)
+    "stance_hit5": (0.491, 0.498, -0.58),         # 5 sessions on
+    "inside": {"near": 0.59, "next": 0.58, "far": 0.59, "all": 0.59},
+    "inside_halves": (0.61, 0.56),                # 2023-24 / 2025-26
+    "wide": {"near": 1.58, "next": 1.63, "far": 1.58},
+    "wide_wf": (0.80, 0.80, 0.72),                # walk-forward 2024 / 2025 / 2026
+    "iv_under_inside": (0.587, 0.585),            # IV/realised < 0.85 vs the rest: no difference on stocks
+    "d_pcr": (2.32, 1.55, 1.71),                  # PCR change -> move to expiry, controlled t: all / halves
+    "outside_2x": 0.115,                          # expiries beyond 2x the straddle
+    "max_pain": 0.433,
+    "n_stocks": 40,
+}
+
+
+def study_for(inst: str) -> dict:
+    return STUDY_STK if inst == "OPTSTK" else STUDY
+
+
+def _stk_verdict(S: dict) -> str:
+    return (
+        "**Description of the positions, not a call.** Tested with this table's own code on every evening of "
+        f"Jan 2023 – Dec 2026 ({S['n_stocks']} liquid F&O stocks, current / next / far month): **Positions say** "
+        f"matched the stock to expiry {S['stance_hit'][0]:.1%} of the time against {S['stance_hit'][1]:.1%} for "
+        f"any guess of the same side (t {S['stance_hit'][2]:+.2f}); the far month is QUIET or blank almost every "
+        "evening (stocks' far books barely trade). PCR, its change, skew, max pain and the walls did not survive the "
+        "stock's own recent move and the two halves (2023-24, 2025-26) checked apart. **What holds is the range:** "
+        f"expiry landed inside the straddle's range {S['inside']['all']:.0%} of the time — results days and gaps "
+        f"included — and beyond twice it {S['outside_2x']:.0%}.")
+
+
+def _stk_help(S: dict) -> dict:
+    h = dict(COLUMN_HELP)
+    w = S["wide"]
+    h.update({
+        "Contract": "Which contracts are rows: **current / next / far month** = the three monthly contracts NSE "
+                    "lists on every F&O stock (stocks have no weeklies). A contract expiring today is not a row: on "
+                    "expiry day the next two months are read. Click a row to open it below.",
+        "Share of OI": "This contract's open interest (calls + puts) as a share of every listed expiry of this "
+                       "stock. A stock's far month usually holds under 1%: its words rest on few positions.",
+        "Positions say": (
+            "The standard OI reading, summed over the **last 5 sessions** on the 17 strikes nearest the money: "
+            "contracts helping the stock up (call buyers in, call writers out, put writers in, put buyers out) "
+            "against contracts pushing it down. Net share ≥ +15% = BULLISH, ≤ −15% = BEARISH, between = BALANCED; "
+            f"QUIET = under {FLOW_LOTS:,} contracts or {FLOW_MIN:.0%} of the book changed hands.\n\n"
+            f"**Measured on {S['n_stocks']} stocks:** to expiry {S['stance_hit'][0]:.1%} right vs "
+            f"{S['stance_hit'][1]:.1%} by chance (t {S['stance_hit'][2]:+.2f}); 5 sessions on "
+            f"{S['stance_hit5'][0]:.1%} vs {S['stance_hit5'][1]:.1%}. It says who traded, not where the stock goes."),
+        "Range priced to expiry": (
+            "The level the options price (from put-call parity) ± the at-the-money straddle: the move the market "
+            f"pays for, to expiry. **Measured:** expiry landed inside it {S['inside']['all']:.0%} of the time "
+            f"(current month {S['inside']['near']:.0%}, next {S['inside']['next']:.0%}, far "
+            f"{S['inside']['far']:.0%}); {S['inside_halves'][0]:.0%} in 2023-24, {S['inside_halves'][1]:.0%} in "
+            "2025-26. A results day inside the window is the usual way out of it."),
+        "Wider range": (
+            "The same centre ± the straddle × the multiple that held 8 expiries in 10 for this row type on these "
+            f"stocks (current ×{w.get('near', np.nan):.2f}, next ×{w.get('next', np.nan):.2f}, far "
+            f"×{w.get('far', np.nan):.2f}). Fixed in advance each year it held {S['wide_wf'][0]:.0%} in 2024, "
+            f"{S['wide_wf'][1]:.0%} in 2025 but **{S['wide_wf'][2]:.0%} in 2026**: stocks moved more than their "
+            "options priced this year. A guide, not a guarantee."),
+        "Put wall · call wall": "The put strike with the most OI at or below the price, the call strike with the most "
+                                "OI at or above it (17 strikes nearest the money): where positions sit, not a floor "
+                                "or ceiling. Stocks with adjusted strikes (412.55) read on the listed ladder.",
+        "Max pain": "The settlement level at which option buyers collect least. Measured on these stocks: in the last "
+                    f"3 sessions, more than 0.5% away, the stock moved toward it {S['max_pain']:.0%} of the time.",
+        "Options' price vs recent moves": (
+            "ATM IV ÷ the stock's actual volatility over the last 21 sessions (a split's ex-date jump left out). "
+            f"**On stocks it made no difference:** under 0.85× expiry landed inside the range "
+            f"{S['iv_under_inside'][0]:.1%} of the time, otherwise {S['iv_under_inside'][1]:.1%} (on indices "
+            "'under' held more often; not here). Above 1.25× is common before results."),
+        "Before expiry": (
+            "Corporate actions with an ex-date before this contract expires, from NSE's announcements: split / "
+            "bonus / demerger / rights (NSE adjusts strikes and lot on the ex-date — this row's range and walls "
+            "are in today's units), a scheme of arrangement (contracts can be settled early), and a dividend of "
+            f"{DIV_FLAG:.0%}+ of the price (the forward drops by it, so puts read dearer and PCR / skew tilt). "
+            "Not in this data: results dates and the F&O ban list."),
+    })
+    h["Helping − pushing"] = h["Helping − pushing"].replace("index", "stock")
+    h["PCR"] = ("Put OI ÷ call OI on this contract, and the previous session's. Measured on these stocks: the level "
+                "carries no direction once the stock's recent move is removed. The CHANGE leaned with the stock to "
+                f"expiry (t +{S['d_pcr'][0]:.1f}) but under 2 in each half (+{S['d_pcr'][1]:.1f} / "
+                f"+{S['d_pcr'][2]:.1f}): watched, not a call. A big dividend ahead lifts PCR on its own.")
+    h["ATM IV · skew"] = ("Implied volatility at the money, and skew: the out-of-the-money put's IV one expected move "
+                          "below minus the call's one expected move above. Measured on these stocks: skew showed no "
+                          "lean to expiry (t +0.4). **In a trend, puts getting dearer is NOT a top:** on 28,000 "
+                          "stock trend-days (2023-26) a 5-session rise in put skew during a LONG futures trend went "
+                          "with the trend LASTING longer (t −4.5; both halves), not ending — hedging into a rise. "
+                          "Small (about 2 points on a 39% chance of leaving in 10 sessions). IV rises into results "
+                          "and drops after them.")
+    return h
+
+
+def verdict_text(inst: str) -> str:
+    return _stk_verdict(STUDY_STK) if inst == "OPTSTK" else VERDICT_TEXT
+
+
+def column_help(inst: str) -> dict:
+    h = dict(_stk_help(STUDY_STK) if inst == "OPTSTK" else COLUMN_HELP)
+    L = LEAN_STUDY["OPTSTK" if inst == "OPTSTK" else "OPTIDX"]
+    h["Contract"] += (
+        "\n\n**next 1–2 days** ("
+        + ("stocks list no weeklies" if inst == "OPTSTK" else "indices with no weekly listed: Bank, Fin, Midcap and "
+           "Next 50 Nifty — Nifty's week row is its short read") + ") = every month "
+        "together over the last 5 sessions, the futures table's short row for options. Its range is the 2-session "
+        "move the nearest month's IV prices (IV × √(2/252)); 'Wider' = × the multiple that held 8 in 10.")
+    h["Next 2 days, before"] = (
+        "Only on the 1–2 day row: how often the next 2 sessions rose after the same word (and the same side of the "
+        "5-session price move) before this evening, next to any day. Pooled over "
+        f"{L['books']}; only outcomes known that evening. 'Stands out' needs |t| ≥ {LEAN_T:.0f} counted per day"
+        + (" against the same day's other stocks" if inst == "OPTSTK" else "") +
+        f". Measured {L['n']:,} evenings: nothing did (largest |t| {L['best_t']:.1f}) — the odds show the coin flip, "
+        "not a call.")
+    return h
+
 
 # ── rows ─────────────────────────────────────────────────────────────────────────────────
 def pick_rows(et: pd.DataFrame) -> list:
@@ -228,11 +345,95 @@ def expiry_read(states: pd.DataFrame, summary: pd.DataFrame, ladder: list, day,
         iv_rv=iv / rv if np.isfinite(iv) and np.isfinite(rv) and rv > 0 else np.nan)
 
 
-def realised_vol(closes: pd.Series, day, n: int = RV_N) -> float:
-    """Annualised % volatility of the index's last n daily moves up to `day` (NaN under n-2)."""
+def realised_vol(closes: pd.Series, day, n: int = RV_N, skip=()) -> float:
+    """Annualised % volatility of the underlying's last n daily moves up to `day` (NaN under n-2).
+    `skip` = sessions whose move is a change of units (a split's ex-date): the raw close halves
+    there, and one such day alone would read as 300%+ volatility."""
     c = closes[closes.index <= pd.Timestamp(day)].tail(n + 1)
     r = np.log(c).diff().dropna()
+    if len(skip):
+        r = r[~r.index.isin(pd.DatetimeIndex(list(skip)))]
     return float(r.std(ddof=1) * np.sqrt(ob.TRADING_YEAR) * 100) if len(r) >= n - 2 else np.nan
+
+
+# options priced at under a quarter of the stock's recent moves are not a market view: contracts on
+# the eve of an unannounced adjustment (TATAMOTORS 13 Oct 2025, demerger: the 660 straddle at Rs 1.50
+# on a Rs 660 stock, IV 1.6% vs 30% realised). 1 near row in 64,827 in the study.
+BROKEN_IVRV = 0.25
+
+
+def broken(r) -> bool:
+    q = r.get("iv_rv", np.nan) if hasattr(r, "get") else np.nan
+    return q is not None and np.isfinite(q) and q < BROKEN_IVRV
+
+
+DIV_FLAG = 0.01        # a dividend of at least 1% of the price before expiry is named (it moves the forward)
+
+
+def unit_change_days(symbol: str, start, end) -> set:
+    """EVERY session in (start, end] that changes a stock contract's units: corporate actions
+    that re-issue strikes / lots (split, bonus, demerger, rights) and, as get_board does, an open
+    more than 25% from the previous close (TATAMOTORS' demerger is not in corp_actions)."""
+    from src.data.repository import query_dataframe
+    if symbol in ob.INDEX_NAME:
+        return set()
+    marks = ", ".join("?" * len(ob.ADJ_KINDS))
+    out = set()
+    for sql, par in (
+            (f"""SELECT DISTINCT ex_date d FROM corp_actions WHERE symbol = ? AND ex_date > ? AND ex_date <= ?
+                 AND (kind IN ({marks}) OR ABS(COALESCE(share_factor, 1) - 1) > 0.001)""",
+             [symbol, start, end, *ob.ADJ_KINDS]),
+            (f"""SELECT DISTINCT trade_date d FROM daily_data WHERE symbol = ? AND trade_date > ?
+                 AND trade_date <= ? AND series = 'EQ' AND prev_close > 0 AND open_price > 0
+                 AND ABS(open_price / prev_close - 1) > {ob.ADJ_JUMP}""", [symbol, start, end])):
+        try:
+            d = query_dataframe(sql, par)
+        except Exception:                                              # noqa: BLE001
+            continue
+        out |= {pd.Timestamp(x).normalize() for x in d["d"] if pd.notna(x)}
+    return out
+
+
+def upcoming_events(symbol: str, day, last_expiry, spot: float) -> pd.DataFrame:
+    """Corporate actions with an ex-date after `day` up to the last expiry shown: what will
+    change a contract before it expires. corp_actions lists announced ex-dates ahead."""
+    from src.data.repository import query_dataframe
+    if symbol in ob.INDEX_NAME:
+        return pd.DataFrame()
+    try:
+        d = query_dataframe(
+            """SELECT ex_date, kind, subject, dividend, share_factor FROM corp_actions
+               WHERE symbol = ? AND ex_date > ? AND ex_date <= ? ORDER BY ex_date""",
+            [symbol, ob._as_date(day), ob._as_date(last_expiry)])
+    except Exception:                                                  # noqa: BLE001
+        return pd.DataFrame()
+    if d.empty:
+        return d
+    d["ex_date"] = [ob._as_date(x) for x in d["ex_date"]]
+    unit = d["kind"].isin(ob.ADJ_KINDS) | ((d["share_factor"].fillna(1.0) - 1).abs() > 0.001)
+    div = (d["kind"] == "DIVIDEND") & (d["dividend"].fillna(0) >= DIV_FLAG * spot) if spot and np.isfinite(spot) \
+        else pd.Series(False, index=d.index)
+    d["unit"] = unit
+    scheme = d["kind"] == "SCHEME"                    # merger / arrangement: contracts can end early
+    return d[unit | div | scheme].reset_index(drop=True)
+
+
+def event_note(ev: pd.DataFrame, expiry, spot: float) -> str:
+    """One short note for a contract: what lands before ITS expiry."""
+    if ev is None or ev.empty:
+        return ""
+    e = ob._as_date(expiry)
+    parts = []
+    for r in ev[ev["ex_date"] <= e].itertuples():
+        if r.unit:
+            what = {"SPLIT": "split", "BONUS": "bonus", "DEMERGER": "demerger", "RIGHTS": "rights"}.get(r.kind, "unit change")
+            f = f" ×{r.share_factor:g}" if r.share_factor and abs(r.share_factor - 1) > 0.001 else ""
+            parts.append(f"{what}{f} ex {r.ex_date:%d %b}: strikes & lot adjusted")
+        elif r.kind == "SCHEME":
+            parts.append(f"scheme ex {r.ex_date:%d %b}: may settle early")
+        else:
+            parts.append(f"dividend ₹{r.dividend:g} ({r.dividend / spot:.1%}) ex {r.ex_date:%d %b}")
+    return " · ".join(parts)
 
 
 def board_read(board: dict, rv: float = np.nan) -> dict:
@@ -280,7 +481,7 @@ def daily_slots(raw: pd.DataFrame, cal: list) -> pd.DataFrame:
 
 
 def _one_contract(raw_e: pd.DataFrame, e: date, use: list, symbol: str, spot: pd.DataFrame,
-                  cal: list) -> list:
+                  cal: list, inst: str = "OPTIDX", skip=()) -> list:
     pos = {d: i for i, d in enumerate(cal)}
     first = raw_e["trade_date"].min()
     ses = [d for d in cal if first <= d <= pd.Timestamp(e)]
@@ -306,8 +507,8 @@ def _one_contract(raw_e: pd.DataFrame, e: date, use: list, symbol: str, spot: pd
         if q.empty or not np.isfinite(q["spot"].iloc[0]):
             continue
         live = st[st["trade_date"] == d]
-        g, lad = ladder_for(live, float(q["spot"].iloc[0]), float(q["straddle"].iloc[0]), symbol, "OPTIDX")
-        r = expiry_read(st, sm, lad, d, realised_vol(closes, d))
+        g, lad = ladder_for(live, float(q["spot"].iloc[0]), float(q["straddle"].iloc[0]), symbol, inst)
+        r = expiry_read(st, sm, lad, d, realised_vol(closes, d, skip=skip))
         if r:
             r.pop("skew_k", None)
             r["lot"] = lot
@@ -315,16 +516,20 @@ def _one_contract(raw_e: pd.DataFrame, e: date, use: list, symbol: str, spot: pd
     return rows
 
 
-def study_rows(symbol: str, end=None, start="2022-01-01", log=None) -> pd.DataFrame:
-    """Every (session, slot) row of one index from `start`, with outcomes: the index close at
-    expiry and 1 / 5 sessions later. Finished contracts are cached (they never change)."""
+def study_rows(symbol: str, end=None, start="2022-01-01", log=None, inst: str = "OPTIDX") -> pd.DataFrame:
+    """Every (session, slot) row of one index or stock from `start`, with outcomes: the close at
+    expiry and 1 / 5 sessions later. Finished contracts are cached (they never change).
+
+    A stock contract whose life holds a change of units (split, bonus, demerger, rights) is left
+    out: NSE re-issues its strikes and lot mid-life, so its OI changes and premiums are not one
+    series. An outcome that crosses a change of units is blanked (the raw closes are in two units)."""
     from src.data.repository import query_dataframe
     end = ob._as_date(end or date.today())
     raw = query_dataframe(
         """SELECT trade_date, expiry_date, strike_price, option_type, close_price, high_price,
                   low_price, contracts, value_lacs, open_interest, chg_in_oi
-           FROM fno_bhavcopy WHERE symbol = ? AND instrument = 'OPTIDX'
-             AND trade_date >= ? AND trade_date <= ?""", [symbol, start, end])
+           FROM fno_bhavcopy WHERE symbol = ? AND instrument = ?
+             AND trade_date >= ? AND trade_date <= ?""", [symbol, inst, start, end])
     if raw.empty:
         return pd.DataFrame()
     raw["trade_date"] = pd.to_datetime(raw["trade_date"]).astype("datetime64[ns]")
@@ -336,14 +541,22 @@ def study_rows(symbol: str, end=None, start="2022-01-01", log=None) -> pd.DataFr
         return pd.DataFrame()
     out = []
     by = dict(list(raw.groupby("expiry_date")))
+    units = sorted(unit_change_days(symbol, pd.Timestamp(start) - pd.Timedelta(days=60),
+                                    end + pd.Timedelta(days=120)))
     for e, g in slots.groupby("expiry"):
         done = pd.Timestamp(e) <= pd.Timestamp(end)
+        life = by[pd.Timestamp(e)]["trade_date"]
+        if any(life.min() < u <= pd.Timestamp(e) for u in units):
+            if log:
+                log(f"{symbol} {e} skipped: change of units inside its life")
+            continue
         # the start is in the name: a contract replayed from a later start lacks its early sessions
         f = _study_dir() / f"{symbol}_{e:%Y%m%d}_{pd.Timestamp(start):%Y%m%d}_s{STUDY_SCHEMA}.parquet"
         if done and f.exists():
             got = pd.read_parquet(f)
         else:
-            got = pd.DataFrame(_one_contract(by[pd.Timestamp(e)], e, sorted(g["trade_date"]), symbol, spot, cal))
+            got = pd.DataFrame(_one_contract(by[pd.Timestamp(e)], e, sorted(g["trade_date"]), symbol, spot, cal,
+                                             inst, units))
             if done and len(got):
                 got.to_parquet(f, index=False)
         if log:
@@ -359,33 +572,43 @@ def study_rows(symbol: str, end=None, start="2022-01-01", log=None) -> pd.DataFr
     pos = {d: i for i, d in enumerate(cal)}
     c = spot["close"]
 
+    def crosses(d, t):
+        return any(pd.Timestamp(d) < u <= pd.Timestamp(t) for u in units)
+
     def ahead(d, k):
         i = pos.get(d)
-        return c.iloc[i + k] if i is not None and i + k < len(cal) and cal[i + k] <= pd.Timestamp(end) else np.nan
-    a["c_exp"] = [c.get(pd.Timestamp(e), np.nan) if pd.Timestamp(e) <= pd.Timestamp(end) else np.nan
-                  for e in a["expiry"]]
+        ok = i is not None and i + k < len(cal) and cal[i + k] <= pd.Timestamp(end)
+        return c.iloc[i + k] if ok and not crosses(d, cal[i + k]) else np.nan
+    a["c_exp"] = [c.get(pd.Timestamp(e), np.nan) if pd.Timestamp(e) <= pd.Timestamp(end) and not crosses(d, e)
+                  else np.nan for d, e in zip(a["day"], a["expiry"])]
     a["c1"] = [ahead(d, 1) for d in a["day"]]
     a["c5"] = [ahead(d, 5) for d in a["day"]]
+    a["inst"] = inst
     return a
 
 
 # ── the table ────────────────────────────────────────────────────────────────────────────
-def index_table(day, symbol: str, get_board=None, et: Optional[pd.DataFrame] = None,
-                closes: Optional[pd.Series] = None) -> pd.DataFrame:
-    """One row per picked contract. `get_board` lets the page pass its cached loader."""
+def contract_table(day, symbol: str, inst: str = "OPTIDX", get_board=None,
+                   et: Optional[pd.DataFrame] = None, closes: Optional[pd.Series] = None) -> pd.DataFrame:
+    """One row per picked contract of an index or a stock. `get_board` lets the page pass its
+    cached loader. Stock rows also carry `event` (a split / bonus / big dividend before that
+    contract's expiry) and `adjusted` (a change of units inside the board's window)."""
     day = ob._as_date(day)
     gb = get_board or (lambda d, s, e: ob.get_board(d, s, e, None))
     if et is None:
-        et = ob.get_expiry_table(day, symbol, "OPTIDX")
+        et = ob.get_expiry_table(day, symbol, inst)
     rows = pick_rows(et)
     if not rows:
         return pd.DataFrame()
     if closes is None:
         sp = ob._spot_frame(symbol, day - pd.Timedelta(days=60), day)
         closes = sp["close"] if len(sp) else pd.Series(dtype=float)
-    rv = realised_vol(closes, day)
+    skip = unit_change_days(symbol, day - pd.Timedelta(days=60), day)
+    rv = realised_vol(closes, day, skip=skip)
     tot = float((et["call_oi"] + et["put_oi"]).sum()) or np.nan
     info = et.set_index("expiry")
+    spot = float(closes.iloc[-1]) if len(closes) else np.nan
+    ev = upcoming_events(symbol, day, max(e for _, e in rows), spot)
     out = []
     for slot, e in rows:
         b = gb(day, symbol, e)
@@ -394,5 +617,217 @@ def index_table(day, symbol: str, get_board=None, et: Optional[pd.DataFrame] = N
         out.append({**r, "slot": slot, "expiry": e, "kind": i["kind"], "left": int(i["left"]),
                     "left_known": bool(i.get("left_known", True)),
                     "oi_share": float(i["call_oi"] + i["put_oi"]) / tot,
-                    "lot": b.get("lot") if b else None})
+                    "lot": b.get("lot") if b else None,
+                    "adjusted": b.get("adjusted") if b else None,
+                    "event": event_note(ev, e, r.get("spot", spot) if r else spot)})
     return pd.DataFrame(out)
+
+
+# ── next 1-2 days: the whole book's last 5 sessions (the futures table's second row) ─────────
+# Only on books with no weekly listed: Nifty's weekly row IS its short read. Pre-registered
+# 16 Dec 2026 before any outcome was looked at (scripts/study_options_stance.py lean).
+LEAN_N = 5                 # sessions read (= FLOW_N)
+LEAN_H = 2                 # sessions ahead the odds count
+LEAN_PX = 0.005            # |5-session price move| under this = flat
+LEAN_GAP_DAYS = 14         # a 2-session outcome spanning more calendar days crossed a gap
+LEAN_T = 3.0               # |t| a pattern must reach (per day, vs the same day's other books)
+LEAN_SIDE = {"bullish": 1, "bearish": -1}
+
+
+def book_read(rows: pd.DataFrame) -> dict:
+    """The whole book over the last 5 sessions from per-contract reads (expiry_read rows of ONE
+    symbol-day): contracts helping vs pushing summed across every contract read."""
+    r = rows.dropna(subset=["bull5", "bear5"])
+    if r.empty:
+        return dict(flow=np.nan, active=np.nan, lots=0.0, word="no data")
+    b, s = float(r["bull5"].sum()), float(r["bear5"].sum())
+    t = b + s
+    flow = (b - s) / t if t > 0 else np.nan
+    # each contract's ladder OI per session, back from its own `active`
+    lad = ((r["bull5"] + r["bear5"]) / r["n_flow"].clip(lower=1) / r["active"]).replace([np.inf, -np.inf], np.nan)
+    act = t / float(r["n_flow"].max() or 1) / float(lad.sum()) if lad.notna().any() and lad.sum() > 0 else np.nan
+    return dict(flow=flow, active=act, lots=t, word=stance_of(flow, act, t))
+
+
+def lean_rel(word: str, r5: float) -> str:
+    side = LEAN_SIDE.get(word, 0)
+    if not side:
+        return "no side"
+    if not np.isfinite(r5):
+        return "—"
+    if abs(r5) < LEAN_PX:
+        return "price flat"
+    return "with price" if np.sign(r5) == side else "against price"
+
+
+def iv_move(iv: float, n: int = LEAN_H) -> float:
+    """The n-session move (fraction) the at-the-money IV prices: IV × sqrt(n / trading year)."""
+    return iv / 100 * np.sqrt(n / ob.TRADING_YEAR) if iv is not None and np.isfinite(iv) else np.nan
+
+
+def lean_frame(rows: pd.DataFrame, inst: str) -> pd.DataFrame:
+    """One row per symbol-day from study rows: the book word, its relation to the 5-session price
+    move, the 2-session IV move, and the outcome (next 2 sessions up?). Weekly-listed days left out."""
+    rows = rows.copy()
+    rows["day"] = pd.to_datetime(rows["day"])
+    # every day up to an index's LAST weekly row is weekly-era: a weekly was listed even on the
+    # month-end days no weekly became a row (Fin / Midcap Nifty, Nov 2024)
+    last_wk = rows[rows["kind"] == "weekly"].groupby("symbol")["day"].max()
+    wk = rows["day"] <= rows["symbol"].map(last_wk).fillna(pd.Timestamp.min)
+    rows = rows[~wk & (rows["symbol"] != "NIFTY")]       # Nifty's weekly row is its short read
+    out = []
+    for (sym, d), g in rows.groupby(["symbol", "day"], sort=True):
+        br = book_read(g)
+        near = g.sort_values("left")
+        near = near[near["left"] >= 3] if (near["left"] >= 3).any() else near
+        out.append(dict(symbol=sym, day=d, spot=float(g["spot"].iloc[0]), **br,
+                        iv=float(near["iv"].iloc[0]) if len(near) else np.nan,
+                        settle5=bool((g["left"] < LEAN_N).any())))
+    a = pd.DataFrame(out).sort_values(["symbol", "day"]).reset_index(drop=True)
+    a["inst"] = inst
+    units = {s: unit_change_days(s, a["day"].min() - pd.Timedelta(days=30), a["day"].max())
+             for s in a["symbol"].unique()} if inst == "OPTSTK" else {}
+    g = a.groupby("symbol", sort=False)
+    back, ahead = g["day"].shift(LEAN_N), g["day"].shift(-LEAN_H)
+    a["r5"] = a["spot"] / g["spot"].shift(LEAN_N) - 1
+    a.loc[(a["day"] - back).dt.days > 3 * LEAN_GAP_DAYS / 2, "r5"] = np.nan
+    a["r2"] = g["spot"].shift(-LEAN_H) / a["spot"] - 1
+    a.loc[(ahead - a["day"]).dt.days > LEAN_GAP_DAYS, "r2"] = np.nan
+    for s, us in units.items():
+        for u in us:                                   # a move across a split is two units
+            m = a["symbol"] == s
+            a.loc[m & (back < u) & (a["day"] >= u), "r5"] = np.nan
+            a.loc[m & (a["day"] < u) & (ahead >= u), "r2"] = np.nan
+    a["rel"] = [lean_rel(w, r) for w, r in zip(a["word"], a["r5"])]
+    a["up2"] = np.where(a["r2"].notna(), (a["r2"] > 0).astype(float), np.nan)
+    a["iv2"] = [iv_move(v) for v in a["iv"]]
+    a["mkt_up2"] = a.groupby("day")["up2"].transform("mean")
+    return a
+
+
+def _cut(lf: pd.DataFrame, day) -> Optional[pd.Timestamp]:
+    """Last session whose 2-session outcome was known on the evening of `day`."""
+    cal = np.array(sorted(lf["day"].unique()))
+    i = int(np.searchsorted(cal, np.datetime64(pd.Timestamp(day)), "right")) - 1 - LEAN_H
+    return pd.Timestamp(cal[i]) if i >= 0 else None
+
+
+def lean_odds(lf: pd.DataFrame, day, word: Optional[str], rel: Optional[str]) -> tuple:
+    """(share of times the next 2 sessions rose, cases) after the same word in the same relation
+    to price; word None = every day (the usual rate). Only outcomes known by `day`."""
+    cut = _cut(lf, day)
+    if cut is None or word in ("—", "no data"):
+        return np.nan, 0
+    m = (lf["day"] <= cut) & lf["up2"].notna()
+    if word is not None:
+        m &= lf["word"] == word
+    if rel in ("with price", "against price", "price flat"):
+        m &= lf["rel"] == rel
+    x = lf.loc[m, "up2"]
+    return (float(x.mean()) if len(x) else np.nan), int(len(x))
+
+
+def lean_test(lf: pd.DataFrame, day, word: str, rel: Optional[str]) -> tuple:
+    """(t, days): the pattern against the SAME DAY's other books, counted per day (stocks move
+    together on market days: thousands of stock-days are a few hundred independent days)."""
+    cut = _cut(lf, day)
+    if cut is None or word in ("—", "no data", None):
+        return np.nan, 0
+    m = (lf["day"] <= cut) & lf["up2"].notna() & (lf["word"] == word)
+    if rel in ("with price", "against price", "price flat"):
+        m &= lf["rel"] == rel
+    # stocks: against the same day's other stocks; indices (4 books a day) against their usual rate
+    ref = lf.loc[m, "mkt_up2"] if (lf["inst"] == "OPTSTK").all() else \
+        float(lf.loc[(lf["day"] <= cut) & lf["up2"].notna(), "up2"].mean())
+    d = (lf.loc[m, "up2"] - ref).groupby(lf.loc[m, "day"]).mean()
+    if len(d) < 30 or d.std() == 0:
+        return np.nan, int(len(d))
+    return float(d.mean() / d.std() * np.sqrt(len(d))), int(len(d))
+
+
+def lean_file(inst: str):
+    return _study_dir() / f"lean_{'stk' if inst == 'OPTSTK' else 'idx'}.parquet"
+
+
+# measured 16 Dec 2026 (study_options_stance.py lean): index = Bank / Fin / Midcap / Next 50 on days
+# with no weekly listed, 2,193 days; stocks = the 40-stock panel, 37,603 stock-days on 973 days.
+LEAN_STUDY = {
+    "OPTIDX": dict(n=2187, base=0.545, best_t=0.7, with_price=0.48, inside=0.71, wide=1.23,
+                   wf={2025: 0.83, 2026: 0.79}, books="Bank, Fin, Midcap and Next 50 Nifty after their weeklies "
+                   "ended (Nov 2024; Next 50 from Apr 2024)", years="2024-26"),
+    "OPTSTK": dict(n=37603, base=0.514, best_t=1.8, with_price=0.67, inside=0.73, wide=1.18,
+                   wf={2024: 0.78, 2025: 0.79, 2026: 0.77}, books="40 liquid F&O stocks", years="2023-26"),
+}
+
+
+def _expired_lately(symbol: str, inst: str, day, closes: pd.Series) -> bool:
+    """A contract of this book settled within the last LEAN_N sessions (today included): the read
+    window holds the roll into the month that is now nearest, and the settled month's flows are gone."""
+    from src.data.repository import query_dataframe
+    if len(closes) < 1:
+        return False
+    start = closes.index[-min(LEAN_N, len(closes))]
+    try:
+        d = query_dataframe("""SELECT MAX(expiry_date) e FROM fno_bhavcopy WHERE symbol = ? AND instrument = ?
+                               AND trade_date >= ? AND trade_date <= ? AND expiry_date <= ?""",
+                            [symbol, inst, start.date(), day, day])
+    except Exception:                                                  # noqa: BLE001
+        return False
+    e = d["e"].iat[0] if len(d) else None
+    return e is not None and pd.notna(e) and pd.Timestamp(e) >= start
+
+
+def lean_applies(et: pd.DataFrame) -> bool:
+    """The short row shows on books with no weekly listed (stocks, and indices other than Nifty
+    since Nov 2024). With a weekly, the week row is already the short read."""
+    if et is None or et.empty:
+        return False
+    return not (et.loc[et["left"] >= 1, "kind"] == "weekly").any()
+
+
+def lean_read(day, symbol: str, inst: str, t: pd.DataFrame, lf: Optional[pd.DataFrame] = None,
+              closes: Optional[pd.Series] = None) -> dict:
+    """The page's 'next 1-2 days' row from the table's own contract reads `t` (contract_table)."""
+    day = ob._as_date(day)
+    if t is None or t.empty or "bull5" not in t:
+        return {}
+    br = book_read(t)
+    if closes is None:
+        sp = ob._spot_frame(symbol, day - pd.Timedelta(days=30), day)
+        closes = sp["close"] if len(sp) else pd.Series(dtype=float)
+    c = closes[closes.index <= pd.Timestamp(day)]
+    r5 = float(c.iloc[-1] / c.iloc[-1 - LEAN_N] - 1) if len(c) > LEAN_N else np.nan
+    if len(c) > LEAN_N:
+        u = unit_change_days(symbol, c.index[-1 - LEAN_N], c.index[-1])
+        if u or (c.index[-1] - c.index[-1 - LEAN_N]).days > 3 * LEAN_GAP_DAYS / 2:
+            r5 = np.nan                                        # a split / a gap: not one price series
+    rel = lean_rel(br["word"], r5)
+    near = t.sort_values("left")
+    near = near[near["left"] >= 3] if (near["left"] >= 3).any() else near
+    iv = float(near["iv"].iloc[0]) if len(near) and "iv" in near else np.nan
+    if len(near) and "iv_rv" in near and broken(near.iloc[0]):
+        iv = np.nan                                            # no range off prices that are not a view
+    spot = float(c.iloc[-1]) if len(c) else float(t["spot"].dropna().iloc[0]) if t["spot"].notna().any() else np.nan
+    mv = iv_move(iv)
+    S = LEAN_STUDY["OPTSTK" if inst == "OPTSTK" else "OPTIDX"]
+    co, po = float(t["call_oi"].sum()), float(t["put_oi"].sum())
+    out = dict(br, r5=r5, rel=rel, iv=iv, spot=spot, move=mv,
+               lo=spot * (1 - mv), hi=spot * (1 + mv), wlo=spot * (1 - S["wide"] * mv), whi=spot * (1 + S["wide"] * mv),
+               pcr=po / co if co > 0 else np.nan, settle=bool((t["left"] < LEAN_N).any()) or _expired_lately(
+                   symbol, inst, day, c),
+               up=np.nan, n=0, up_all=np.nan, t=np.nan, days=0, through=None, unit_soon=None)
+    ev = upcoming_events(symbol, day, day + pd.Timedelta(days=6), spot)     # ~ the next 2-4 sessions
+    if len(ev) and ev["unit"].any():
+        out["unit_soon"] = ev.loc[ev["unit"], "ex_date"].iloc[0]
+    if lf is not None and len(lf) and br["word"] not in ("no data",):
+        out["up"], out["n"] = lean_odds(lf, day, br["word"], rel if rel in ("with price", "against price", "price flat") else None)
+        out["up_all"], _ = lean_odds(lf, day, None, None)
+        if br["word"] in LEAN_SIDE or br["word"] in ("balanced", "quiet"):
+            out["t"], out["days"] = lean_test(lf, day, br["word"], rel if rel in ("with price", "against price", "price flat") else None)
+        out["through"] = _cut(lf, day)
+    return out
+
+
+def index_table(day, symbol: str, get_board=None, et: Optional[pd.DataFrame] = None,
+                closes: Optional[pd.Series] = None) -> pd.DataFrame:
+    return contract_table(day, symbol, "OPTIDX", get_board, et, closes)

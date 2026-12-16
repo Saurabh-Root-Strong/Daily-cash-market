@@ -51,9 +51,12 @@ def test_expiry_table_on_every_index(index):
     df = [d for d in at.dataframe if "Positions say" in getattr(d.value, "columns", [])]
     assert df, "table missing"
     v = df[0].value
-    assert 1 <= len(v) <= 5 and v["Contract"].str.contains("month|week|beyond").all()
+    assert 1 <= len(v) <= 6 and v["Contract"].str.contains("month|week|beyond|1–2 days").all()
     if index == "NIFTY":                       # Nifty has weeklies: a week row unless the month ends this week
         assert v["Contract"].str.startswith(("this week", "current month")).iloc[0]
+        assert not v["Contract"].str.contains("1–2 days").any()
+    elif v["Contract"].str.contains("1–2 days").any():   # monthly-only index: the short row on top
+        assert v["Contract"].iloc[0].startswith("next 1–2 days") and "Next 2 days, before" in v.columns
 
 
 @pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
@@ -90,3 +93,39 @@ def test_page_renders_with_the_ranked_box(state):
     body = _run(**state)
     assert "→" in body                     # at least one ranked or flagged line
     assert "🏆" in body or "Biggest for this stage" in body or "Since the cycle" in body
+
+
+@pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
+@pytest.mark.parametrize("stock", ["RELIANCE", "BOSCHLTD"])
+def test_expiry_table_on_stock_options(stock):
+    """Stocks: monthly rows only, the stock wording, and an ex-date ahead named per row."""
+    at = AppTest.from_function(_render_page, default_timeout=300)
+    at.session_state["oa_view"] = "Stock options"
+    at.session_state["oa_stock"] = stock
+    at.run()
+    assert not at.exception, "; ".join(str(e.message) for e in at.exception)
+    df = [d for d in at.dataframe if "Positions say" in getattr(d.value, "columns", [])]
+    assert df, "table missing"
+    v = df[0].value
+    assert 2 <= len(v) <= 5 and v["Contract"].str.contains("month|beyond|1–2 days").all()
+    assert not v["Contract"].str.contains("week").any()
+    assert v["Contract"].iloc[0].startswith("next 1–2 days")       # stocks list no weeklies
+    assert v["Next 2 days, before"].iloc[0] != "—" and (v["Next 2 days, before"].iloc[1:] == "—").all()
+    cap = " ".join(c.value for c in at.caption)
+    assert "5 indices" not in cap and "ban list" in cap
+    if "Before expiry" in v.columns:
+        assert v["Before expiry"].str.startswith(("⚠", "")).all()
+
+
+@pytest.mark.skipif(not _has_data(), reason="fno_bhavcopy not populated")
+def test_demerger_eve_blanks_broken_ranges():
+    """TATAMOTORS 13 Oct 2025: premiums collapsed before an adjustment that corp_actions does not list."""
+    from datetime import date
+    at = AppTest.from_function(_render_page, default_timeout=300)
+    at.session_state["oa_view"] = "Stock options"
+    at.session_state["oa_stock"] = "TATAMOTORS"
+    at.session_state["_day"] = date(2025, 10, 13)
+    at.run()
+    assert not at.exception, "; ".join(str(e.message) for e in at.exception)
+    body = " ".join(m.value for m in at.markdown)
+    assert "far below the stock's recent moves" in body

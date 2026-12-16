@@ -484,12 +484,31 @@ def cached_options_board(trade_date: date, symbol: str, expiry: date, gap: float
 
 
 @st.cache_data(ttl=_TTL, max_entries=40)
-def cached_options_stance(trade_date: date, symbol: str) -> pd.DataFrame:
-    """Expiry-by-expiry rows for one index; each contract read from the same cached board the
-    page draws, so the table and the board below it agree."""
-    from src.analytics.options_stance import index_table
-    return index_table(trade_date, symbol, get_board=lambda d, s, e: cached_options_board(d, s, e, None),
-                       et=cached_option_expiry_table(trade_date, symbol, "OPTIDX"))
+def cached_options_stance(trade_date: date, symbol: str, inst: str = "OPTIDX") -> pd.DataFrame:
+    """Expiry-by-expiry rows for one index or stock; each contract read from the same cached
+    board the page draws, so the table and the board below it agree."""
+    from src.analytics.options_stance import contract_table
+    return contract_table(trade_date, symbol, inst,
+                          get_board=lambda d, s, e: cached_options_board(d, s, e, None),
+                          et=cached_option_expiry_table(trade_date, symbol, inst))
+
+
+@st.cache_data(ttl=_TTL, max_entries=2)
+def cached_options_lean_frame(inst: str) -> pd.DataFrame:
+    """Past 'next 1-2 days' reads with outcomes (built by scripts/study_options_stance.py lean)."""
+    from src.analytics.options_stance import lean_file
+    f = lean_file(inst)
+    return pd.read_parquet(f) if f.exists() else pd.DataFrame()
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_options_lean(trade_date: date, symbol: str, inst: str) -> dict:
+    """The 'next 1-2 days' row: the whole book's last 5 sessions and what followed that pattern."""
+    from src.analytics.options_stance import lean_applies, lean_read
+    if not lean_applies(cached_option_expiry_table(trade_date, symbol, inst)):
+        return {}
+    return lean_read(trade_date, symbol, inst, cached_options_stance(trade_date, symbol, inst),
+                     lf=cached_options_lean_frame(inst))
 
 
 @st.cache_data(ttl=_TTL)

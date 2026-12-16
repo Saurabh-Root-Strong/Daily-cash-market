@@ -25,7 +25,7 @@ from src.analytics import options_board as ob
 from src.analytics import options_stance as osn
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_option_universe, cached_options_board,
-    cached_option_expiry_table, cached_options_stance, cached_stage_yards, cached_stock_option_scan,
+    cached_option_expiry_table, cached_options_lean, cached_options_stance, cached_stage_yards, cached_stock_option_scan,
 )
 
 _NAMES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty",
@@ -161,17 +161,27 @@ def _sn_share(v) -> str:
     return "—" if not np.isfinite(v) else "under 1%" if 0 < v < 0.01 else f"{v:.0%}"
 
 
-def _sn_cells(r, name: str) -> dict:
+def _sn_px(v: float, ref: float) -> str:
+    """A price at the precision its size needs: 24,310 · 1,284 · 412.6 · 86.45."""
+    return "—" if not np.isfinite(v) else format(v, ",.0f" if ref >= 1000 else ".1f" if ref >= 200 else ".2f")
+
+
+def _sn_cells(r, name: str, inst: str = "OPTIDX") -> dict:
     e = pd.Timestamp(r["expiry"])
+    S = osn.study_for(inst)
     r = {**r, "oi_share_txt": _sn_share(r["oi_share"])}
     tag = f" ({r['kind']})" if r["slot"] == "big" else ""
     con = f"{osn.SLOT_NAME[r['slot']]} · {e:%d %b}{tag} · {_left(int(r['left']), bool(r['left_known']))}"
     f = lambda v, fmt: format(v, fmt) if v is not None and np.isfinite(v) else "—"   # noqa: E731
     if not np.isfinite(r.get("spot", np.nan)):
         return {"Contract": con, "Share of OI": r["oi_share_txt"], "Positions say": "—"}
-    flow = (f"{f(r['flow5'], '+.0%')} over {int(r['n_flow'])} session{'s' if r['n_flow'] != 1 else ''}"
-            f" · today {f(r['flow1'], '+.0%')}").replace("-", "−")
-    rng = (f"{r['lo']:,.0f} – {r['hi']:,.0f} (±{r['move_pct']:.2f}%)" if np.isfinite(r["straddle"])
+    flow = ("—" if not np.isfinite(r["flow5"]) and not np.isfinite(r["flow1"]) else
+            (f"{f(r['flow5'], '+.0%')} over {int(r['n_flow'])} session{'s' if r['n_flow'] != 1 else ''}"
+             f" · today {f(r['flow1'], '+.0%')}").replace("-", "−"))
+    ref = r["spot"]
+    if osn.broken(r):                                  # premiums far under any recent move: not a view
+        r = {**r, "straddle": np.nan}
+    rng = (f"{_sn_px(r['lo'], ref)} – {_sn_px(r['hi'], ref)} (±{r['move_pct']:.2f}%)" if np.isfinite(r["straddle"])
            else "— no at-the-money straddle traded")
     pcr = f"{f(r['pcr'], '.2f')} (was {f(r['pcr_prev'], '.2f')})"
     walls = f"{_k(r['put_wall'])} · {_k(r['call_wall'])}"
@@ -185,36 +195,77 @@ def _sn_cells(r, name: str) -> dict:
     q = r["iv_rv"]
     word = osn.iv_word(q)
     vs = f"{q:.2f}× · {word}" if np.isfinite(q) else "—"
-    m = osn.STUDY["wide"].get(r["slot"])
+    m = S["wide"].get(r["slot"])
     mid = r["F"] if np.isfinite(r["F"]) else r["spot"]
-    wide = (f"{mid - m * r['straddle']:,.0f} – {mid + m * r['straddle']:,.0f}" if m and np.isfinite(r["straddle"])
-            else "—")
+    wide = (f"{_sn_px(mid - m * r['straddle'], ref)} – {_sn_px(mid + m * r['straddle'], ref)}"
+            if m and np.isfinite(r["straddle"]) else "—")
     return {"Contract": con, "Share of OI": r["oi_share_txt"],
             "Positions say": osn.STANCE_CHIP.get(r["stance"], "—"), "Helping − pushing": flow,
             "Range priced to expiry": rng, "Wider range": wide, "PCR": pcr, "Put wall · call wall": walls, "Max pain": mp,
             "ATM IV · skew": iv, "Options' price vs recent moves": vs}
 
 
+def _lean_cells(r: dict, inst: str) -> dict:
+    """The 'next 1-2 days' row: the whole book's last 5 sessions, the 2-session move the options
+    price, and what followed the same pattern before. Description: it did not call the next 2 days."""
+    S = osn.LEAN_STUDY["OPTSTK" if inst == "OPTSTK" else "OPTIDX"]
+    f = lambda v, fmt: format(v, fmt).replace("-", "−") if v is not None and np.isfinite(v) else "—"   # noqa: E731
+    word = r.get("word", "no data")
+    rel = r.get("rel", "—")
+    px = (f"price {f(r['r5'] * 100, '+.1f')}%" + {"with price": " (with it)", "against price": " (against it)",
+                                                     "price flat": " (flat)"}.get(rel, "")
+          if np.isfinite(r.get("r5", np.nan)) else "price: split / gap")
+    flow = f"{f(r['flow'], '+.0%')} all months · {px}" if np.isfinite(r.get("flow", np.nan)) else "—"
+    ref = r.get("spot", np.nan)
+    mv = r.get("move", np.nan)
+    rng = (f"{_sn_px(r['lo'], ref)} – {_sn_px(r['hi'], ref)} (±{mv * 100:.2f}%) · 2 sessions"
+           if np.isfinite(mv) else "— no IV")
+    wide = f"{_sn_px(r['wlo'], ref)} – {_sn_px(r['whi'], ref)}" if np.isfinite(mv) else "—"
+    up, n, base = r.get("up", np.nan), int(r.get("n", 0) or 0), r.get("up_all", np.nan)
+    if word in ("no data",):
+        odds = "—"
+    elif n < 30 or not np.isfinite(up):
+        odds = f"too few past cases ({n})"
+    else:
+        tt, days = r.get("t", np.nan), int(r.get("days", 0) or 0)
+        verdict = "stands out" if np.isfinite(tt) and abs(tt) >= osn.LEAN_T else "no real difference"
+        odds = f"rose {up * 100:.0f} in 100 · any day {base * 100:.0f} · {verdict} ({n:,} cases)"
+    return {"Contract": "next 1–2 days · read on the last 5 sessions", "Share of OI": "all months",
+            "Positions say": osn.STANCE_CHIP.get(word, "—"), "Next 2 days, before": odds,
+            "Helping − pushing": flow, "Range priced to expiry": rng, "Wider range": wide,
+            "PCR": f"{f(r.get('pcr', np.nan), '.2f')} (all months)", "Put wall · call wall": "—", "Max pain": "—",
+            "ATM IV · skew": f"{f(r.get('iv', np.nan), '.1f')}% (nearest month)", "Options' price vs recent moves": "—"}
+
+
 def _sn_open(key: str, tkey: str, exps: list) -> None:
     rows = st.session_state.get(tkey, {}).get("selection", {}).get("rows", [])
-    if rows and rows[0] < len(exps):
+    if rows and rows[0] < len(exps) and exps[rows[0]] is not None:     # the 1-2 day row opens nothing
         st.session_state[key] = exps[rows[0]]
 
 
-def _expiry_table(day: date, symbol: str, key: str) -> None:
-    t = cached_options_stance(day, symbol)
+def _expiry_table(day: date, symbol: str, key: str, inst: str = "OPTIDX") -> None:
+    t = cached_options_stance(day, symbol, inst)
     name = _name(symbol)
     st.markdown(f"**Expiry by expiry — what the positions say** · {name} after the close of {day:%d %b %Y}")
     if t is None or t.empty:
         st.caption("No contract with a session left to read.")
         return
-    rows = pd.DataFrame([_sn_cells(r, name) for _, r in t.iterrows()])
+    rows = pd.DataFrame([_sn_cells(r, name, inst) for _, r in t.iterrows()])
+    ev = t["event"].fillna("") if "event" in t else pd.Series("", index=t.index)
+    exps = list(t["expiry"])
+    lean = cached_options_lean(day, symbol, inst)
+    if lean:                                         # books with no weekly: the short read on top
+        rows.insert(3, "Next 2 days, before", "—")
+        rows = pd.concat([pd.DataFrame([_lean_cells(lean, inst)]), rows], ignore_index=True)[rows.columns]
+        ev = pd.concat([pd.Series([""]), ev], ignore_index=True)
+        exps = [None] + exps
+    if ev.str.len().gt(0).any():                     # a stock with a split / bonus / big dividend ahead
+        rows.insert(2, "Before expiry", ["⚠ " + x if x else "" for x in ev])
     sty = rows.style.map(lambda v: _SN_TINT.get(v, ""), subset=["Positions say"])
     tkey = f"oa_sn_tbl_{symbol}"
-    exps = list(t["expiry"])
     st.dataframe(sty, hide_index=True, width="stretch", key=tkey, on_select=partial(_sn_open, key, tkey, exps),
                  selection_mode="single-row",
-                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in osn.COLUMN_HELP.items()})
+                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in osn.column_help(inst).items()})
     notes = []
     if ((t["slot"] == "week") & (t["left"] <= 1)).any():
         notes.append("this week's contract has one session left: its positions are mostly settlement, and its "
@@ -223,9 +274,47 @@ def _expiry_table(day: date, symbol: str, key: str) -> None:
     if len(thin):
         notes.append("QUIET = under " + f"{osn.FLOW_LOTS:,} contracts or {osn.FLOW_MIN:.0%} of the book changed hands "
                      "with a readable side in 5 sessions: " + ", ".join(f"{pd.Timestamp(e):%d %b}" for e in thin["expiry"]))
+    adj = sorted({pd.Timestamp(a) for a in t.get("adjusted", pd.Series(dtype=object)).dropna()})
+    if adj:
+        notes.append(f"split / bonus / demerger / rights on {adj[-1]:%d %b}: the 5-session read starts after it "
+                     "(earlier sessions used other strikes)")
+    if t.get("lot") is not None and t["lot"].dropna().nunique() > 1:
+        notes.append("lot sizes differ across these contracts (NSE revises lots; later months list the new one): "
+                     + ", ".join(f"{pd.Timestamp(e):%b} {int(l):,}" for e, l in zip(t["expiry"], t["lot"]) if pd.notna(l)))
+    bad = t[[osn.broken(r) for _, r in t.iterrows()]] if "iv_rv" in t else t.iloc[0:0]
+    if len(bad):
+        notes.append("option prices far below the stock's recent moves (IV under a quarter of realised) on "
+                     + ", ".join(f"{pd.Timestamp(e):%d %b}" for e in bad["expiry"])
+                     + ": usually contracts about to be adjusted for a corporate action not in this data — "
+                       "ranges blanked, positions unreliable")
+    if lean and lean.get("unit_soon") is not None:
+        notes.append(f"split / bonus ex {pd.Timestamp(lean['unit_soon']):%d %b}: the price changes units within days — "
+                     "the 1–2 day range is in today's units")
+    if lean and lean.get("settle"):
+        notes.append("an expiry sits inside the 1–2 day row's 5 sessions: part of its positions is roll and "
+                     "settlement, and the settled month's flows are no longer in it")
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
-    st.caption(osn.VERDICT_TEXT + " Click a row to open that contract below. Hover a column title for its "
+    if lean:
+        L = osn.LEAN_STUDY["OPTSTK" if inst == "OPTSTK" else "OPTIDX"]
+        st.caption(
+            f"**Next 1–2 days row = description, not a call.** On {L['books']} ({L['n']:,} evenings, {L['years']}) the "
+            "whole book's 5-session word did not call the next 2 sessions: no word, and no word with or against the "
+            f"price, beat the usual rate (largest |t| {L['best_t']:.1f}; 'stands out' needs {osn.LEAN_T:.0f}). The "
+            f"word mostly repeats the price: it sided with the 5-session move {L['with_price']:.0%} of the time. "
+            f"What holds is the 2-session range the near month's IV prices: the move stayed inside it "
+            f"{L['inside']:.0%} of the time, and inside the wider one (×{L['wide']}) "
+            + " / ".join(f"{v:.0%}" for v in L["wf"].values()) + " in " + " / ".join(str(y) for y in L["wf"])
+            + ", fixed in advance each year. **Against the futures trend:** positions on the other side of the "
+            "Futures Analysis stance did not warn of a turn — the trend label flipped a little more often but the "
+            "price did not follow, and it added nothing out of sample (30,325 stock trend-days, 2023-26"
+            + ("" if inst == "OPTSTK" else "; on these indices 1,597 trend-days since Nov 2024 showed nothing either")
+            + ")."
+            + (f" Past cases through {lean['through']:%d %b %Y}." if lean.get("through") is not None else ""))
+    if inst == "OPTSTK":
+        st.caption("Not in this data: the F&O ban list (no new positions while a stock is in it) and results dates "
+                   "— a results day inside the range can move the stock past it; check both before using a row.")
+    st.caption(osn.verdict_text(inst) + " Click a row to open that contract below. Hover a column title for its "
                "definition and the numbers behind it.")
 
 
@@ -241,17 +330,18 @@ def _board_page(day: date, symbol: str, inst: str, c_exp, c_gap) -> None:
     if not probe:
         st.info("No open positions in this expiry on this session.")
         return
-    gaps = [None] + list(probe["gaps"])
+    # "auto", not None: Streamlit draws a stored None as "Choose an option" (nothing picked)
+    gaps = ["auto"] + list(probe["gaps"])
     gkey = f"oa_gap_{symbol}"
     if st.session_state.get(gkey) not in gaps:
-        st.session_state[gkey] = None
-    gap = c_gap.selectbox(
+        st.session_state[gkey] = "auto"
+    pick = c_gap.selectbox(
         "Strike gap", gaps, key=gkey,
-        format_func=lambda g: f"auto ({_k(probe['auto_gap'])})" if g is None else f"{_k(g)} points",
+        format_func=lambda g: f"auto ({_k(probe['auto_gap'])})" if g == "auto" else f"{_k(g)} points",
         help="Auto = the narrowest gap whose 8 strikes either side reach the move the straddle "
              "prices. Round strikes hold most of the open interest.")
-    if inst == "OPTIDX":
-        _expiry_table(day, symbol, key)
+    gap = None if pick == "auto" else pick
+    _expiry_table(day, symbol, key, inst)
     b = probe if gap is None else cached_options_board(day, symbol, exp, float(gap))
     # kept across indices, expiries and dates; a value from outside (an old session) is reset
     if not ob.BAND_MIN <= (st.session_state.get("oa_band") or 0) <= ob.BAND_MAX:
