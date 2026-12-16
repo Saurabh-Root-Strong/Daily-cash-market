@@ -12,7 +12,7 @@ All numbers come from src/analytics/futures_board.py; this file only draws.
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import altair as alt
 import numpy as np
@@ -25,7 +25,7 @@ from src.analytics import options_board as ob
 from src.analytics import futures_stance as fs
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_futures_sessions,
-    cached_futures_universe, cached_stance_board, cached_stock_futures_scan,
+    cached_futures_universe, cached_lean_row, cached_stance_board, cached_stance_panel, cached_stock_futures_scan,
 )
 
 _NAMES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty",
@@ -247,6 +247,7 @@ def _flow(b: dict, days: list) -> None:
     with st.container(border=True):
         st.markdown("#### Who did what, session by session")
         _price_strip(b, h, x)
+        _backtest(b)
         _stance(b)
         with st.expander("Session-by-session grid — one word per month per session"):
             _grid(b, h, days, blk, x)
@@ -270,10 +271,21 @@ def _flow(b: dict, days: list) -> None:
 
 # ── month by month: the Commodity Market stance table, one row per month ───────────────────
 _THIN = 250              # contracts: below it a % or a rank is arithmetic, not positioning (the commodity board's floor)
-_ST_TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "background-color:#7a2a2a;color:#fff"}
+_ST_TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "background-color:#7a2a2a;color:#fff",
+            # the 5-session read: muted, it is a description with no tested edge, not a stance
+            "▲ up": "background-color:rgba(31,111,67,0.35)",
+            "▼ down": "background-color:rgba(122,42,42,0.45)"}
 _OI_TINT = {"long build-up": "color:#4ade80", "short build-up": "color:#f87171"}
 _ST_HELP = {
-    "Month": "ALL MONTHS = every listed month together (the roll moves positions between months, so this "
+    "Month": "NEXT 1–2 DAYS = the last 5 sessions of the whole book (price × open interest against its usual "
+             "path) and, in Pressure, how often the next 2 sessions ROSE after the same pattern before (same kind of "
+             "book, same side of the trend, outcomes known by that date), next to how often they rose on ANY day — "
+             "the gap between the two is all the pattern adds. 'no real difference' / 'stands out' compares the "
+             "pattern with the same day's other books, counted in market DAYS (stocks move together, so 24,000 "
+             "stock-days are a few hundred independent days); 'stands out' needs |t| of 3. Tested on NSE 2022-26: it does not call "
+             "the next 1-2 days (47-51% either way; 'trend LONG but last 5 days bearish' fell next only 48% of the time "
+             "on stocks, 45% on indices). Read it as what positions did, not what comes next. "
+             "ALL MONTHS = every listed month together (the roll moves positions between months, so this "
              "row never mistakes it for closing). near / next / far = each contract on its own, with the sessions "
              "left to its expiry.",
     "Traded value ₹ Cr/day": "Median of the month's own last 21 sessions (fewer if it is younger), so an "
@@ -396,7 +408,7 @@ def _st_cells(r, b: dict) -> dict:
             "What OI says": says, "OI vs previous session": day}
 
 
-def _stance(b: dict) -> None:
+def _stance(b: dict, backtest: bool = False) -> None:
     latest = cached_fno_latest()
     if latest is None:
         return
@@ -407,7 +419,11 @@ def _stance(b: dict) -> None:
                    "a few minutes." if b["day"] > latest else
                    "No futures rows for this symbol on this session in the stance record.")
         return
-    rows = pd.DataFrame([_st_cells(r, b) for _, r in t.iterrows()])
+    rows = [_st_cells(r, b) for _, r in t.iterrows()]
+    lean = cached_lean_row(b["day"], b["symbol"], latest)
+    if lean is not None and rows:
+        rows.insert(1, _lean_cells(lean, b, t))
+    rows = pd.DataFrame(rows)
     sty = rows.style.map(lambda v: _ST_TINT.get(v, ""), subset=["Trend stance"]).map(
         lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
     st.dataframe(sty, hide_index=True, width="stretch",
@@ -432,11 +448,248 @@ def _stance(b: dict) -> None:
                      "change is not quoted")
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
+    if backtest:
+        return
     st.caption("**Description of the month, not a call.** The stance is the commodity board's trend rule; on NSE "
                "futures 2022-26 following it earned nothing (pooled −1.0%/yr, t −0.4; index futures −5.6%/yr, the "
                "wrong way). Pressure is the one measured column: how LONG the label tends to last (AUC 0.69), not how "
                "far price goes. A turnover flag on a stock means a bigger week either way. Hover a column title for its full "
                "definition and the numbers behind it.")
+
+
+# ── backtest: the table on a past date, and what happened after it ────────────────────────
+_BT_KEY = "fa_bt_day"
+_BT_FIRST = date(2022, 1, 3)          # first session in the F&O record
+
+
+def _pct(v) -> str:
+    return f"{v * 100:+.1f}%" if v is not None and np.isfinite(v) else "—"
+
+
+def _chip(s) -> str:
+    return fs.STANCE_CHIP.get(s, "—") if s else "—"
+
+
+def _backtest(b: dict) -> None:
+    day = b["day"]
+    hi = day - timedelta(days=1)
+    # a stored pick outside today's range (the sidebar date moved back) would make the widget raise
+    v = st.session_state.get(_BT_KEY)
+    if v is not None and not (_BT_FIRST <= v <= hi):
+        st.session_state[_BT_KEY] = None
+    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    pick = c1.date_input(
+        "Backtest date", value=None, min_value=_BT_FIRST, max_value=hi, key=_BT_KEY, format="DD/MM/YYYY",
+        help="Pick a past date. You get this table exactly as it read after that day's close (only data known "
+             "then), and what each month's label and price did afterwards, up to the close of the trading date "
+             "in the sidebar. Clear the box to hide it.")
+    if pick is None:
+        c2.caption(f"Pick a past date to see what this table said then, and what happened after it up to "
+                   f"{day:%d %b %Y}.")
+        return
+    latest = cached_fno_latest()
+    panel = cached_stance_panel(latest) if latest else None
+    if panel is None or panel.empty:
+        c2.caption("The stance record is not loaded yet.")
+        return
+    d0 = fs.session_on_or_before(panel, b["symbol"], pick)
+    if d0 is None:
+        c2.caption(f"{_name(b['symbol'])} had no futures on or before {pick:%d %b %Y}.")
+        return
+    d0d = d0.date()
+    snapped = f" (you picked {pick:%a %d %b}: no session that day, so the one before)" if d0d != pick else ""
+    try:
+        b0 = cached_futures_board(d0d, b["symbol"])
+    except Exception:                                                  # noqa: BLE001 - board still renders
+        b0 = None
+    said = cached_stance_board(d0d, b["symbol"], latest)
+    with st.container(border=True):
+        st.markdown(f"#### Backtest · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")
+        if snapped:
+            st.caption(snapped.strip(" ()").capitalize() + ".")
+        if b0 is None or said is None or said.empty:
+            st.caption(f"No stance row for {_name(b['symbol'])} on {d0:%d %b %Y}.")
+            return
+        st.markdown("**1 · What the table said then**")
+        _stance(b0, backtest=True)
+        rep = fs.replay(panel, b["symbol"], d0, day, said)
+        if rep.empty or int(rep["after"].max()) == 0:
+            st.caption("No sessions on record after that date yet.")
+            return
+        n = int(rep.loc[rep["slot"] == "all", "after"].iloc[0]) if (rep["slot"] == "all").any() else int(rep["after"].max())
+        st.markdown(f"**2 · What happened next** — {n} session{'s' if n != 1 else ''} after the close of {d0:%d %b}")
+        rows = pd.DataFrame([_bt_cells(r, d0) for r in rep.itertuples()])
+        tint = {True: "background-color: rgba(38,166,91,0.30)", False: "background-color: rgba(229,57,53,0.30)",
+                "mixed": "background-color: rgba(255,193,7,0.25)"}
+        held = ["mixed" if (h is not None and bool(h) and np.isfinite(f) and f <= fs.PRESS_H) else
+                (None if h is None else bool(h)) for h, f in zip(rep["held10"], rep["flip_n"])]
+        sty = rows.style.apply(lambda col: [tint.get(h, "") for h in held], subset=["Still the same 10 sessions later?"])
+        sty = sty.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=["Said then"])
+        st.dataframe(sty, hide_index=True, width="stretch", column_config={
+            c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()})
+        al = rep[rep["slot"] == "all"]
+        if len(al):
+            st.markdown(_bt_story(al.iloc[0], d0, day))
+        notes = []
+        gp = [f"{r.slot} {r.gaps}" for r in rep.itertuples() if r.gaps]
+        if gp:
+            notes.append("sessions with no usable price (untraded month or an ex-date), counted as no move: "
+                         + ", ".join(gp))
+        if rep["units"].any():
+            notes.append("a split / bonus / demerger inside the window: that session is not counted, the rest is "
+                         "on one share basis")
+        if notes:
+            st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
+        st.caption(
+            "**How to read it.** The label is only known at the close, so the trade is close-to-close: in at the close "
+            "of the backtest date, out at the close of the session the label changed (or the latest date if it never "
+            "did). A month row follows its slot: when that contract expires it rolls into the next one, the way you "
+            "would. Returns are gross — before brokerage, taxes and slippage (about 0.04% a round trip on index "
+            "futures, 0.10% on stocks). Over long windows the futures move trails the cash price by the carry a holder pays "
+            "(roughly 6-7% a year): that is the real futures result. **One date is one example, not proof:** a 70% pressure means about 3 in 10 "
+            "such labels DO change. The tested numbers are in the Pressure hover (156,860 readings); following the "
+            "label itself earned nothing over 2022-26.")
+
+
+_BT_HELP = {
+    "Month": "The month row as it stood on the backtest date. 'rolled' = its contract expired inside the window and "
+             "the row moved to the next one, as a trader rolling that month would.",
+    "Said then": "The trend stance and the pressure on the backtest date — exactly what the table showed after that "
+                 "day's close, computed only from data up to that day.",
+    "Still the same 10 sessions later?": "What Pressure was forecasting: is the label the same 10 sessions on? Green = "
+                                         "yes, red = no, yellow = same on the day but it flipped and came back in "
+                                         "between (counts as yes for the forecast, not for a trade). One case cannot prove a percentage — a 70% call is wrong 3 "
+                                         "times in 10 by design.",
+    "How long the label lasted": "Sessions the label stayed after the backtest date, and what it turned into. "
+                                 "'still' = it has not changed up to the latest date.",
+    "Trading the label": "In at the close of the backtest date on the label's side, out at the close of the session "
+                         "it changed (or the latest date). Gross, before costs. FLAT has no side: the price move is "
+                         "shown instead.",
+    "Best · worst on the way": "The best and the worst point of that trade, on the label's side, at any close inside "
+                               "it. The worst is the drawdown you would have had to sit through.",
+    "Price 10 sessions later": "The month's own price move over the 10 sessions after the backtest date (rolled "
+                               "at expiry, never across two contracts).",
+    "By the latest date": "Price move from the backtest date to the latest date, and the label now.",
+}
+
+
+def _bt_cells(r, d0) -> dict:
+    if r.slot == "all":
+        month = "ALL MONTHS"
+    else:
+        e0 = pd.Timestamp(r.expiry0)
+        month = f"{r.slot} · {e0:%d %b}"
+        later = [e for e in r.expiries if e != e0]
+        if len(later) == 1:
+            month += f" → rolled to {later[0]:%d %b}"
+        elif later:
+            month += f" → rolled {len(later)}× (now {later[-1]:%d %b %y})"
+    side = r.stance in ("long", "short")
+    said = _chip(r.stance)
+    if side and np.isfinite(r.pressure):
+        said += f" · {r.pressure:.0%} {r.press_word}"
+    if r.stance == "no data":
+        held10 = "— (no reading that day)"
+    elif r.held10 is None:
+        held10 = f"not known yet ({r.after} of 10 sessions)"
+    elif r.held10 and np.isfinite(r.flip_n) and r.flip_n <= fs.PRESS_H:
+        held10 = (f"🟡 same label on {r.date10:%d %b}, but it changed in between "
+                  f"({str(r.flip_to).upper()} on {r.flip_date:%d %b})")
+    elif r.held10:
+        held10 = f"✅ yes — still {r.stance.upper()} on {r.date10:%d %b}"
+    else:
+        held10 = f"❌ no — {str(r.flip_to).upper()} on {r.flip_date:%d %b}"
+    if r.stance == "no data":
+        lasted = "—"
+    elif not np.isfinite(r.flip_n):
+        lasted = f"still {r.stance.upper()} on {r.end_date:%d %b} ({r.after}+ sessions)"
+    elif r.flip_n == 1:
+        lasted = f"changed the next session → {str(r.flip_to).upper()} on {r.flip_date:%d %b}"
+    else:
+        lasted = f"{int(r.flip_n) - 1} more sessions → {str(r.flip_to).upper()} on {r.flip_date:%d %b}"
+    exit_ = r.flip_date if pd.notna(r.flip_date) else r.end_date
+    if side:
+        trade = (f"{_pct(r.hold_sig)} · {'made money' if r.hold_sig > 5e-4 else 'lost money' if r.hold_sig < -5e-4 else 'about flat'}"
+                 f" ({d0:%d %b} → {exit_:%d %b})")
+        bw = f"best {_pct(r.best)} · worst {_pct(r.worst)}"
+    elif r.stance == "flat":
+        trade = f"no side · price {_pct(r.hold_ret)} while FLAT"
+        bw = "—"
+    else:
+        trade, bw = "—", "—"
+    return {"Month": month, "Said then": said, "Still the same 10 sessions later?": held10,
+            "How long the label lasted": lasted, "Trading the label": trade, "Best · worst on the way": bw,
+            "Price 10 sessions later": _pct(r.r10) if np.isfinite(r.r10) else f"— ({r.after} sessions so far)",
+            "By the latest date": f"{_pct(r.r_end)} · now {_chip(r.st_end)}"}
+
+
+def _bt_story(r, d0, day) -> str:
+    """The ALL MONTHS row in one plain paragraph."""
+    if r.stance == "no data":
+        return f"On {d0:%d %b} the table had no reading for the whole book."
+    said = f"On **{d0:%d %b}** the table said **{r.stance.upper()}**"
+    if r.stance in ("long", "short") and np.isfinite(r.pressure):
+        said += f" with **{r.pressure:.0%} pressure ({r.press_word})**"
+    if np.isfinite(r.flip_n):
+        what = (f"It changed the very next session, to {str(r.flip_to).upper()} on {r.flip_date:%d %b}" if r.flip_n == 1
+                else f"It stayed {r.stance.upper()} for {int(r.flip_n) - 1} more sessions and turned "
+                     f"{str(r.flip_to).upper()} on {r.flip_date:%d %b}")
+    else:
+        what = f"It is still {r.stance.upper()} on {r.end_date:%d %b}, {r.after} sessions later"
+    exit_ = r.flip_date if pd.notna(r.flip_date) else r.end_date
+    if r.stance in ("long", "short"):
+        trade = (f"Trading it from the {d0:%d %b} close to the {exit_:%d %b} close: **{_pct(r.hold_sig)}** "
+                 f"(best {_pct(r.best)}, worst {_pct(r.worst)} along the way)")
+    else:
+        trade = f"While FLAT the price moved {_pct(r.hold_ret)}"
+    return (f"{said}. {what}. {trade}. From {d0:%d %b} to {day:%d %b} the price moved {_pct(r.r_end)}; "
+            f"the table now reads {_chip(r.st_end)}.")
+
+
+def _lean_cells(r: dict, b: dict, t: pd.DataFrame) -> dict:
+    """Second row: the last 5 sessions of the whole book, and what followed the same pattern before.
+    Description plus base rates — the 5-session pattern did not call the next 1-2 sessions on NSE."""
+    lot = b.get("lot")
+    q5 = r.get("q5", "—")
+    if q5 == "—":
+        chip = "—"
+    elif q5 == "quiet":
+        chip = "■ no clear side"
+    else:
+        chip = "▲ up" if fs.LEAN_SIDE[q5] > 0 else "▼ down"
+    trend = str(t.loc[t["slot"] == "all", "stance"].iloc[0]) if (t["slot"] == "all").any() else "no data"
+    rel = {"with": f"same side as the {trend.upper()} trend", "against": f"AGAINST the {trend.upper()} trend",
+           "no trend": "trend is FLAT / not read", "no side": "no side to compare"}.get(r.get("rel"), "—")
+    up, n = r.get("up", np.nan), int(r.get("n", 0) or 0)
+    base = r.get("up_all", np.nan)
+    if q5 in ("—",):
+        odds = "—"
+    elif n < 30 or not np.isfinite(up):
+        odds = f"too few past cases ({n})"
+    else:
+        tt, days = r.get("t", np.nan), int(r.get("days", 0) or 0)
+        verdict = ("stands out" if np.isfinite(tt) and abs(tt) >= fs.LEAN_T else "no real difference")
+        odds = (f"next 2 days rose {up * 100:.0f} in 100" + (f" · any day {base * 100:.0f}" if np.isfinite(base) else "")
+                + f" · {verdict} ({days:,} days)")
+    r5 = r.get("r5", np.nan)
+    tv = r.get("turn5", np.nan)
+    oi5 = r.get("oi5", np.nan)
+    d5 = r.get("d5_raw", np.nan)
+    if q5 == "—" and np.isfinite(r5):
+        says = "OI: too new to know its usual path (needs 4 past expiry cycles)"
+    else:
+        says = None
+    says = says or "—" if q5 == "—" else (f"{q5} · OI {np.expm1(oi5) * 100:+.0f}% vs its usual path" if q5 != "quiet" else
+                                  f"quiet · OI {np.expm1(oi5) * 100:+.0f}% vs its usual path")
+    oiday = (f"{d5 / lot:+,.0f} contracts in 5 sessions" if lot and np.isfinite(d5) else
+             f"{d5:+,.0f} shares in 5 sessions" if np.isfinite(d5) else "—")
+    return {"Month": "next 1–2 days · read on the last 5 sessions",
+            "Traded value ₹ Cr/day": f"₹{tv:,.0f} Cr (5-day avg)" if np.isfinite(tv) else "—",
+            "Trend stance": chip, "Stance held for": rel,
+            "Pressure behind it": odds,
+            "Since the flip": f"price {r5 * 100:+.1f}% in 5 sessions" if np.isfinite(r5) else "—",
+            "What changed today": ("expiry inside: part of the OI change is the roll" if r.get("settle5") else "—"),
+            "What OI says": says, "OI vs previous session": oiday}
 
 
 def _oi_lead(v) -> str:

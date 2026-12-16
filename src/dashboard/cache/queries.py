@@ -415,6 +415,31 @@ def cached_stance_board(trade_date: date, symbol: str, latest: date) -> pd.DataF
     return out.assign(press_n=n) if len(out) else out
 
 
+@st.cache_resource(max_entries=1)
+def cached_lean_frame(latest: date):
+    """The last-5-sessions read for every symbol and session, built once per newest F&O file."""
+    from src.analytics import futures_stance as fs
+    p = cached_stance_panel(latest)
+    return fs.lean_frame(p) if p is not None and not p.empty else None
+
+
+@st.cache_data(ttl=_TTL, max_entries=60)
+def cached_lean_row(trade_date: date, symbol: str, latest: date) -> dict | None:
+    """The symbol's last-5-sessions read on `trade_date`, and what followed the same pattern before."""
+    from src.analytics import futures_stance as fs
+    lf = cached_lean_frame(latest)
+    if lf is None:
+        return None
+    r = lf[(lf["symbol"] == symbol) & (lf["trade_date"] == pd.Timestamp(trade_date))]
+    if r.empty:
+        return None
+    r = r.iloc[0].to_dict()
+    r["up"], r["n"] = fs.lean_odds(lf, trade_date, r["inst"], r["q5"], r["rel"])
+    r["up_all"], _ = fs.lean_odds(lf, trade_date, r["inst"], None, None)
+    r["t"], r["days"] = fs.lean_test(lf, trade_date, r["inst"], r["q5"], r["rel"])
+    return r
+
+
 @st.cache_data(ttl=_TTL, max_entries=30)
 def cached_stance_model(trade_date: date, latest: date):
     from src.analytics import futures_stance as fs

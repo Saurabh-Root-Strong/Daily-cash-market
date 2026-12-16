@@ -275,3 +275,106 @@ def test_gap_out_of_fno_bridged_for_price_not_positions(panel):
     assert (back["stance"] != "no data").all()            # price read across the gap on cash
     assert back["oi_ex"].isna().all()                     # positions across it are not a 21-session change
     assert (back["f_since"] == days[400]).all()
+
+
+def _replay_panel(stances, rets, slot="all", expiries=None):
+    d = pd.bdate_range("2026-11-02", periods=len(stances))
+    return pd.DataFrame({"symbol": "X", "slot": slot, "trade_date": d, "stance": stances, "ret1": rets,
+                         "unit": False, "expiry": expiries if expiries is not None else pd.Timestamp("2026-12-29")})
+
+
+def _said(stance, slot="all"):
+    return pd.DataFrame([{"slot": slot, "stance": stance, "pressure": 0.7, "press_word": "holding",
+                          "expiry": pd.Timestamp("2026-11-24")}])
+
+
+def test_replay_measures_from_the_close_to_the_flip():
+    st = ["long"] * 6 + ["flat"] * 9
+    p = _replay_panel(st, [0.0] + [0.01] * 5 + [-0.02] * 9)
+    d0 = p["trade_date"].iloc[0]
+    r = fs.replay(p, "X", d0, p["trade_date"].iloc[-1], _said("long")).iloc[0]
+    # 5 more long sessions after d0, flat on the 6th: exit at that close, the flip session included
+    assert r["flip_n"] == 6 and r["flip_to"] == "flat" and r["flip_date"] == p["trade_date"].iloc[6]
+    assert np.isclose(r["hold_ret"], 1.01 ** 5 * 0.98 - 1)
+    assert np.isclose(r["best"], 1.01 ** 5 - 1)
+    assert r["held10"] is not None and not r["held10"] and r["after"] == 14
+    assert np.isclose(r["r10"], 1.01 ** 5 * 0.98 ** 5 - 1)
+
+
+def test_replay_short_is_signed_and_unfinished_is_unknown():
+    p = _replay_panel(["short"] * 6, [0.0, -0.01, -0.01, 0.005, -0.01, np.nan])
+    d0 = p["trade_date"].iloc[0]
+    r = fs.replay(p, "X", d0, p["trade_date"].iloc[-1], _said("short")).iloc[0]
+    assert np.isnan(r["flip_n"]) and r["held10"] is None and np.isnan(r["r10"])
+    assert r["hold_sig"] > 0 and r["worst"] <= r["best"] and r["gaps"] == 1   # a missing return = no move
+
+
+def test_replay_follows_the_slot_through_a_roll():
+    e = [pd.Timestamp("2026-11-24")] * 8 + [pd.Timestamp("2026-12-29")] * 4
+    p = _replay_panel(["long"] * 12, [0.0] + [0.01] * 11, slot="near", expiries=e)
+    d0 = p["trade_date"].iloc[0]
+    r = fs.replay(p, "X", d0, p["trade_date"].iloc[-1], _said("long", "near")).iloc[0]
+    assert r["expiries"] == [pd.Timestamp("2026-11-24"), pd.Timestamp("2026-12-29")]
+    assert np.isclose(r["r_end"], 1.01 ** 11 - 1)
+
+
+def test_session_on_or_before_snaps_a_weekend():
+    p = _replay_panel(["long"] * 10, [0.0] * 10)
+    sun = pd.Timestamp("2026-11-08")
+    assert fs.session_on_or_before(p, "X", sun) == pd.Timestamp("2026-11-06")
+    assert fs.session_on_or_before(p, "X", "2026-10-01") is None
+
+
+def _lean_panel(rets, oi_rel, stance="long", inst="FUTSTK", sym="X"):
+    d = pd.bdate_range("2026-10-01", periods=len(rets))
+    return pd.DataFrame({"symbol": sym, "inst": inst, "slot": "all", "trade_date": d, "stance": stance,
+                         "ret1": rets, "oi_rel": oi_rel, "oi_raw": 1000.0, "turn": 10.0, "settle": False})
+
+
+def test_lean_reads_a_bearish_week_against_a_long_trend():
+    rets = [0.0] * 5 + [-0.01] * 5 + [0.02, 0.01]
+    oi = [0.0] * 5 + [0.02 * k for k in range(1, 6)] + [0.1, 0.1]   # positions growing past their usual path
+    lf = fs.lean_frame(_lean_panel(rets, oi))
+    r = lf.iloc[9]
+    assert r["q5"] == "short build-up" and r["rel"] == "against"
+    assert np.isclose(r["r5"], -0.05) and np.isclose(r["oi5"], 0.10)
+    assert r["up2"] == 1.0                        # the next two sessions rose
+    assert np.isnan(lf.iloc[-1]["up2"]) and np.isnan(lf.iloc[-2]["up2"])   # outcome not on record yet
+
+
+def test_lean_odds_use_only_outcomes_known_by_the_day():
+    rets = list(np.tile([0.01, -0.01], 20))
+    oi = list(np.linspace(0, 2, 40))
+    lf = fs.lean_frame(_lean_panel(rets, oi))
+    day = lf["trade_date"].iloc[20]
+    q5, rel = "long build-up", "with"
+    lf.loc[:, ["q5", "rel"]] = [q5, rel]
+    up, n = fs.lean_odds(lf, day, "FUTSTK", q5, rel)
+    known = lf[(lf["trade_date"] <= lf["trade_date"].iloc[18]) & lf["up2"].notna()]
+    assert n == len(known) and np.isclose(up, known["up2"].mean())
+    # the other book type never mixes in
+    assert fs.lean_odds(lf, day, "FUTIDX", q5, rel)[1] == 0
+
+
+
+def test_a_re_dated_contract_stays_one_series(monkeypatch):
+    raw = _market(n_days=520)
+    e = pd.Timestamp(sorted(raw["expiry_date"].unique())[6])
+    switch = raw.loc[raw["expiry_date"] == e, "trade_date"].sort_values().iloc[20]
+    # NSE moves the expiry while the contract is live (BANKNIFTY 1 Jan 2025: 29 Jan -> 30 Jan)
+    early = e - pd.Timedelta(days=1)
+    raw.loc[(raw["expiry_date"] == e) & (raw["trade_date"] < switch), "expiry_date"] = early
+    monkeypatch.setattr(fs, "query_dataframe", lambda sql, par: raw.copy())
+    monkeypatch.setattr(fs, "_renames", lambda r: {})
+    r = fs._raw(raw["trade_date"].max())
+    # no session lost, and the month is one contract under the date it settled on
+    assert r.groupby("trade_date").size().eq(3).all()
+    assert set(r["trade_date"]) == set(raw["trade_date"])
+    assert (r["expiry_date"] != early).all() and (r["expiry_date"] == e).sum() == (raw["expiry_date"].isin([e, early])).sum()
+    monkeypatch.setattr(fs, "_raw", lambda end: r.copy())
+    monkeypatch.setattr(fs, "_unit_days", lambda a, b: set())
+    monkeypatch.setattr(fs, "_cash", lambda a, b, ren: None)
+    p = fs.build_panel(raw["trade_date"].max())
+    c = p[(p["slot"] != "all") & (p["expiry"] == e)].sort_values("trade_date").drop_duplicates("trade_date")
+    # its return is chained straight through the re-dating session
+    assert c.loc[c["trade_date"] == switch, "ret1"].notna().all()

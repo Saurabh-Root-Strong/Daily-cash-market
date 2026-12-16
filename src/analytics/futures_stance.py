@@ -84,9 +84,18 @@ def _raw(end) -> pd.DataFrame:
     # MONTHLY CONTRACTS ONLY. Midcap Select listed WEEKLY futures until May 2023 (up to 10 expiries
     # a day, most never traded): its near / next / far were weeklies and its 'usual' a weekly cycle.
     # Monthly = the last listed expiry of its calendar month for that symbol.
+    # Picked PER SESSION: NSE re-dates live contracts (BANKNIFTY 1 Jan 2025: 29 Jan -> 30 Jan when its
+    # expiry day moved Wed -> Thu). A whole-file 'last expiry of the month' kept only the 30 Jan
+    # contract and deleted every session that still listed 29 Jan (28 symbol-days, all in roll weeks).
     ym = r["expiry_date"].dt.to_period("M")
-    last = r.groupby([r["symbol"], ym])["expiry_date"].transform("max")
-    r = r[r["expiry_date"] == last]
+    last = r.groupby([r["symbol"], r["trade_date"], ym])["expiry_date"].transform("max")
+    r = r[r["expiry_date"] == last].copy()
+    # ... and one contract keeps ONE expiry: the date it actually settled on (the expiry on its last
+    # row), so the re-dated or holiday-shifted month stays one chained series. Rows listed before a
+    # re-dating carry the final date: at most a session's difference in 'sessions left'.
+    r = r.sort_values("trade_date")
+    ym = r["expiry_date"].dt.to_period("M")
+    r["expiry_date"] = r.groupby([r["symbol"], ym])["expiry_date"].transform("last")
     # A renamed company is one series: ZOMATO -> ETERNAL, TATAMOTORS -> TMPV, LTI -> LTIM -> LTM,
     # ICICIPRULI -> ICICILIFE ... Split, the new name restarts the 141-session warm-up and reads
     # 'no data' for half a year; and NSE files corporate actions under the CURRENT name.
@@ -657,7 +666,7 @@ def _cache_dir():
     return d
 
 
-SCHEMA = 5      # bump on any change to how the panel is built: a cached file from older code is not reused
+SCHEMA = 6      # bump on any change to how the panel is built: a cached file from older code is not reused
 _KEEP = ["symbol", "inst", "slot", "trade_date", "expiry", "left", "lf", "age", "ret1", "px", "turn", "vol",
          "oi", "d_oi", "oi_raw", "d_oi_raw", "unit", "settle", "stale", "mom", "z", "stance", "vol21", "vol63",
          "cash_n", "f_since", "oi_rel",
@@ -828,6 +837,173 @@ def board(panel: pd.DataFrame, symbol: str, day, model=None) -> pd.DataFrame:
     out["day_word"] = [_day_word(r, out) for r in out.itertuples()]
     out["changed"] = [_changed(r) for r in out.itertuples()]
     return out
+
+
+# ── the last 5 sessions' positions, and what followed that pattern before ────────────────
+# Study 16 Dec 2026 (all months together, Aug 2022 - Dec 2026, 204k stock-days, 4.4k index-days):
+# the 5-session price x open-interest pattern does NOT call the next 1-2 sessions. Following it hit
+# 47-51% on stocks (no |t| >= 2); 'trend LONG but the last 5 sessions bearish -> short' was right
+# 48% of the time on stocks (t -1.0) and 45% on indices; fading the 5-day move 50.4%; the biggest
+# 10% of builds: 2 of ~60 cells near t 2, what chance gives. The row is DESCRIPTION, with the odds
+# that followed the same pattern up to that date so the reader sees the coin flip, not a call.
+LEAN_N = 5                  # sessions the short read looks back over
+LEAN_H = 2                  # sessions ahead the odds are counted over
+LEAN_PX, LEAN_OI = 0.002, 0.03   # dead zones: 0.2% price, 3% open interest against its usual path
+LEAN_GAP_DAYS = 14          # 5 sessions spanning more calendar days than this crossed a gap
+LEAN_T = 3.0                # |t| a pattern must reach (date-clustered, vs the same day's other books)
+LEAN_SIDE = {"long build-up": 1, "short covering": 1, "short build-up": -1, "long unwinding": -1}
+
+
+def lean_frame(panel: pd.DataFrame) -> pd.DataFrame:
+    """All-months rows with the last-5-session read and the next-2-session outcome.
+
+    r5   price move over the last 5 sessions (chained, roll-free)
+    oi5  change of open interest AGAINST ITS USUAL PATH at that point of the roll cycle, 5 sessions
+         (raw open interest swells and empties with every expiry; the usual path takes that out)
+    q5   the 5-session word; 'quiet' inside the dead zones
+    rel  the word against the trend stance that day: 'with' / 'against' / 'no trend'
+    up2  1 if the next 2 sessions' move was up, 0 if down, NaN until both are on record"""
+    a = panel[panel["slot"] == "all"].sort_values(["symbol", "trade_date"])
+    a = a[["symbol", "inst", "trade_date", "stance", "ret1", "oi_rel", "oi_raw", "turn", "settle"]].copy()
+    for c in ("symbol", "inst", "stance"):
+        a[c] = a[c].astype(object)
+    g = a.groupby("symbol", sort=False)
+    r = a["ret1"].astype("float64")
+    a["r5"] = r.fillna(0.0).groupby(a["symbol"]).transform(lambda s: s.rolling(LEAN_N, min_periods=LEAN_N).sum())
+    a.loc[r.groupby(a["symbol"]).transform(lambda s: s.notna().rolling(LEAN_N, min_periods=1).sum()) < LEAN_N - 1,
+          "r5"] = np.nan
+    a["oi5"] = a["oi_rel"].astype("float64") - g["oi_rel"].shift(LEAN_N).astype("float64")
+    # five sessions back must be about a week back: a symbol that re-entered F&O would otherwise
+    # compare today's positions with its last row before the gap (COROMANDEL, CUB, Nov 2026)
+    gap = (a["trade_date"] - g["trade_date"].shift(LEAN_N)).dt.days > LEAN_GAP_DAYS
+    a.loc[gap, ["r5", "oi5"]] = np.nan
+    a["d5_raw"] = (a["oi_raw"] - g["oi_raw"].shift(LEAN_N)).where(~gap)
+    a["turn5"] = a["turn"].astype("float64").groupby(a["symbol"]).transform(
+        lambda s: s.rolling(LEAN_N, min_periods=LEAN_N).mean())
+    a["settle5"] = a["settle"].astype(float).groupby(a["symbol"]).transform(
+        lambda s: s.rolling(LEAN_N, min_periods=1).max()).astype(bool)
+    dp = np.sign(a["r5"].where(a["r5"].abs() > LEAN_PX, 0.0))
+    do = np.sign(a["oi5"].where(a["oi5"].abs() > LEAN_OI, 0.0))
+    a["q5"] = np.select([(dp > 0) & (do > 0), (dp < 0) & (do > 0), (dp > 0) & (do < 0), (dp < 0) & (do < 0)],
+                        ["long build-up", "short build-up", "short covering", "long unwinding"], "quiet")
+    a.loc[a["r5"].isna() | a["oi5"].isna(), "q5"] = "—"
+    side = a["q5"].map(LEAN_SIDE).fillna(0)
+    tr = a["stance"].map({"long": 1, "short": -1}).fillna(0)
+    a["rel"] = np.where(tr == 0, "no trend", np.where(side == 0, "no side", np.where(side == tr, "with", "against")))
+    f1, f2 = g["ret1"].shift(-1).astype("float64"), g["ret1"].shift(-2).astype("float64")
+    nxt = f1.fillna(0.0) + f2.fillna(0.0)
+    ahead = (g["trade_date"].shift(-LEAN_H) - a["trade_date"]).dt.days
+    a["up2"] = np.where((f1.isna() & f2.isna()) | ahead.isna() | (ahead > LEAN_GAP_DAYS), np.nan,
+                        (nxt > 0).astype(float))
+    # the same day's rate for every book of the kind: market days move all stocks together, so a
+    # pattern is judged against its own day, and counted in DAYS, not stock-days
+    a["mkt_up2"] = a.groupby(["inst", "trade_date"])["up2"].transform("mean")
+    return a.reset_index(drop=True)
+
+
+def lean_odds(lf: pd.DataFrame, day, inst: str, q5: Optional[str], rel: Optional[str]) -> tuple:
+    """(share of times the next 2 sessions rose, cases) after the same 5-session word in the same
+    relation to the trend, same kind of book (index / stock), using only outcomes known by `day`."""
+    day = pd.Timestamp(ob._day(day))
+    cal = np.array(sorted(lf["trade_date"].unique()))
+    i = int(np.searchsorted(cal, np.datetime64(day), "right")) - 1
+    if i - LEAN_H < 0 or q5 in ("—",):
+        return np.nan, 0
+    cut = cal[i - LEAN_H]
+    m = (lf["inst"] == inst) & (lf["trade_date"] <= cut) & lf["up2"].notna()
+    if q5 is not None:                       # None = every day of that book type: the usual rate
+        m &= lf["q5"] == q5
+    if rel in ("with", "against"):
+        m &= lf["rel"] == rel
+    x = lf.loc[m, "up2"]
+    return (float(x.mean()) if len(x) else np.nan), int(len(x))
+
+
+def lean_test(lf: pd.DataFrame, day, inst: str, q5: str, rel: str) -> tuple:
+    """(t, days): does the pattern beat the SAME DAY's other books of its kind, counted per day?
+    24,000 stock-days of one pattern are a few hundred market days: a per-case standard error
+    called 128 of 212 symbols 'different from usual' on one day. Per-day it is honest."""
+    day = pd.Timestamp(ob._day(day))
+    cal = np.array(sorted(lf["trade_date"].unique()))
+    i = int(np.searchsorted(cal, np.datetime64(day), "right")) - 1
+    if i - LEAN_H < 0 or q5 in ("—", None):
+        return np.nan, 0
+    m = (lf["inst"] == inst) & (lf["q5"] == q5) & (lf["trade_date"] <= cal[i - LEAN_H]) & lf["up2"].notna()
+    if rel in ("with", "against"):
+        m &= lf["rel"] == rel
+    d = (lf.loc[m, "up2"] - lf.loc[m, "mkt_up2"]).groupby(lf.loc[m, "trade_date"]).mean()
+    if len(d) < 30 or d.std() == 0:
+        return np.nan, int(len(d))
+    return float(d.mean() / d.std() * np.sqrt(len(d))), int(len(d))
+
+
+# ── backtest: what the board said on a past session, and what happened after it ───────────
+def session_on_or_before(panel: pd.DataFrame, symbol: str, day) -> Optional[pd.Timestamp]:
+    """The symbol's last session on or before `day` (a weekend or holiday picks the one before)."""
+    d = panel.loc[(panel["symbol"] == symbol) & (panel["slot"] == "all") & (panel["trade_date"] <= ob._day(day)),
+                  "trade_date"]
+    return None if d.empty else pd.Timestamp(d.max())
+
+
+def replay(panel: pd.DataFrame, symbol: str, d0, d1, said: pd.DataFrame) -> pd.DataFrame:
+    """For each month row of the board on `d0` (`said` = board(panel, symbol, d0, model)), what the
+    same row of the record did over the sessions after d0, up to d1. Uses only rows after d0, never
+    feeds anything back into the d0 reading.
+
+    The row FOLLOWS ITS SLOT: 'near' on d0 was the November contract; when that expires the near row
+    moves to December, as a trader rolling the near month would. Returns are the slot's own chained
+    close-over-close (never across contracts), so a roll adds no fake move.
+
+    Per row:
+      after      sessions on record after d0 (<= d1)
+      flip_n     sessions until the label changed (1 = the next session), NaN = never by d1
+      flip_date, flip_to
+      held10     label still the same 10 sessions on: True / False / None (not 10 sessions yet)
+      hold_ret   price move from d0's close to the close of the session the label changed (or d1),
+                 hold_sig = signed by the d0 side (NaN for FLAT)
+      best, worst  the best and worst signed point along that hold (FLAT: raw price)
+      r10        price move over the first 10 sessions (NaN if fewer)
+      r_end      price move d0 -> d1; st_end the label on d1
+      gaps       sessions with no usable return inside the window (a thin month that did not trade,
+                 an ex-date): counted as 0
+      expiries   contracts the row passed through (a roll at each change)."""
+    d0, d1 = pd.Timestamp(ob._day(d0)), pd.Timestamp(ob._day(d1))
+    s = panel[(panel["symbol"] == symbol) & (panel["trade_date"] > d0) & (panel["trade_date"] <= d1)]
+    out = []
+    for r in said.itertuples():
+        g = s[s["slot"] == r.slot].sort_values("trade_date")
+        st0 = r.stance
+        d = {"long": 1.0, "short": -1.0}.get(st0, np.nan)
+        lab = g["stance"].astype(object).to_numpy()
+        ret = g["ret1"].astype("float64").to_numpy()
+        gaps = int(np.isnan(ret).sum())
+        ret = np.nan_to_num(ret)
+        path = np.cumprod(1.0 + ret) - 1.0 if len(ret) else np.array([])
+        n = len(g)
+        ch = np.flatnonzero(lab != st0) if st0 != "no data" else np.array([], dtype=int)
+        k = int(ch[0]) if len(ch) else None
+        end = (k + 1) if k is not None else n             # rows inside the hold, the flip session included
+        hold = path[:end]
+        sig = hold * (d if np.isfinite(d) else 1.0)
+        out.append({
+            "slot": r.slot, "stance": st0, "pressure": r.pressure, "press_word": r.press_word,
+            "expiry0": r.expiry, "after": n,
+            "flip_n": (k + 1) if k is not None else np.nan,
+            "flip_date": g["trade_date"].iloc[k] if k is not None else pd.NaT,
+            "flip_to": lab[k] if k is not None else None,
+            "held10": (None if st0 in ("no data",) or n < PRESS_H else bool(lab[PRESS_H - 1] == st0)),
+            "date10": g["trade_date"].iloc[PRESS_H - 1] if n >= PRESS_H else pd.NaT,
+            "hold_ret": float(hold[-1]) if len(hold) else np.nan,
+            "hold_sig": float(hold[-1] * d) if len(hold) and np.isfinite(d) else np.nan,
+            "best": float(sig.max()) if len(sig) else np.nan,
+            "worst": float(sig.min()) if len(sig) else np.nan,
+            "r10": float(path[PRESS_H - 1]) if n >= PRESS_H else np.nan,
+            "r_end": float(path[-1]) if n else np.nan,
+            "st_end": lab[-1] if n else None, "end_date": g["trade_date"].iloc[-1] if n else pd.NaT,
+            "gaps": gaps, "units": bool(g["unit"].any()) if n else False,
+            "expiries": [pd.Timestamp(e) for e in pd.unique(g["expiry"])] if r.slot != "all" else [],
+        })
+    return pd.DataFrame(out)
 
 
 def _day_word(r, out: pd.DataFrame) -> str:
