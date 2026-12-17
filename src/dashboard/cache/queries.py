@@ -404,9 +404,44 @@ def cached_stance_panel(latest: date):
     return get_panel(latest)
 
 
+@st.cache_resource(max_entries=1)
+def cached_renames(latest: date) -> dict:
+    """{old symbol: name the stance panel files it under} (TATAMOTORS -> TMPV, ZOMATO -> ETERNAL ...).
+    The panel merges a renamed company into one series under its LATEST name, while the bhavcopy, the
+    pickers and the options tables use the name in force that day: on a past date the two differ."""
+    from src.analytics.futures_stance import _raw
+    try:
+        return dict(_raw(latest).attrs.get("renames") or {})
+    except Exception:                                                  # noqa: BLE001 - no map: names as given
+        return {}
+
+
+def panel_symbol(symbol: str, latest: date) -> str:
+    return cached_renames(latest).get(symbol, symbol)
+
+
+@st.cache_data(ttl=_TTL)
+def cached_fut_symbols_on(trade_date: date) -> frozenset:
+    """Stock futures symbols in the file on `trade_date`, as the file spells them that day."""
+    from src.data.repository import query_dataframe
+    d = query_dataframe("SELECT DISTINCT symbol FROM fno_bhavcopy WHERE trade_date = ? AND instrument = 'FUTSTK'",
+                        [trade_date])
+    return frozenset(d["symbol"]) if len(d) else frozenset()
+
+
+def symbol_on(symbol: str, trade_date: date, latest: date) -> str:
+    """The name the file used on `trade_date` for the panel's `symbol` (TMPV on 16 Jun 2025 -> TATAMOTORS)."""
+    on = cached_fut_symbols_on(trade_date)
+    if symbol in on or not on:
+        return symbol
+    olds = [o for o, n in cached_renames(latest).items() if n == symbol and o in on]
+    return olds[0] if olds else symbol
+
+
 @st.cache_data(ttl=_TTL, max_entries=60)
 def cached_stance_board(trade_date: date, symbol: str, latest: date) -> pd.DataFrame:
     from src.analytics import futures_stance as fs
+    symbol = panel_symbol(symbol, latest)          # a past date's name (TATAMOTORS) read from TMPV's series
     p = cached_stance_panel(latest)
     if p is None or p.empty:
         return pd.DataFrame()
@@ -430,6 +465,7 @@ def cached_lean_row(trade_date: date, symbol: str, latest: date) -> dict | None:
     lf = cached_lean_frame(latest)
     if lf is None:
         return None
+    symbol = panel_symbol(symbol, latest)
     r = lf[(lf["symbol"] == symbol) & (lf["trade_date"] == pd.Timestamp(trade_date))]
     if r.empty:
         return None
@@ -1188,3 +1224,66 @@ def cached_index_weights(trade_date: date, symbol: str, members: tuple) -> tuple
         return weights_on(symbol, trade_date, members)
     except Exception:                                                  # noqa: BLE001 - order falls back
         return {}, {"source": None, "missing": list(members)}
+
+
+# ── F&O Trades: stocks whose near + next month stance just turned ──────────────────────────
+@st.cache_resource(max_entries=1, show_spinner="Reading every stock's month labels since 2022…")
+def cached_turns_frame(latest: date):
+    """Joint near + next labels for every F&O stock and session, built once per newest F&O file."""
+    from src.analytics import fno_turns as ft
+    return ft.joint_frame(cached_stance_panel(latest))
+
+
+@st.cache_resource(max_entries=4)
+def cached_turn_events(latest: date, window: int):
+    """Every past turn over `window` sessions, with its 5-session outcome."""
+    from src.analytics import fno_turns as ft
+    jf = cached_turns_frame(latest)
+    return ft.events(jf, window) if jf is not None and len(jf) else pd.DataFrame()
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_turns(trade_date: date, window: int, latest: date) -> pd.DataFrame:
+    """The day's turned stocks with the near and next month's pressure (the Futures Analysis model)."""
+    from src.analytics import fno_turns as ft
+    jf = cached_turns_frame(latest)
+    if jf is None or jf.empty:
+        return pd.DataFrame()
+    t = ft.turns(jf, trade_date, window)
+    if t.empty:
+        return t
+    model, _ = cached_stance_model(trade_date, latest)
+    pr = ft.pressures(cached_stance_panel(latest), trade_date, model, t["symbol"])
+    t = t.merge(pr, on="symbol", how="left")
+    # the futures 'next 1-2 days' row's word (last 5 sessions, all months), as Futures Analysis shows it
+    lf = cached_lean_frame(latest)
+    if lf is not None and len(lf):
+        q = lf.loc[lf["trade_date"] == pd.Timestamp(trade_date), ["symbol", "q5"]]
+        t = t.merge(q, on="symbol", how="left")
+    else:
+        t["q5"] = None
+    return t
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_turn_odds(trade_date: date, window: int, latest: date) -> pd.DataFrame:
+    from src.analytics import fno_turns as ft
+    ev = cached_turn_events(latest, window)
+    return ft.kind_odds(ev, trade_date) if len(ev) else pd.DataFrame()
+
+
+@st.cache_data(ttl=_TTL)
+def cached_cash_close(trade_date: date) -> pd.DataFrame:
+    """Every EQ stock's close and previous close on `trade_date`, indexed by the day's symbol."""
+    from src.data.repository import query_dataframe
+    d = query_dataframe("""SELECT symbol, close_price, prev_close FROM daily_data
+                           WHERE trade_date = ? AND series = 'EQ'""", [trade_date])
+    return d.drop_duplicates("symbol").set_index("symbol") if len(d) else d
+
+
+@st.cache_resource(max_entries=4)
+def cached_turn_counts(latest: date, window: int):
+    """Per session, how many stocks sat on each F&O Trades list (the 'usual' a day is compared with)."""
+    from src.analytics import fno_turns as ft
+    jf = cached_turns_frame(latest)
+    return ft.daily_counts(jf, window) if jf is not None and len(jf) else pd.DataFrame()

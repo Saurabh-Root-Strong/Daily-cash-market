@@ -294,6 +294,7 @@ def main() -> None:
                 "🎯 Big Players (F&O)",
                 "📈 Futures Analysis",
                 "📊 Options Analysis",
+                "🔁 F&O Trades",
                 "📈 Index Tracker",
                 "🔮 Index Prediction",
                 "🌍 FPI Capital Flow",
@@ -367,6 +368,9 @@ def main() -> None:
     elif page == "📊 Options Analysis":
         from src.dashboard.views import options_analysis
         options_analysis.render(selected_date)
+    elif page == "🔁 F&O Trades":
+        from src.dashboard.views import fno_trades
+        fno_trades.render(selected_date)
     elif page == "📈 Index Tracker":
         from src.dashboard.views import index_tracker
         index_tracker.render(selected_date)
