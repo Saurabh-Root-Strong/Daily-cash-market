@@ -499,17 +499,21 @@ def _backtest(b: dict, key: str = _BT_KEY, box=None):
     if panel is None or panel.empty:
         c2.caption("The stance record is not loaded yet.")
         return
-    d0 = fs.session_on_or_before(panel, b["symbol"], pick)
+    # the stance record files a renamed company under its LATEST name (TATAMOTORS -> TMPV); the bhavcopy
+    # of the backtest date under the name it had then. Panel reads use the one, the board the other.
+    from src.dashboard.cache.queries import panel_symbol, symbol_on
+    psym = panel_symbol(b["symbol"], latest)
+    d0 = fs.session_on_or_before(panel, psym, pick)
     if d0 is None:
         c2.caption(f"{_name(b['symbol'])} had no futures on or before {pick:%d %b %Y}.")
         return
     d0d = d0.date()
     snapped = f" (you picked {pick:%a %d %b}: no session that day, so the one before)" if d0d != pick else ""
     try:
-        b0 = cached_futures_board(d0d, b["symbol"])
+        b0 = cached_futures_board(d0d, symbol_on(psym, d0d, latest))
     except Exception:                                                  # noqa: BLE001 - board still renders
         b0 = None
-    said = cached_stance_board(d0d, b["symbol"], latest)
+    said = cached_stance_board(d0d, psym, latest)
     with (box if box is not None else st.container()).container(border=True):
         st.markdown(f"#### Backtest · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")
         if snapped:
@@ -519,45 +523,50 @@ def _backtest(b: dict, key: str = _BT_KEY, box=None):
             return d0d
         st.markdown("**1 · What the table said then**")
         _stance(b0, backtest=True)
-        rep = fs.replay(panel, b["symbol"], d0, day, said)
-        if rep.empty or int(rep["after"].max()) == 0:
-            st.caption("No sessions on record after that date yet.")
-            return d0d
-        n = int(rep.loc[rep["slot"] == "all", "after"].iloc[0]) if (rep["slot"] == "all").any() else int(rep["after"].max())
-        st.markdown(f"**2 · What happened next** — {n} session{'s' if n != 1 else ''} after the close of {d0:%d %b}")
-        rows = pd.DataFrame([_bt_cells(r, d0) for r in rep.itertuples()])
-        tint = {True: "background-color: rgba(38,166,91,0.30)", False: "background-color: rgba(229,57,53,0.30)",
-                "mixed": "background-color: rgba(255,193,7,0.25)"}
-        held = ["mixed" if (h is not None and bool(h) and np.isfinite(f) and f <= fs.PRESS_H) else
-                (None if h is None else bool(h)) for h, f in zip(rep["held10"], rep["flip_n"])]
-        sty = rows.style.apply(lambda col: [tint.get(h, "") for h in held], subset=["Still the same 10 sessions later?"])
-        sty = sty.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=["Said then"])
-        st.dataframe(sty, hide_index=True, width="stretch", column_config={
-            c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()})
-        al = rep[rep["slot"] == "all"]
-        if len(al):
-            st.markdown(_bt_story(al.iloc[0], d0, day))
-        notes = []
-        gp = [f"{r.slot} {r.gaps}" for r in rep.itertuples() if r.gaps]
-        if gp:
-            notes.append("sessions with no usable price (untraded month or an ex-date), counted as no move: "
-                         + ", ".join(gp))
-        if rep["units"].any():
-            notes.append("a split / bonus / demerger inside the window: that session is not counted, the rest is "
-                         "on one share basis")
-        if notes:
-            st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
-        with st.expander("How to read the backtest", icon=":material/info:"):
-            st.caption(
-                "**How to read it.** The label is only known at the close, so the trade is close-to-close: in at the "
-                "close of the backtest date, out at the close of the session the label changed (or the latest date if "
-                "it never did). A month row follows its slot: when that contract expires it rolls into the next one, "
-                "the way you would. Returns are gross — before brokerage, taxes and slippage (about 0.04% a round trip "
-                "on index futures, 0.10% on stocks). Over long windows the futures move trails the cash price by the "
-                "carry a holder pays (roughly 6-7% a year): that is the real futures result. **One date is one "
-                "example, not proof:** a 70% pressure means about 3 in 10 such labels DO change. The tested numbers "
-                "are in the Pressure hover (156,860 readings); following the label itself earned nothing over 2022-26.")
+        _next_tables(psym, d0, day, said, panel)
     return d0d
+
+
+def _next_tables(symbol: str, d0, day, said: pd.DataFrame, panel: pd.DataFrame) -> None:
+    """'What happened next': each month row of the board on d0, replayed up to `day`."""
+    rep = fs.replay(panel, symbol, d0, day, said)
+    if rep.empty or int(rep["after"].max()) == 0:
+        st.caption("No sessions on record after that date yet.")
+        return
+    n = int(rep.loc[rep["slot"] == "all", "after"].iloc[0]) if (rep["slot"] == "all").any() else int(rep["after"].max())
+    st.markdown(f"**2 · What happened next** — {n} session{'s' if n != 1 else ''} after the close of {d0:%d %b}")
+    rows = pd.DataFrame([_bt_cells(r, d0) for r in rep.itertuples()])
+    tint = {True: "background-color: rgba(38,166,91,0.30)", False: "background-color: rgba(229,57,53,0.30)",
+            "mixed": "background-color: rgba(255,193,7,0.25)"}
+    held = ["mixed" if (h is not None and bool(h) and np.isfinite(f) and f <= fs.PRESS_H) else
+            (None if h is None else bool(h)) for h, f in zip(rep["held10"], rep["flip_n"])]
+    sty = rows.style.apply(lambda col: [tint.get(h, "") for h in held], subset=["Still the same 10 sessions later?"])
+    sty = sty.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=["Said then"])
+    st.dataframe(sty, hide_index=True, width="stretch", column_config={
+        c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()})
+    al = rep[rep["slot"] == "all"]
+    if len(al):
+        st.markdown(_bt_story(al.iloc[0], d0, day))
+    notes = []
+    gp = [f"{r.slot} {r.gaps}" for r in rep.itertuples() if r.gaps]
+    if gp:
+        notes.append("sessions with no usable price (untraded month or an ex-date), counted as no move: "
+                     + ", ".join(gp))
+    if rep["units"].any():
+        notes.append("a split / bonus / demerger inside the window: that session is not counted, the rest is "
+                     "on one share basis")
+    if notes:
+        st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
+    with st.expander("How to read the backtest", icon=":material/info:"):
+        st.caption(
+            "**How to read it.** The label is only known at the close, so the trade is close-to-close: in at the "
+            "close of the backtest date, out at the close of the session the label changed (or the latest date if "
+            "it never did). A month row follows its slot: when that contract expires it rolls into the next one, "
+            "the way you would. Returns are gross — before brokerage, taxes and slippage (about 0.04% a round trip "
+            "on index futures, 0.10% on stocks). Over long windows the futures move trails the cash price by the "
+            "carry a holder pays (roughly 6-7% a year): that is the real futures result. **One date is one "
+            "example, not proof:** a 70% pressure means about 3 in 10 such labels DO change. The tested numbers "
+            "are in the Pressure hover (156,860 readings); following the label itself earned nothing over 2022-26.")
 
 
 _BT_HELP = {

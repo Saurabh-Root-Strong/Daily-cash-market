@@ -11,7 +11,7 @@ Numbers: src/analytics/index_stance.py (buckets) and futures_stance.py (books). 
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
@@ -22,7 +22,7 @@ from src.analytics import index_stance as xs
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
     cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
-    cached_stance_panel,
+    cached_stance_board, cached_stance_panel,
 )
 from src.dashboard.views import futures_analysis as fa
 
@@ -200,25 +200,64 @@ def _page(selected_date: date) -> None:
     if day != selected_date:
         st.caption(f"⚠️ No F&O file for {selected_date:%d %b %Y} — showing {day:%d %b %Y}.")
     latest = cached_fno_latest()
-    b = cached_futures_board(day, sym)
-    d0 = None
+    view, panel = _pick_view(sym, day, latest)
+    b = cached_futures_board(view, sym)
     with st.container(border=True):
         st.markdown(f"#### {_INDICES[sym]} futures — month by month")
         if not b:
-            st.info(f"No {_INDICES[sym]} futures on {day:%d %b %Y}.")
+            st.info(f"No {_INDICES[sym]} futures on {view:%d %b %Y}.")
         else:
-            # picker first, today's table next, the backtest box under it
-            pick_slot, live, bt = st.container(), st.container(), st.container()
-            with pick_slot:
-                d0 = fa._backtest(b, key="ip_bt_day", box=bt)
-            with live:
-                fa._stance(b)
+            fa._stance(b)
     if latest is None:
         return
     with st.container(border=True):
-        _buckets(sym, day, latest)
-        if d0 is not None:
-            _buckets_then(sym, d0, day, latest)
+        _buckets(sym, view, latest, back=view != day)
+    if view != day and panel is not None:
+        # the page above is the back date exactly; what followed is there on request, never by default
+        if st.toggle(f"Show what happened after {view:%d %b %Y}, up to {day:%d %b %Y}", value=False,
+                     key="ip_show_next", help="Each row of the tables above replayed session by session: did the "
+                     "label hold 10 sessions, when it changed, the move until then. Off = the page shows only what "
+                     "was known on the back date."):
+            with st.container(border=True):
+                st.markdown(f"#### After {view:%a %d %b %Y} → {day:%a %d %b %Y}")
+                said = cached_stance_board(view, sym, latest)
+                if said is not None and len(said):
+                    fa._next_tables(sym, pd.Timestamp(view), day, said, panel)
+                _buckets_then(sym, view, day, latest)
+
+
+_BT_KEY = "ip_bt_day"
+
+
+def _pick_view(sym: str, day: date, latest) -> tuple:
+    """The back-date picker. Returns (session the page shows, stance panel or None).
+
+    A back date shows the WHOLE page as it read after that close: the futures table, the buckets, their
+    stocks, weights and the early-turn check, from data known then. A holiday or weekend snaps to the
+    session before; a date before the index had futures leaves the page on `day` with a note."""
+    hi = day - timedelta(days=1)
+    v = st.session_state.get(_BT_KEY)
+    if v is not None and not (fa._BT_FIRST <= v <= hi):          # the sidebar date moved back past it
+        st.session_state[_BT_KEY] = None
+    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    pick = c1.date_input("Back date", value=None, min_value=fa._BT_FIRST, max_value=hi, key=_BT_KEY,
+                         format="DD/MM/YYYY",
+                         help="See this page exactly as it read after that day's close — only data known then. "
+                              "Clear the box to come back to the sidebar's date.")
+    if pick is None:
+        c2.caption(f"Pick a past date to see this page as it read after that day's close (now: {day:%d %b %Y}).")
+        return day, None
+    panel = cached_stance_panel(latest) if latest else None
+    s = fs.session_on_or_before(panel, sym, pick) if panel is not None and len(panel) else None
+    if s is None:
+        c2.markdown(f":orange[⚠ {_INDICES[sym]} had no futures on or before {pick:%d %b %Y} — showing "
+                    f"{day:%d %b %Y}.]")
+        return day, None
+    view = s.date()
+    note = f" No session on {pick:%a %d %b}: the one before." if view != pick else ""
+    c2.markdown(f":blue-background[📅 **As it read after the close of {view:%a %d %b %Y}**] — only data known "
+                f"then.{note} Clear the date to return to {day:%d %b %Y}.")
+    return view, panel
 
 
 # ── part 2: the buckets, near and next month ──────────────────────────────────────────────
@@ -342,7 +381,7 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str) -> list:
     return notes
 
 
-def _buckets(sym: str, day: date, latest: date) -> None:
+def _buckets(sym: str, day: date, latest: date, back: bool = False) -> None:
     name = _INDICES[sym]
     t = cached_index_buckets(day, latest, sym)
     meta = xs.basket(day, sym)
@@ -362,7 +401,7 @@ def _buckets(sym: str, day: date, latest: date) -> None:
     notes = _bucket_notes(t, day, sym)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
-    _early_turn(sym, day, latest, t)
+    _early_turn(sym, day, latest, t, back)
     with st.expander("How to read this table", icon=":material/info:"):
         st.caption("**Description of the buckets, not a call.** Stock futures are monthly, so each bucket is read on "
                    "its near and its next month. Same rule as the index table above, run on each bucket's equal-weight "
@@ -374,7 +413,7 @@ def _buckets(sym: str, day: date, latest: date) -> None:
                    "its definition.")
 
 
-def _early_turn(sym: str, day: date, latest: date, t: pd.DataFrame) -> None:
+def _early_turn(sym: str, day: date, latest: date, t: pd.DataFrame, back: bool = False) -> None:
     """One box: is the index label showing early signs of a turn, with what that meant in 2022-26."""
     from src.dashboard.cache.queries import cached_stance_board
     ib = cached_stance_board(day, sym, latest)
@@ -415,7 +454,9 @@ def _early_turn(sym: str, day: date, latest: date, t: pd.DataFrame) -> None:
         st.markdown(" ".join(lines))
         st.caption("Tested on 3,185 index-days: pressure IS the early warning (AUC 0.70); bucket disagreement, members' "
                    "breadth and the next month add nothing to whether the label changes, only a little to which way. "
-                   "scripts/study_index_early_turn.py.")
+                   "scripts/study_index_early_turn.py."
+                   + (" On a back date these rates come from the whole 2022-26 record, including sessions after "
+                      "it — the reading itself (stance, pressure, buckets) uses only data known then." if back else ""))
 
 
 def _bucket_weights(sym: str, day: date, names: list, meta: dict) -> list:
