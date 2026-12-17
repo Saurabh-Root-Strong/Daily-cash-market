@@ -356,6 +356,7 @@ BIOCON,Biocon Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmace
 BIOFILCHEM,Biofil Chemicals & Pharmaceuticals Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-28,
 BIRLACABLE,Birla Cable Ltd,Telecommunication,Telecommunication,Telecom -  Equipment & Accessories,Telecom -  Equipment & Accessories,screener.in (NSE classification),ok,2026-09-25,Telecom
 BIRLACORPN,Birla Corporation Ltd,Commodities,Construction Materials,Cement & Cement Products,Cement & Cement Products,screener.in (NSE classification),ok,2026-09-25,Cement & Building Materials
+BIRLALIQID,,,,,,,not_on_source,,
 BIRLAMONEY,Aditya Birla Money Ltd,Financial Services,Financial Services,Capital Markets,Stockbroking & Allied,screener.in (NSE classification),ok,2026-09-28,
 BIRLANU,BirlaNu Ltd,Commodities,Construction Materials,Other Construction Materials,Other Construction Materials,screener.in (NSE classification),ok,2026-09-28,
 BIRLAPREC,Birla Precision Technologies Ltd,Industrials,Capital Goods,Industrial Manufacturing,Industrial Products,screener.in (NSE classification),ok,2026-09-28,
@@ -567,7 +568,6 @@ DCXINDIA,DCX Systems Ltd,Industrials,Capital Goods,Aerospace & Defense,Aerospace
 DDEVPLSTIK,DDev Plastiks Industries Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Specialty Chemicals,screener.in (NSE classification),ok,2026-09-28,
 DECCANCE,Deccan Cements Ltd,Commodities,Construction Materials,Cement & Cement Products,Cement & Cement Products,screener.in (NSE classification),ok,2026-09-28,
 DEEDEV,DEE Development Engineers Ltd,Industrials,Capital Goods,Industrial Manufacturing,Industrial Products,screener.in (NSE classification),ok,2026-09-25,Capital Goods
-DEEP,Deep Polymers Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Specialty Chemicals,screener.in (NSE classification),ok,2026-09-28,
 DEEPA,Deepa Jewellers Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,"Gems, Jewellery And Watches",screener.in (NSE classification),ok,2026-09-25,Gems & Jewellery
 DEEPAKFERT,Deepak Fertilisers & Petrochemicals Corp Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Commodity Chemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
 DEEPAKNTR,Deepak Nitrite Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Specialty Chemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
@@ -1020,6 +1020,7 @@ IMAGICAA,Imagicaaworld Entertainment Ltd,Consumer Discretionary,Consumer Service
 IMFA,Indian Metals & Ferro Alloys Ltd,Commodities,Metals & Mining,Ferrous Metals,Ferro & Silica Manganese,screener.in (NSE classification),ok,2026-09-25,Metals & Mining
 IMPAL,India Motor Parts & Accessories Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Components,Trading - Auto components,screener.in (NSE classification),ok,2026-09-28,
 INA,Insolation Energy Ltd,Utilities,Power,Power,Power Generation,screener.in (NSE classification),ok,2026-09-25,Renewables
+INCRDFIN,Incred Holdings Ltd,,,,,,unclassified_on_source,2026-12-16,
 INCREDIBLE,Incredible Industries Ltd,Industrials,Capital Goods,Industrial Products,Iron & Steel Products,screener.in (NSE classification),ok,2026-09-28,
 INDBANK,Indbank Merchant Banking Services Ltd,Financial Services,Financial Services,Capital Markets,Stockbroking & Allied,screener.in (NSE classification),ok,2026-09-28,
 INDGN,Indegene Ltd,Healthcare,Healthcare,Healthcare Services,"Healthcare Research, Analytics & Technology",screener.in (NSE classification),ok,2026-09-25,Pharma & Healthcare
@@ -1480,10 +1481,12 @@ MOL,Meghmani Organics Ltd,Commodities,Chemicals,Fertilizers & Agrochemicals,Pest
 MOLBIO,Molbio Diagnostics Ltd,Healthcare,Healthcare,Healthcare Equipment & Supplies,Medical Equipment & Supplies,screener.in (NSE classification),ok,2026-09-25,Pharma & Healthcare
 MOLDTECH,Mold-Tek Technologies Ltd,Industrials,Construction,Construction,Civil Construction,screener.in (NSE classification),ok,2026-09-28,Infrastructure
 MOLDTKPAC,Mold-Tek Packaging Ltd,Industrials,Capital Goods,Industrial Products,Packaging,screener.in (NSE classification),ok,2026-09-25,Capital Goods
+MOMID100,Motilal Oswal Nifty Midcap 100 ETF,,,,,screener.in (fund page),etf,2026-12-16,
 MOMSBELIEF,Rays of Belief Ltd,Healthcare,Healthcare,Healthcare Services,Hospital,screener.in (NSE classification),ok,2026-09-28,Pharma & Healthcare
 MONARCH,Monarch Networth Capital Ltd,Financial Services,Financial Services,Capital Markets,Stockbroking & Allied,screener.in (NSE classification),ok,2026-09-28,Financial Services
 MONEYBOXX,Moneyboxx Finance Ltd,Financial Services,Financial Services,Finance,Non Banking Financial Company (NBFC),screener.in (NSE classification),ok,2026-09-28,
 MONEYVIEW,Moneyview Ltd,Financial Services,Financial Services,Financial Technology (Fintech),Financial Technology (Fintech),screener.in (NSE classification),ok,2026-10-05,Financial Services
+MONIFTY,Motilal Oswal Nifty 50 ETF,,,,,screener.in (fund page),etf,2026-12-16,
 MONTECARLO,Monte Carlo Fashions Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Garments & Apparels,screener.in (NSE classification),ok,2026-09-25,Textiles
 MOREPENLAB,Morepen Laboratories Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-25,Pharma & Healthcare
 MOSCHIP,Moschip Technologies Ltd,Information Technology,Information Technology,IT - Hardware,Computers Hardware & Equipments,screener.in (NSE classification),ok,2026-09-25,IT
@@ -2453,6 +2456,7 @@ VENTIVE,Ventive Hospitality Ltd,Consumer Discretionary,Consumer Services,Leisure
 VENUSPIPES,Venus Pipes & Tubes Ltd,Industrials,Capital Goods,Industrial Products,Iron & Steel Products,screener.in (NSE classification),ok,2026-09-25,Metals & Mining
 VENUSREM,Venus Remedies Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-28,Pharma & Healthcare
 VERANDA,Veranda Learning Solutions Ltd,Consumer Discretionary,Consumer Services,Other Consumer Services,E-Learning,screener.in (NSE classification),ok,2026-09-25,IT
+VERITASFIN,Veritas Finance Ltd,,,,,,unclassified_on_source,2026-12-16,
 VERTOZ,Vertoz Ltd,Consumer Discretionary,"Media, Entertainment & Publication",Media,Advertising & Media Agencies,screener.in (NSE classification),ok,2026-09-28,
 VESUVIUS,Vesuvius India Ltd,Industrials,Capital Goods,Industrial Products,Electrodes & Refractories,screener.in (NSE classification),ok,2026-09-28,Cement & Building Materials
 VETO,Veto Switchgears & Cables Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,Consumer Electronics,screener.in (NSE classification),ok,2026-09-28,
