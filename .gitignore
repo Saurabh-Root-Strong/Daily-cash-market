@@ -39,3 +39,5 @@ data/classification_raw/
 
 # resumable-run state for scripts/repair_participant_copies.py, not a record
 data/backup/repair_progress.json
+*.tmp
+prof_*.out
