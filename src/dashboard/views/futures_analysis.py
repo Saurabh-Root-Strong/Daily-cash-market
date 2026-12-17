@@ -247,8 +247,12 @@ def _flow(b: dict, days: list) -> None:
     with st.container(border=True):
         st.markdown("#### Who did what, session by session")
         _price_strip(b, h, x)
-        _backtest(b)
-        _stance(b)
+        # picker first, today's table next, the backtest box under it (drawn into its own slot)
+        pick_slot, live, bt = st.container(), st.container(), st.container()
+        with pick_slot:
+            _backtest(b, box=bt)
+        with live:
+            _stance(b)
         with st.expander("Session-by-session grid — one word per month per session"):
             _grid(b, h, days, blk, x)
             st.markdown(":green-background[ helps it UP ] &nbsp; :red-background[ pushes it DOWN ] &nbsp; "
@@ -450,11 +454,12 @@ def _stance(b: dict, backtest: bool = False) -> None:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
     if backtest:
         return
-    st.caption("**Description of the month, not a call.** The stance is the commodity board's trend rule; on NSE "
-               "futures 2022-26 following it earned nothing (pooled −1.0%/yr, t −0.4; index futures −5.6%/yr, the "
-               "wrong way). Pressure is the one measured column: how LONG the label tends to last (AUC 0.69), not how "
-               "far price goes. A turnover flag on a stock means a bigger week either way. Hover a column title for its full "
-               "definition and the numbers behind it.")
+    with st.expander("How to read this table", icon=":material/info:"):
+        st.caption("**Description of the month, not a call.** The stance is the commodity board's trend rule; on NSE "
+                   "futures 2022-26 following it earned nothing (pooled −1.0%/yr, t −0.4; index futures −5.6%/yr, the "
+                   "wrong way). Pressure is the one measured column: how LONG the label tends to last (AUC 0.69), not how "
+                   "far price goes. A turnover flag on a stock means a bigger week either way. Hover a column title for its full "
+                   "definition and the numbers behind it.")
 
 
 # ── backtest: the table on a past date, and what happened after it ────────────────────────
@@ -470,8 +475,9 @@ def _chip(s) -> str:
     return fs.STANCE_CHIP.get(s, "—") if s else "—"
 
 
-def _backtest(b: dict, key: str = _BT_KEY):
-    """The backtest picker and its tables; returns the session it snapped to (None = no pick)."""
+def _backtest(b: dict, key: str = _BT_KEY, box=None):
+    """The backtest picker and its tables; returns the session it snapped to (None = no pick).
+    `box` = a container for the tables (the caller puts it under today's table); None = right here."""
     day = b["day"]
     hi = day - timedelta(days=1)
     # a stored pick outside today's range (the sidebar date moved back) would make the widget raise
@@ -504,7 +510,7 @@ def _backtest(b: dict, key: str = _BT_KEY):
     except Exception:                                                  # noqa: BLE001 - board still renders
         b0 = None
     said = cached_stance_board(d0d, b["symbol"], latest)
-    with st.container(border=True):
+    with (box if box is not None else st.container()).container(border=True):
         st.markdown(f"#### Backtest · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")
         if snapped:
             st.caption(snapped.strip(" ()").capitalize() + ".")
@@ -541,15 +547,16 @@ def _backtest(b: dict, key: str = _BT_KEY):
                          "on one share basis")
         if notes:
             st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
-        st.caption(
-            "**How to read it.** The label is only known at the close, so the trade is close-to-close: in at the close "
-            "of the backtest date, out at the close of the session the label changed (or the latest date if it never "
-            "did). A month row follows its slot: when that contract expires it rolls into the next one, the way you "
-            "would. Returns are gross — before brokerage, taxes and slippage (about 0.04% a round trip on index "
-            "futures, 0.10% on stocks). Over long windows the futures move trails the cash price by the carry a holder pays "
-            "(roughly 6-7% a year): that is the real futures result. **One date is one example, not proof:** a 70% pressure means about 3 in 10 "
-            "such labels DO change. The tested numbers are in the Pressure hover (156,860 readings); following the "
-            "label itself earned nothing over 2022-26.")
+        with st.expander("How to read the backtest", icon=":material/info:"):
+            st.caption(
+                "**How to read it.** The label is only known at the close, so the trade is close-to-close: in at the "
+                "close of the backtest date, out at the close of the session the label changed (or the latest date if "
+                "it never did). A month row follows its slot: when that contract expires it rolls into the next one, "
+                "the way you would. Returns are gross — before brokerage, taxes and slippage (about 0.04% a round trip "
+                "on index futures, 0.10% on stocks). Over long windows the futures move trails the cash price by the "
+                "carry a holder pays (roughly 6-7% a year): that is the real futures result. **One date is one "
+                "example, not proof:** a 70% pressure means about 3 in 10 such labels DO change. The tested numbers "
+                "are in the Pressure hover (156,860 readings); following the label itself earned nothing over 2022-26.")
     return d0d
 
 

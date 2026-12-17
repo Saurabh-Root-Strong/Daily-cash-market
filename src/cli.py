@@ -83,6 +83,16 @@ def run_daily_pipeline(write_marker: bool = True) -> int:
         from src.core.logging import get_logger
         get_logger(__name__).warning("Index valuation study refresh failed: %s", _iv_exc)
 
+    # NSE's own index weights (Index Performance orders members by them): copy eqbtst's daily file,
+    # fetch from NSE only for an index with no file today. Non-fatal; any day is drifted from the
+    # nearest file anyway.
+    try:
+        from src.analytics.index_weights import refresh as _refresh_weights
+        _refresh_weights()
+    except Exception as _w_exc:  # pragma: no cover - operational path
+        from src.core.logging import get_logger
+        get_logger(__name__).warning("Index weights refresh failed: %s", _w_exc)
+
     # Compute & LOG index predictions deterministically (persist=True).
     # This makes prediction_log complete every trading day regardless of whether
     # anyone opens the dashboard — the dashboard now renders read-only

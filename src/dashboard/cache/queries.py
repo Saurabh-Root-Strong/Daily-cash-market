@@ -1178,3 +1178,13 @@ def cached_index_members_then(d0: date, d1: date, latest: date, bucket: str, sym
     model, _ = cached_stance_model(d0, latest)
     mem = xs.members(d0, bucket, symbol)
     return xs.member_board_then(p, d0, d1, model, mem) if mem else pd.DataFrame()
+
+
+@st.cache_data(ttl=_TTL, max_entries=60)
+def cached_index_weights(trade_date: date, symbol: str, members: tuple) -> tuple:
+    """({member: index weight %} at the close of `trade_date`, info) -- NSE's file, drifted by price."""
+    from src.analytics.index_weights import weights_on
+    try:
+        return weights_on(symbol, trade_date, members)
+    except Exception:                                                  # noqa: BLE001 - order falls back
+        return {}, {"source": None, "missing": list(members)}

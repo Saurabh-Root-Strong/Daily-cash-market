@@ -21,7 +21,8 @@ from src.analytics import futures_stance as fs
 from src.analytics import index_stance as xs
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
-    cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_stance_panel,
+    cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
+    cached_stance_panel,
 )
 from src.dashboard.views import futures_analysis as fa
 
@@ -45,6 +46,8 @@ _HELP = {
               "Weight members (6-month average free-float cap, re-selected March and September); Rest 30 = the "
               "others. All 50 = every member at equal weight — the index future above is the cap-weighted one. "
               "Click a bucket to open its stocks under it; click it again to close.",
+    "Index weight": "The bucket's share of the index: its members' NSE weights summed (equal-weight All = 100%). "
+                    "The bucket's stance still averages its members EQUALLY — see Near stance.",
     "Traded value ₹ Cr/day": "The bucket's stock futures in that month, all members together: median of the last "
                              "21 sessions. The next month is thin until the roll week.",
     "Near stance": "The futures board's trend rule run on ONE series: the bucket's equal-weight average of its "
@@ -69,7 +72,11 @@ _HELP = {
                       "'working' = it went the label's way. A record, not evidence about what comes next.",
 }
 _STK_HELP = {
-    "Stock": "Bucket member. Order: LONG (highest pressure first), then SHORT, then FLAT, then no futures.",
+    "Stock": "Bucket member, heaviest in the index first. Click a column title to sort by it instead.",
+    "Index weight": "The stock's weight in the index at that close: NSE's own published weight (its constituents "
+                    "feed, saved daily), moved by the stock's split-adjusted price to any other session — an index "
+                    "weight changes only with price between NSE's quarterly free-float updates (checked: 0.007pp "
+                    "average error over two months). '—' = not in the index on the weights file's date.",
     "Near future": "The near-month future's close (a back date: the close on that date).",
     "Traded value ₹ Cr/day": "This stock's near-month futures, median of the last 21 sessions.",
     "Near stance": "The Futures Analysis rule on this stock's near month (before it had futures, its "
@@ -200,8 +207,12 @@ def _page(selected_date: date) -> None:
         if not b:
             st.info(f"No {_INDICES[sym]} futures on {day:%d %b %Y}.")
         else:
-            d0 = fa._backtest(b, key="ip_bt_day")
-            fa._stance(b)
+            # picker first, today's table next, the backtest box under it
+            pick_slot, live, bt = st.container(), st.container(), st.container()
+            with pick_slot:
+                d0 = fa._backtest(b, key="ip_bt_day", box=bt)
+            with live:
+                fa._stance(b)
     if latest is None:
         return
     with st.container(border=True):
@@ -244,7 +255,7 @@ def _resolve(names: list, state: str, prefix: str) -> str | None:
     return cur
 
 
-_W = {"Bucket": 150, "Traded value ₹ Cr/day": 120, "Near stance": 95, "Near held for": 160, "Near pressure": 140,
+_W = {"Bucket": 150, "Index weight": 95, "Traded value ₹ Cr/day": 120, "Near stance": 95, "Near held for": 160, "Near pressure": 140,
       "Next stance": 95, "Next held for": 160, "Next pressure": 140, "Stocks (near)": 140, "Since the flip": 140,
       "Near said then": 150, "Near · same 10 sessions later?": 200, "Near · move until it changed": 230,
       "Near now": 120, "Next said then": 150, "Next · same 10 sessions later?": 200}
@@ -341,22 +352,26 @@ def _buckets(sym: str, day: date, latest: date) -> None:
         st.caption("No bucket rows for this session: the newest F&O file is still being read into the table — "
                    "try again in a few minutes." if day > latest else "No stock futures rows for this session.")
         return
-    st.caption(f"After the close of {day:%d %b %Y}. Stock futures are monthly, so each bucket is read on its "
-               f"{_expiry_line(t)}. Basket: {meta.get('source', '')}.")
+    st.caption(f"After the close of {day:%d %b %Y} · {_expiry_line(t)}")
     w = _wide(t)
     names = list(w["bucket"])
     rows = pd.DataFrame([_bucket_cells(r) for r in w.itertuples()])
+    rows.insert(1, "Index weight", _bucket_weights(sym, day, names, meta))
     pick = _resolve(names, f"ip_open_{sym}", f"ip_b_{sym}_{day:%Y%m%d}")
     _split(rows, names, pick, f"ip_b_{sym}_{day:%Y%m%d}", _HELP, lambda b: _members(sym, b, day, latest))
     notes = _bucket_notes(t, day, sym)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
     _early_turn(sym, day, latest, t)
-    st.caption("**Description of the buckets, not a call.** Same rule as the index table above, run on each "
-               "bucket's equal-weight average of its members' month returns. On NSE futures 2022-26 following the "
-               "stance earned nothing; pressure is the one measured column — how LONG the label tends to last "
-               f"(buckets AUC {_ST['auc']:.2f}), not how far price goes. Top 10 near matched the Nifty future's "
-               f"label {_ST['top10_vs_nifty'][0]:.0%} of days and opposed it {_ST['top10_vs_nifty'][1]:.1%}.")
+    with st.expander("How to read this table", icon=":material/info:"):
+        st.caption("**Description of the buckets, not a call.** Stock futures are monthly, so each bucket is read on "
+                   "its near and its next month. Same rule as the index table above, run on each bucket's equal-weight "
+                   "average of its members' month returns. On NSE futures 2022-26 following the stance earned nothing; "
+                   "pressure is the one measured column — how LONG the label tends to last (buckets AUC "
+                   f"{_ST['auc']:.2f}), not how far price goes. Top 10 near matched the {name} future's label "
+                   f"{_ST['top10_vs_nifty'][0]:.0%} of days and opposed it {_ST['top10_vs_nifty'][1]:.1%} (Nifty). "
+                   f"Basket: {meta.get('source', '')}. Click a bucket to open its stocks; hover a column title for "
+                   "its definition.")
 
 
 def _early_turn(sym: str, day: date, latest: date, t: pd.DataFrame) -> None:
@@ -394,11 +409,25 @@ def _early_turn(sym: str, day: date, latest: date, t: pd.DataFrame) -> None:
                  f"{E['after_exit_10'][0]:+.2f}% against the old side, t {E['after_exit_10'][1]:+.1f}) — a warning about "
                  "the LABEL, not a sell / buy.")
     hot = word in ("near the flip", "fading")
-    with st.container(border=True):
-        st.markdown(("🟠 " if hot else "🟢 ") + "**Early-turn check** — " + " ".join(lines))
+    head = (f"{'🟠' if hot else '🟢'} Early-turn check — {name} {side} · pressure {p:.0%} ({word}) · changed within "
+            f"10 sessions {chg * 100:.0f} in 100 before" + (f" · off-side: {', '.join(off)}" if off else ""))
+    with st.expander(head):
+        st.markdown(" ".join(lines))
         st.caption("Tested on 3,185 index-days: pressure IS the early warning (AUC 0.70); bucket disagreement, members' "
                    "breadth and the next month add nothing to whether the label changes, only a little to which way. "
                    "scripts/study_index_early_turn.py.")
+
+
+def _bucket_weights(sym: str, day: date, names: list, meta: dict) -> list:
+    """Each bucket's share of the index (its members' weights summed), as text: '55.1%'."""
+    allm = tuple(dict.fromkeys(s for v in (meta.get("buckets") or {}).values() for s in v))
+    w, _ = cached_index_weights(day, sym, allm)
+    out = []
+    for n in names:
+        mem = (meta.get("buckets") or {}).get(n, ())
+        got = [w[s] for s in mem if s in w]
+        out.append(f"{sum(got):.1f}%" + ("" if len(got) == len(mem) else f" ({len(got)}/{len(mem)})") if got else "—")
+    return out
 
 
 def _bucket_cells(r) -> dict:
@@ -418,6 +447,33 @@ def _bucket_cells(r) -> dict:
                                     getattr(r, "next_press_word", "—")),
             "Stocks (near)": cnt,
             "Since the flip": _since(r.near_stance, r.near_since, r.near_worked)}
+
+
+_WFMT = {"Index weight": lambda v: f"{v:.2f}%" if isinstance(v, (int, float)) and np.isfinite(v) else "—"}
+
+
+def _weighted(m: pd.DataFrame, sym: str, day: date) -> tuple:
+    """Members heaviest first (no weight -> last, in stance order), plus the weight source line."""
+    w, info = cached_index_weights(day, sym, tuple(m["symbol"]))
+    m = _sorted(m).assign(wt=lambda x: x["symbol"].map(w).astype(float))
+    m = m.assign(_k=m["wt"].isna()).sort_values(["_k", "wt"], ascending=[True, False], kind="stable")
+    return m.drop(columns="_k"), _wsource(info, day)
+
+
+def _wsource(info: dict, day) -> str:
+    if not info or info.get("source") is None:
+        return "no NSE weights file found: stance order instead"
+    asof = pd.Timestamp(info["asof"])
+    if info.get("drift", 0) == 0:
+        txt = f"weights: NSE, {asof:%d %b %Y} close"
+    elif info.get("exact"):
+        txt = f"weights: NSE's {asof:%d %b} close moved by price to {pd.Timestamp(day):%d %b}"
+    else:
+        txt = (f"weights ≈ NSE's {asof:%d %b %Y} file moved {'back ' if info.get('backwards') else ''}by price "
+               f"{info['drift']} sessions — an estimate (free-float updates in between are not known)")
+    if info.get("missing"):
+        txt += f" · no weight (not in the index on that file): {', '.join(info['missing'])}"
+    return txt
 
 
 def _sorted(m: pd.DataFrame, col: str = "near_stance", pcol: str = "near_pressure") -> pd.DataFrame:
@@ -462,12 +518,15 @@ def _members(sym: str, bucket: str, day: date, latest: date) -> None:
         if m is None or m.empty:
             st.caption("No member rows for this session.")
             return
-        m = _sorted(m)
+        m, src = _weighted(m, sym, day)
         rows = pd.DataFrame([_stock_cells(r) for r in m.itertuples()])
+        rows.insert(1, "Index weight", m["wt"].to_numpy())
         sty = rows.style.map(lambda v: _TINT.get(v, ""), subset=["Near stance", "Next stance"]).map(
-            lambda v: fa._OI_TINT.get(str(v), ""), subset=["What OI says"])
+            lambda v: fa._OI_TINT.get(str(v), ""), subset=["What OI says"]).format(_WFMT)
         st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows),
-                     column_config={c: st.column_config.TextColumn(c, help=h) for c, h in _STK_HELP.items()})
+                     column_config={c: (st.column_config.Column(c, help=h) if c == "Index weight"
+                                        else st.column_config.TextColumn(c, help=h)) for c, h in _STK_HELP.items()})
+        st.caption(src[:1].upper() + src[1:] + ".")
         cash = [r.symbol for r in m.itertuples() if _num(_g(r, "all_cash_n", 0)) > 0
                 and isinstance(_g(r, "near_stance", None), str)]
         if cash:
@@ -487,9 +546,7 @@ def _buckets_then(sym: str, d0: date, d1: date, latest: date) -> None:
     if t is None or t.empty:
         st.caption(f"No bucket rows on {d0:%d %b %Y}.")
         return
-    st.caption(f"What the bucket table said after the close of {d0:%d %b %Y} (that day's basket, data known then) "
-               f"and what each month did up to {d1:%d %b %Y}. {_expiry_line(t)} on the back date; a month row rolls "
-               "into the next contract at expiry, as a trader rolling it would.")
+    st.caption(f"{_expiry_line(t)} on the back date")
     w = _wide(t)
     names = list(w["bucket"])
     rows = pd.DataFrame([_then_cells(r, d0, d1) for r in w.itertuples()])
@@ -500,8 +557,11 @@ def _buckets_then(sym: str, d0: date, d1: date, latest: date) -> None:
     notes = _bucket_notes(t, d0, sym)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
-    st.caption("Close-to-close, gross of costs, equal weight across the bucket. **One date is one example, not "
-               "proof.**")
+    with st.expander("How to read the backtest", icon=":material/info:"):
+        st.caption(f"What the bucket table said after the close of {d0:%d %b %Y} (that day's basket, data known then) "
+                   f"and what each month did up to {d1:%d %b %Y}. A month row rolls into the next contract at expiry, "
+                   "as a trader rolling it would. Close-to-close, gross of costs, equal weight across the bucket. "
+                   "**One date is one example, not proof.**")
 
 
 def _then_cells(r, d0, d1) -> dict:
@@ -539,14 +599,14 @@ def _members_then(sym: str, bucket: str, d0: date, d1: date, latest: date) -> No
         if m is None or m.empty or "near_stance" not in m:
             st.caption("No member futures rows on that date.")
             return
-        m = _sorted(m)
+        m, src = _weighted(m, sym, d0)
         out = []
         for r in m.itertuples():
             near = _g(r, "near_stance", None)
             px = _num(_g(r, "near_px"))
             stp = _num(_g(r, "near_pressure"))
             out.append({
-                "Stock": r.symbol,
+                "Stock": r.symbol, "Index weight": _num(r.wt),
                 f"Near future on {d0:%d %b}": f"₹{px:,.2f}" if np.isfinite(px) else "—",
                 "Near said then": (_chip(near) + (f" · {stp:.0%} {_g(r, 'near_press_word', '')}" if np.isfinite(stp) else ""))
                 if isinstance(near, str) else "— no futures",
@@ -565,8 +625,9 @@ def _members_then(sym: str, bucket: str, d0: date, d1: date, latest: date) -> No
         sty = rows.style.map(lambda v: _TINT.get(str(v).split(" · ")[0], ""),
                              subset=["Near said then", "Next said then"]).map(
             lambda v: _H10_TINT.get(str(v)[:1], ""), subset=["Near · same 10 sessions later?",
-                                                            "Next · same 10 sessions later?"])
+                                                            "Next · same 10 sessions later?"]).format(_WFMT)
         st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows),
-                     column_config={c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()})
-        st.caption("Each stock's month follows its slot through a roll, close over close, never across two "
+                     column_config={**{c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()},
+                                    "Index weight": st.column_config.Column("Index weight", help=_STK_HELP["Index weight"])})
+        st.caption(src[:1].upper() + src[1:] + ". Each stock's month follows its slot through a roll, close over close, never across two "
                    "contracts. Gross of costs.")
