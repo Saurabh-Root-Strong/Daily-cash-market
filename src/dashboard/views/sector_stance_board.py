@@ -1,0 +1,670 @@
+"""
+Sector Performance page, top: the Commodity Market stance table, one row per canonical sector.
+
+Numbers in the help text come from src/analytics/sector_stance.py (constants measured by
+scripts/study_sector_stance.py). Nothing here is a recommendation: the trend rule earned nothing
+sector by sector; pressure forecasts how long a label lasts; the 52-week-high flag is the one
+measured direction (against the other sectors, not the market).
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from src.analytics import sector_stance as sst
+from src.dashboard.cache.queries import (
+    cached_sector_stance_board,
+    cached_sector_stance_latest,
+    cached_sector_stance_panel,
+    cached_sector_stance_replay,
+    cached_stock_search,
+    cached_stock_stance_board,
+    cached_sub_stance_board,
+)
+
+_TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "background-color:#7a2a2a;color:#fff"}
+_REL_TINT = {"leading": "color:#4ade80", "lagging": "color:#f87171"}
+_HI = "★ 52-week high"
+
+_PB = sst.PRESS_STUDY["bands"]
+_CS = sst.CHANGE_STUDY
+_V = sst.VERDICT
+
+_HELP = {
+    "Sector": "The 24 canonical sectors (the same map as Sector Rotation). Rows run LONG first (strongest "
+              "pressure on top), then SHORT, then FLAT. Each sector's price is BUILT from its stocks: each "
+              "stock's adjusted daily return (splits, bonuses, demergers taken out), weighted by its median "
+              "turnover over the 21 sessions before today, no stock above 20% of the sector, stocks under "
+              "₹1 Cr/day left out. Checked against NSE's own sector indices: daily correlation 0.82–0.97, same "
+              "label 71–87% of days, opposite side 0.1–4%.",
+    "Traded value ₹ Cr/day": "Median daily turnover of every stock in the sector over the last 21 sessions "
+                             "(an expiry or block-deal spike does not set it).",
+    "Trend stance": "The commodity board's rule, unchanged: the sector's 21-session move, z-scored against its "
+                    "own trailing year; beyond ±0.25σ it is LONG or SHORT, inside it FLAT. DESCRIPTION, NOT "
+                    f"ADVICE: following it sector by sector 2018-26 earned +{_V['excess_10'][0]:.0f}%/yr over the "
+                    f"same exposure at t +{_V['excess_10'][1]:.1f} (nothing), and swung from −24% to +34% a year. "
+                    "The colour is the side, not a verdict.",
+    "Stance held for": "Sessions the current label has stood, and the session it appeared. A LONG → FLAT → LONG "
+                       "path is two runs. '>' = the run reaches the start of the record. Labels change about "
+                       f"{_V['changes_per_yr']} times a year per sector; the median LONG or SHORT run is "
+                       f"{_V['median_run']['long']} sessions, FLAT {_V['median_run']['flat']}.",
+    "Pressure behind it": (
+        "**Chance this stance is still the same 10 sessions from now**: how LONG the label lasts, not how "
+        "far the sector moves.\n\n"
+        "| Word | Pressure | Still the same 10 sessions later | Sessions it usually has left |\n"
+        "|---|---|---|---|\n"
+        f"| firm | 80% + | {_PB['firm'][1]*100:.0f} in 100 | about {_PB['firm'][2]} |\n"
+        f"| holding | 65–80% | {_PB['holding'][1]*100:.0f} in 100 | about {_PB['holding'][2]} |\n"
+        f"| fading | 50–65% | {_PB['fading'][1]*100:.0f} in 100 | about {_PB['fading'][2]} |\n"
+        f"| near the flip | under 50% | {_PB['near the flip'][1]*100:.0f} in 100 | about {_PB['near the flip'][2]} |\n\n"
+        f"**Not a buy / sell signal**: firm labels did not move further (2018-26, unseen years, AUC "
+        f"{sst.PRESS_STUDY['auc']:.2f})."),
+    "Since the flip": "What the sector has done since the label appeared, signed by the side: 'working' = the "
+                      "move went the stance's way. A record, not evidence about what comes next.",
+    "What changed today": "Flags against the sector's own history. ★ 52-WEEK HIGH is the one MEASURED flag: a "
+                          f"sector closing at a 52-week high beat the other sectors by +{_CS['hi52_10'][0]:.2f}% "
+                          f"over the next 10 sessions (t +{_CS['hi52_10'][1]:.1f}, {_CS['hi52_10'][2]:,} times, "
+                          f"positive {_CS['hi52_years_pos']} years, 2019 the exception; +{_CS['hi52_net']:.2f}% "
+                          "after a 0.2% round trip). The rest are description: turnover, volatility, broad "
+                          "rally / fall and delivery-share days told nothing about the next week's size or side.",
+    "vs market": "The same rule on the sector's return MINUS the Nifty 500's: leading / in line / lagging, the "
+                 "gap over 21 sessions in percentage points, and how long it has led or lagged. A leading sector "
+                 f"kept a slight edge: leading minus lagging +{_V['lead_minus_lag_10'][0]:.2f}% over the next "
+                 f"10 sessions (t +{_V['lead_minus_lag_10'][1]:.1f}), weaker at a month, negative in 2019 and 2026, "
+                 "before costs — and the label changes every ~4 sessions. The Nifty 500 leans to large caps: a "
+                 "sector of mid and small caps lags it whenever small caps lag.",
+    "Breadth": "Share of the sector's traded stocks whose own 21-session move is on the stance's side (FLAT: "
+               "share rising). Low breadth under a strong stance = a few stocks carry it. Description: added "
+               "nothing to Pressure when tested.",
+    "Driven by": "The stock that added most to the sector's 21-session move in the stance's direction "
+                 "(weight × return, session by session), in percentage points of the sector's move.",
+    "21-session move": "Sum of the sector's daily returns over the last 21 sessions — the stance's raw input.",
+    "Signal strength": "The same move in standard deviations of the sector's own last year. ±0.25σ is the FLAT "
+                       "band.",
+    "Stocks": "Stocks that counted in the sector's move today (traded, ₹1 Cr/day or more). Under 5 = thin basket.",
+}
+
+
+_SS = sst.SUB_STUDY
+_SUB_HELP = {
+    "Subsector": "The sector's business lines: the researched SEGMENT where one exists (pharma → API, CDMO / "
+                 "CRDMO, US generics, branded India …; auto components; civil construction; specialty chemicals), "
+                 "else NSE's basic industry. Each built from its stocks exactly like the sector (adjusted returns, "
+                 "trailing-turnover weights, 20% cap, ₹1 Cr/day floor). Same order: LONG by pressure, SHORT, FLAT. "
+                 "Membership is today's map applied to the past.",
+    "Traded value ₹ Cr/day": _HELP["Traded value ₹ Cr/day"],
+    "Trend stance": "The same rule as the sector row, on the subsector's own price. Description, not advice.",
+    "Stance held for": _HELP["Stance held for"],
+    "Pressure behind it": (
+        _HELP["Pressure behind it"].split("**Not a buy")[0]
+        + f"Re-measured on subsectors (own fit, unseen years): AUC {_SS['auc_3plus']:.2f} on 3+ stock baskets, "
+          f"{_SS['auc_single']:.2f} on single stocks, the bands hold within 3 points. Not a buy / sell signal."),
+    "Since the flip": _HELP["Since the flip"],
+    "What changed today": "Flags against the subsector's own history. Breadth words need 5+ stocks. A 52-week "
+                          "high here is description: against the sector's other subsectors it was followed by "
+                          f"+{_SS['hi52_10'][0]:.2f}% over 10 sessions (t +{_SS['hi52_10'][1]:.1f}) — the sector-level "
+                          "★ result does not carry down a level.",
+    "vs sector": "The same rule on the subsector's return MINUS its own sector's: which business line has been "
+                 "leading or dragging the sector, by how many percentage points over 21 sessions, and for how long. "
+                 "A RECORD, NOT A FORECAST: a subsector leading its sector, minus one lagging it, did "
+                 f"{_SS['lead_lag_10'][0]:+.2f}% over the next 10 sessions (t {_SS['lead_lag_10'][1]:+.1f}).",
+    "Breadth": _HELP["Breadth"] + " Under 3 stocks it is not a share: the names are listed instead.",
+    "Driven by": _HELP["Driven by"],
+    "21-session move": _HELP["21-session move"],
+    "Signal strength": _HELP["Signal strength"],
+    "Stocks": "Stocks that counted today (traded, ₹1 Cr/day or more); for 1-3 stocks, their names. A single-stock "
+              "subsector IS that stock.",
+}
+
+_K = sst.STOCK_STUDY
+_STK_HELP = {
+    "Stock": "Every stock of the subsector that printed this session -- the illiquid ones too (under ₹1 Cr/day: "
+             "they do not count in the subsector's move, listed after the liquid ones). Same order: LONG by "
+             "pressure, SHORT, FLAT, then stocks too new for a reading. Today's symbol; renames are chained.",
+    "Price now": "The stock's closing price on this board's session (NSE cash file, EQ series).",
+    "Stance price": "The closing price on the session the CURRENT label appeared (the date in 'Stance held "
+                    "for') -- the price the stance was given at, read after that day's close. If a split, bonus "
+                    "or demerger came after it, the price is put on TODAY's share basis so it compares with Price "
+                    "now ('adj.', the printed price beside it). 'Since the flip' = Price now / Stance price − 1. "
+                    "'≤' = the run reaches the start of the record: the first price on file.",
+    "Traded value ₹ Cr/day": "The stock's median daily turnover over the last 21 sessions.",
+    "Trend stance": "The same rule as the sector, on the stock's own adjusted price (splits, bonuses, demergers "
+                    "taken out): 21-session move z-scored against its own year, ±0.25σ FLAT band. A RECORD: at "
+                    f"stock level the direction REVERSED -- LONG stocks then lagged SHORT ones of the same subsector "
+                    f"by {_K['own_10'][0]:.2f}% over 10 sessions (t {_K['own_10'][1]:+.1f}). LONG is not a buy.",
+    "Stance held for": "Sessions the current label has stood, and the session it appeared. '>' = the run reaches the "
+                       "start of the record.",
+    "Pressure behind it": (
+        _HELP["Pressure behind it"].split("**Not a buy")[0]
+        + f"Measured on single stocks, unseen years 2020-26: AUC {_K['auc']:.2f}, 'firm' {_K['firm'][0]:.0%} said → "
+          f"{_K['firm'][1]:.0%} held. It says how long the label lasts, not which way the stock goes next."),
+    "Since the flip": "What the stock has done since the label appeared, signed by the side: 'working' = the move "
+                      "went the stance's way.",
+    "What changed today": "Flags against the stock's own history: a flip, 52-week high / low (description: against "
+                          f"its subsector peers it was followed by +{_K['hi52_10'][0]:.2f}% over 10 sessions, t "
+                          f"+{_K['hi52_10'][1]:.1f} -- nothing), turnover and delivery spikes, volatility, illiquid, "
+                          "new listing.",
+    "vs peers": "The same rule on the stock's return MINUS its peers' -- the OTHER stocks of its subsector, capped "
+                "weights, the stock itself left out (a subsector with no other traded stock: its sector, marked). "
+                "ahead / in line / behind, the gap over 21 sessions in percentage points, and for how long. "
+                "MEASURED TO REVERSE: a stock ahead of its peers, minus one behind them, did "
+                f"{_K['lead_5'][0]:+.2f}% over the next 5 sessions (t {_K['lead_5'][1]:+.1f}), {_K['lead_10'][0]:+.2f}% "
+                f"over 10, negative {_K['years_neg']} years, also in ₹50 Cr/day+ stocks -- small, under a delivery "
+                "round trip, but a stock that ran ahead has tended to give some back. No colour on purpose.",
+    "Weight in subsector": "Its share of the subsector's move today: trailing turnover weight, capped at 20%. 'not "
+                           "counted' = under ₹1 Cr/day or no readable return today.",
+    "Today": "The stock's adjusted return this session.",
+    "21-session move": "Sum of the stock's daily returns over the last 21 sessions — the stance's raw input.",
+    "Delivery %": "Share of today's traded value that went to delivery.",
+    "Signal strength": "The 21-session move in standard deviations of the stock's own last year.",
+}
+
+
+def _stock_cells(r) -> dict:
+    c = _cells(r, "stock")
+    rel = {"long": "ahead", "short": "behind", "flat": "in line"}.get(r.rstance, "—")
+    if r.rstance != "no data" and np.isfinite(r.rmom):
+        rel += f" · {r.rmom * 100:+.1f} pts · {r.r_sessions} session{'s' if r.r_sessions != 1 else ''}"
+    if r.bench == "sector":
+        rel += " · vs sector"
+    flags = [x for x in c["What changed today"].split(" · ") if x != "nothing unusual"]
+    flags = [x for x in flags if x != "single stock" and not x.startswith("thin basket")]
+    if not r.liquid:
+        flags.append(f"illiquid (₹{r.w0:.1f} Cr/day): not counted in the subsector" if np.isfinite(r.w0)
+                     else "new: not counted in the subsector yet")
+    if r.stance == "no data":
+        flags.append(f"listed {r.listed} sessions: a stance needs {sst.Z_MIN}")
+    w = r.w_sub
+    wt = ("not counted" if not np.isfinite(w) or w <= 0 else
+          f"{w:.0%} (cap)" if abs(w - sst.W_CAP) < 1e-6 else f"{w:.0%}" if w >= 0.1 else f"{w:.1%}")
+    tv = r.turn_cr
+    pn, pf, praw = r.px_now, r.px_flip, r.px_flip_raw
+    now = f"₹{pn:,.2f}" if np.isfinite(pn) else "—"
+    if r.stance == "no data" or not np.isfinite(pf):
+        sp = "—"
+    else:
+        sp = ("≤ " if r.censored else "") + f"₹{pf:,.2f}"
+        if np.isfinite(praw) and abs(praw / pf - 1) > 0.005:
+            sp += f" (adj.; printed ₹{praw:,.2f})"
+    return {"Stock": r.sector, "Price now": now, "Stance price": sp,
+            "Traded value ₹ Cr/day": f"₹{tv:,.1f} Cr" if tv < 10 else f"₹{tv:,.0f} Cr",
+            "Trend stance": c["Trend stance"], "Stance held for": c["Stance held for"],
+            "Pressure behind it": c["Pressure behind it"], "Since the flip": c["Since the flip"],
+            "What changed today": " · ".join(flags) if flags else "nothing unusual",
+            "vs peers": rel, "Weight in subsector": wt,
+            "Today": f"{r.ret1 * 100:+.1f}%" if np.isfinite(r.ret1) else "—",
+            "21-session move": c["21-session move"],
+            "Delivery %": f"{r.deliv_today:.0%}" if np.isfinite(r.deliv_today) else "—",
+            "Signal strength": c["Signal strength"]}
+
+
+def _cells(r, level: str = "sector") -> dict:
+    sub = level in ("sub", "stock")
+    stance = sst.STANCE_CHIP.get(r.stance, "—")
+    if r.stance == "no data":
+        held = "—"
+    else:
+        held = (f"{'>' if r.censored else ''}{r.sessions} session{'s' if r.sessions != 1 else ''}"
+                f" · since {pd.Timestamp(r.flip):%d %b}")
+    if r.stance in ("long", "short"):
+        press = f"{r.pressure:.0%} · {r.press_word}" if np.isfinite(r.pressure) else "— · too few readings yet"
+    else:
+        press = "—"
+    if r.stance == "no data":
+        since = "—"
+    elif r.sessions <= 1:
+        since = "too new to say"
+    elif r.stance == "flat":
+        since = f"{r.since * 100:+.1f}% · no side"
+    else:
+        w = r.worked
+        since = f"{r.since * 100:+.1f}% · {'working' if w > 5e-4 else 'against' if w < -5e-4 else 'flat so far'}"
+    hi = "52-week high" if sub else _HI
+    flags = [(hi if f == "sector at a 52-week high" else f.replace("sector at", "at")) for f in r.changed]
+    if r.thin:
+        flags.append("single stock" if r.n_med < 1.5 else f"thin basket ({r.n} stocks)")
+    if r.n == 0:
+        flags.append("no stock traded ₹1 Cr today")
+    changed = " · ".join(flags) if flags else "nothing unusual"
+    rel = sst.REL_CHIP.get(r.rstance, "—")
+    if r.rstance != "no data" and np.isfinite(r.rmom):
+        rel += f" · {r.rmom * 100:+.1f} pts · {r.r_sessions} session{'s' if r.r_sessions != 1 else ''}"
+    mem = list(r.members) if isinstance(r.members, (list, tuple, np.ndarray)) else []
+    if not np.isfinite(r.breadth):
+        brd = "—"
+    elif r.n < 3:
+        brd = "—"
+    elif r.stance == "short":
+        brd = f"{1 - r.breadth:.0%} of {r.n} falling"
+    else:
+        brd = f"{r.breadth:.0%} of {r.n} rising"
+    if r.stance == "short" or (r.stance not in ("long", "short") and abs(r.lag_pts) > abs(r.lead_pts)):
+        sym, pts = r.lag, r.lag_pts
+    else:
+        sym, pts = r.lead, r.lead_pts
+    if r.n == 1 and mem:
+        drv = "the stock itself"
+    else:
+        drv = (f"{sym} {pts * 100:+.1f} of {r.mom * 100:+.1f} pts"
+               if sym and np.isfinite(pts) and np.isfinite(r.mom) else "—")
+    stocks = f"{r.n} · {', '.join(mem)}" if 0 < r.n <= 3 and mem else str(r.n)
+    name = r.name if sub else r.sector
+    if sub and r.thin and mem:               # a 1-2 stock row IS those stocks: say so in the name
+        name += f" · {mem[0]} only" if len(mem) == 1 else f" · {' + '.join(mem)}"
+    return {("Subsector" if sub else "Sector"): name,
+            "Traded value ₹ Cr/day": f"₹{r.turn_cr:,.0f} Cr", "Trend stance": stance,
+            "Stance held for": held, "Pressure behind it": press, "Since the flip": since,
+            "What changed today": changed, ("vs sector" if sub else "vs market"): rel, "Breadth": brd,
+            "Driven by": drv, "21-session move": f"{r.mom * 100:+.1f}%" if np.isfinite(r.mom) else "—",
+            "Signal strength": f"{r.z:+.2f}σ" if np.isfinite(r.z) else "—", "Stocks": stocks}
+
+
+def _style(rows: pd.DataFrame, rel_col: str = "vs market"):
+    return rows.style.map(lambda v: _TINT.get(v, ""), subset=["Trend stance"]).map(
+        lambda v: _REL_TINT.get(str(v).split(" · ")[0], ""), subset=[rel_col]).map(
+        lambda v: "color:#facc15" if _HI in str(v) else "", subset=["What changed today"])
+
+
+_OPEN_BG = "background-color: rgba(59,130,246,0.28); font-weight: 700"
+# fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
+_W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, "Stance held for": 165,
+      "Pressure behind it": 145, "Since the flip": 140, "What changed today": 270, "vs market": 215,
+      "Breadth": 135, "Driven by": 210, "21-session move": 110, "Signal strength": 105, "Stocks": 70,
+      "Subsector": 330, "vs sector": 215,
+      "Stock": 110, "Price now": 100, "Stance price": 125, "vs peers": 240, "Weight in subsector": 125,
+      "Today": 70, "Delivery %": 85}
+
+
+def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_name: str | None = None):
+    """The table; with `key`, rows are clickable (single row) and the selection event is returned.
+    `open_name` = the sector whose subsectors are open: marked ▾ and highlighted, the others ▸."""
+    if level == "stock":
+        rows = pd.DataFrame([_stock_cells(r) for r in t.itertuples()])
+    else:
+        rows = pd.DataFrame([_cells(r, level) for r in t.itertuples()])
+    col = {"sector": "Sector", "sub": "Subsector", "stock": "Stock"}[level]
+    ids = t["name"] if level == "sub" else t["sector"]
+    if key and level in ("sector", "sub"):
+        rows[col] = [("▾ " if i == open_name else "▸ ") + v for i, v in zip(ids, rows[col])]
+    opened = [v for i, v in zip(ids, rows[col]) if open_name is not None and i == open_name]
+    helps = {"sub": _SUB_HELP, "stock": _STK_HELP}.get(level, _HELP)
+    kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
+    sty = _style(rows, {"sub": "vs sector", "stock": "vs peers"}.get(level, "vs market"))
+    if opened:
+        sty = sty.map(lambda v: _OPEN_BG if v in opened else "", subset=[col])
+    return st.dataframe(sty, hide_index=True,
+                        width="stretch", height=38 + 35 * len(rows),
+                        column_config={c: st.column_config.TextColumn(c, help=h, width=_W.get(c) if key or level == "stock" else None)
+                                       for c, h in helps.items()}, **kw)
+
+
+_SEL = "sp_open_sector"       # (None, sector) whose subsectors are open
+_SUB = "sp_open_sub"          # (sector, subsector) whose stocks are open
+
+
+def _keys(prefix: str, day: date, name: str | None) -> list:
+    """(widget key, first row it shows) of the table pieces for this layout. A new layout gets new
+    keys, so its pieces start with no ticked box: the open row is shown by ▾ and colour instead."""
+    tag = f"{prefix}_{day:%Y%m%d}"
+    if name is None:
+        return [(f"{tag}_all", 0)]
+    return [(f"{tag}_{name}_top", 0), (f"{tag}_{name}_bot", None)]
+
+
+def _resolve(names: list, day: date, state: str, prefix: str, ctx: str | None = None) -> str | None:
+    """The row to open, read BEFORE the table is drawn (a click's tick is already in the widget's
+    state at the start of the rerun it caused), so the box can go right under that row.
+
+    Click a row -> it opens under it. Click the open one again -> closes. A new date reopens the
+    same name (the order changes with the date, so row numbers mean nothing). `ctx` = the sector a
+    subsector belongs to: another sector's open subsector is not this one's."""
+    prev = st.session_state.get(state)
+    cur = prev[1] if prev and prev[0] == ctx and prev[1] in names else None
+    k = names.index(cur) + 1 if cur else 0
+    for key, off in _keys(prefix, day, cur):
+        stt = st.session_state.get(key)
+        rows = list(((stt or {}).get("selection") or {}).get("rows") or []) if stt is not None else []
+        if not rows:
+            continue
+        i = rows[0] + (k if off is None else off)
+        if i < len(names):
+            cur = None if names[i] == cur else names[i]
+            break
+    st.session_state[state] = (ctx, cur)
+    return cur
+
+
+def _close(state: str, ctx: str | None) -> None:
+    st.session_state[state] = (ctx, None)
+
+
+def _split(t: pd.DataFrame, ids: pd.Series, pick: str | None, prefix: str, day: date, level: str, under) -> None:
+    """The table, cut under the open row with `under()` drawn in the gap; the rest below it."""
+    if pick is None:
+        _table(t, level, key=_keys(prefix, day, None)[0][0])
+        return
+    k = int(np.flatnonzero(ids.astype(str).to_numpy() == pick)[0]) + 1
+    (top, _), (bot, _) = _keys(prefix, day, pick)
+    _table(t.iloc[:k], level, key=top, open_name=pick)
+    under(t.iloc[k - 1])
+    if k < len(t):
+        _table(t.iloc[k:], level, key=bot)
+
+
+def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None) -> None:
+    sb, idle = cached_stock_stance_board(day, sector, sub, latest)
+    with st.container(border=True):
+        chip = sst.STANCE_CHIP.get(row["stance"], "—")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{sub} — stocks** · subsector {chip}"
+                        + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
+                        width="stretch")
+            st.button("Close", icon=":material/close:", key=f"{mode}_close_sub_{sector}_{sub}", on_click=_close,
+                      args=(_SUB, sector), width="content",
+                      help="Fold the stocks away (or click the subsector's row again).")
+        if sb is None or sb.empty:
+            st.caption("No stock of this subsector printed on this session.")
+            return
+        n = sb["stance"].value_counts()
+        liq = sb[sb["liquid"] & (sb["rstance"] != "no data")]
+        bits = [f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
+                f"**{n.get('flat', 0)} FLAT**"]
+        if len(liq) >= 2:
+            a, b = liq.loc[liq["rmom"].idxmax()], liq.loc[liq["rmom"].idxmin()]
+            bits.append(f"furthest ahead of its peers: **{a['sector']}** ({a['rmom'] * 100:+.1f} pts) · "
+                        f"furthest behind: **{b['sector']}** ({b['rmom'] * 100:+.1f} pts)")
+        ill = int((~sb["liquid"]).sum())
+        if ill:
+            bits.append(f"{ill} illiquid (under ₹1 Cr/day) listed after the others")
+        if idle:
+            bits.append("no trade this session: " + ", ".join(idle))
+        st.caption(" · ".join(bits))
+        _table(sb, "stock", open_name=hl)
+        st.caption(
+            f"**A record of each stock, not a call.** Pressure carries down to single stocks (AUC {_K['auc']:.2f}, "
+            "unseen years): it says how long a label lasts. **Direction does not — it reverses:** inside a "
+            f"subsector, stocks ahead of their peers then lagged them by {abs(_K['lead_5'][0]):.2f}% over the next 5 "
+            f"sessions (t {_K['lead_5'][1]:+.1f}, negative {_K['years_neg']} years), and LONG-stance stocks lagged "
+            f"SHORT ones (t {_K['own_5'][1]:+.1f}). Small, under trading costs, and somewhat flattered: today's map "
+            "leaves out companies that later delisted (laggards that died kept lagging) — the recent years, with "
+            "94% of turnover mapped, still show it. A LONG here is not a buy.")
+
+
+def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None) -> None:
+    """The sector's subsector box. mode 'sp' = under the main table's row; 'sq' = inside the stock
+    search result (own widget keys, its Close clears the search, `hl` = the stock to highlight)."""
+    sb = cached_sub_stance_board(day, sector, latest)
+    with st.container(border=True):
+        chip = sst.STANCE_CHIP.get(row["stance"], "—")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{sector} — subsectors** · sector {chip}"
+                        + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
+                        width="stretch")
+            if mode == "sq":
+                st.button("Close", icon=":material/close:", key=f"sq_close_{sector}", on_click=_clear_find,
+                          width="content", help="Clear the stock search.")
+            else:
+                st.button("Close", icon=":material/close:", key=f"sp_close_{sector}", on_click=_close,
+                          args=(_SEL, None), width="content",
+                          help="Fold the subsectors away (or click the sector's row again).")
+        if sb is None or sb.empty:
+            st.caption("No subsector reading for this sector on this session.")
+            return
+        n = sb["stance"].value_counts()
+        lead = sb[(sb["rstance"] == "long") & ~sb["thin"]].sort_values("rmom", ascending=False)
+        lag = sb[(sb["rstance"] == "short") & ~sb["thin"]].sort_values("rmom")
+        bits = [f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
+                f"**{n.get('flat', 0)} FLAT**"]
+        if len(lead):
+            bits.append(f"leading the sector: **{lead['name'].iloc[0]}** ({lead['rmom'].iloc[0] * 100:+.1f} pts)")
+        if len(lag):
+            bits.append(f"dragging it: **{lag['name'].iloc[0]}** ({lag['rmom'].iloc[0] * 100:+.1f} pts)")
+        st.caption(" · ".join(bits) + (" (leader and dragger picked among baskets of 3+ stocks)"
+                                         if len(lead) or len(lag) else "") + " · :blue[**click a row to open its stocks**]")
+        names = list(sb["name"].astype(str))
+        pick = _resolve(names, day, _SUB, f"{mode}_sub_{sector}", ctx=sector)
+        _split(sb, sb["name"], pick, f"{mode}_sub_{sector}", day, "sub",
+               lambda r: _stocks(sector, pick, r, day, latest, mode, hl))
+        single = int((sb["n_med"] < 1.5).sum())
+        st.caption(
+            f"**A record of the sector's business lines, not a forecast.** {len(sb)} subsectors"
+            + (f", {single} of them a single stock (that row is the stock, named in it)" if single else "")
+            + ". Inside each side, baskets of 3+ stocks are listed first, 1-2 stock rows after them"
+            + ". Which subsector leads its sector has NOT kept leading over the next two weeks (tested 2018-26, "
+              f"t {_SS['lead_lag_10'][1]:+.1f}). Pressure is re-measured on subsectors and holds (AUC "
+              f"{_SS['auc_3plus']:.2f}): it says how long a label lasts.")
+
+
+_FIND = "sp_find_stock"
+
+
+def _on_find() -> None:
+    """A stock was picked: open its sector and subsector in the search box (the main table's open
+    sector folds, so no two boxes show the same sector)."""
+    sym = st.session_state.get(_FIND)
+    idx = st.session_state.get("_sp_find_idx")
+    st.session_state[_SEL] = (None, None)
+    if sym and idx is not None and sym in idx.index:
+        st.session_state[_SUB] = (idx.at[sym, "sector"], idx.at[sym, "sub"])
+
+
+def _clear_find() -> None:
+    st.session_state[_FIND] = None
+
+
+def _found(sym: str, idx: pd.DataFrame, t: pd.DataFrame, d0: pd.Timestamp, latest: date) -> None:
+    """Search result, cascade: the stock's sector row -> its subsectors (its own open) -> its stocks
+    (it highlighted), right under the search bar."""
+    r = idx.loc[sym]
+    sector, sub = str(r["sector"]), str(r["sub"])
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{sym}**" + (f" · {r['company']}" if r["company"] else "")
+                        + f" · {sector} › {sub}", width="stretch")
+            st.button("Clear", icon=":material/close:", key="sq_clear", on_click=_clear_find, width="content",
+                      help="Clear the stock search.")
+        if pd.Timestamp(r["last"]) < d0:
+            st.caption(f":orange[{sym} did not trade on {d0:%d %b %Y}: last print {pd.Timestamp(r['last']):%d %b %Y}. "
+                       "Its sector and subsector are shown; the stock is listed as 'no trade this session'.]")
+        sb, _ = cached_stock_stance_board(d0.date(), sector, sub, latest)
+        me = sb[sb["sector"].astype(str) == sym] if sb is not None and len(sb) else pd.DataFrame()
+        if len(me):
+            c = _stock_cells(me.iloc[0])
+            k = int(np.flatnonzero(sb["sector"].astype(str).to_numpy() == sym)[0]) + 1
+            st.markdown(f"**{c['Trend stance']}** · {c['Stance held for']} · stance price {c['Stance price']} → "
+                        f"now {c['Price now']} ({c['Since the flip']}) · pressure {c['Pressure behind it']} · "
+                        f"vs peers {c['vs peers']} · row {k} of {len(sb)} in its subsector, highlighted below")
+        row = t[t["sector"].astype(str) == sector]
+        if row.empty:
+            st.caption(f"No reading for {sector} on this session.")
+            return
+        _table(row, "sector", open_name=sector)
+        _subsectors(sector, row.iloc[0], d0.date(), latest, mode="sq", hl=sym)
+
+
+def render_board(selected_date: date) -> None:
+    latest = cached_sector_stance_latest()
+    if latest is None:
+        st.warning("No cash-market data yet. Run a backfill first.")
+        return
+    day = min(selected_date, latest)
+    t = cached_sector_stance_board(day, latest)
+    if t is None or t.empty:
+        st.caption("No sector reading for this session yet: the newest cash file is still being read in — "
+                   "try again in a few minutes.")
+        return
+    d0 = pd.Timestamp(t["trade_date"].iloc[0])
+    n = t["stance"].value_counts()
+    p = cached_sector_stance_panel(latest)[0]
+    mk = p[p["trade_date"] <= d0].groupby("sector", observed=True).tail(sst.MOM_N)
+    mkt = mk.drop_duplicates("trade_date")["mkt"].sum()
+    st.markdown(f"#### Sector by sector — trend stance after the close of {d0:%a %d %b %Y}")
+    st.caption(f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
+               f"**{n.get('flat', 0)} FLAT** · Nifty 500 over the same 21 sessions: {mkt * 100:+.1f}% · "
+               f"built from each sector's stocks in the NSE cash file (cash prices, not futures), one update a "
+               f"session; its own ₹1 Cr/day floor — the sidebar's Min Traded Value filter applies to the older "
+               f"table further down, not here · "
+               f":blue[**click a row to open its subsectors**]")
+    if d0.date() != selected_date:
+        st.caption(f":orange[No session on {selected_date:%d %b %Y}: showing {d0:%d %b %Y}, the one before.]")
+    # the main table's click is read first: opening a sector there clears a stock search, so no two
+    # boxes ever show the same sector (they would share widget keys and the reader's eye)
+    before = (st.session_state.get(_SEL) or (None, None))[1]
+    pick = _resolve(list(t["sector"].astype(str)), d0.date(), _SEL, "sp_tbl")
+    if pick is not None and pick != before:
+        st.session_state[_FIND] = None
+    # ── controls on top: back date (left), stock search (right) ──
+    idx = cached_stock_search(d0.date(), latest)
+    st.session_state["_sp_find_idx"] = idx
+    if st.session_state.get(_FIND) is not None and (idx.empty or st.session_state[_FIND] not in idx.index):
+        st.session_state[_FIND] = None                    # a stock with no print near this date
+    c1, c2, c3 = st.columns([1, 1.7, 1.5], vertical_alignment="bottom")
+    with c3:
+        sym = st.selectbox(
+            "Find a stock", options=list(idx.index) if not idx.empty else [], index=None, key=_FIND,
+            on_change=_on_find, placeholder="Type a symbol, company, sector or subsector …",
+            format_func=lambda x: f"{x} · {idx.at[x, 'company']} · {idx.at[x, 'sector']} › {idx.at[x, 'sub']}"
+            if x in idx.index else str(x),
+            help="Opens the stock's sector, then its subsector, then its stocks with it highlighted — right "
+                 "here, no scrolling. Every stock mapped to a sector that traded in the last 21 sessions.")
+    found = st.container()
+    bt = st.container()
+    with bt:
+        _backtest(day, latest, c1, c2)
+    if sym:
+        with found:
+            _found(sym, idx, t, d0, latest)
+    # the table is cut under the open sector: its subsectors sit right below its own row, the rest of
+    # the sectors carry on under the box (with their header again); same one level down for stocks
+    _split(t, t["sector"], pick, "sp_tbl", d0.date(), "sector",
+           lambda r: _subsectors(pick, r, d0.date(), latest))
+    notes = []
+    thin = t[t["thin"]]
+    if len(thin):
+        notes.append("thin basket (fewer than 5 traded stocks most days): " + ", ".join(thin["sector"]))
+    if notes:
+        st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
+    st.caption(
+        "**Description of each sector, not a call.** The stance is the commodity board's trend rule; on NSE "
+        "sectors 2018-26 following it earned nothing. **Pressure** is measured: how LONG the label tends to last "
+        f"(AUC {sst.PRESS_STUDY['auc']:.2f}), not how far the sector goes. **★ 52-week high** is the one measured "
+        "direction: such sectors went on to beat the OTHER sectors over the next two weeks. Membership is today's "
+        "map applied to the past (a company that delisted before it was mapped is missing from its sector's "
+        "history). Hover a column title for its definition and the numbers behind it.")
+
+
+# ── back date: the table on a past session, and what happened after it ───────────────────────
+_BT_KEY = "sp_bt_day"
+_BT_FIRST = date(2018, 8, 1)
+
+
+def _backtest(day: date, latest: date, c1, c2) -> None:
+    hi = day - timedelta(days=1)
+    v = st.session_state.get(_BT_KEY)
+    if v is not None and not (_BT_FIRST <= v <= hi):
+        st.session_state[_BT_KEY] = None
+    pick = c1.date_input(
+        "Back date testing", value=None, min_value=_BT_FIRST, max_value=hi, key=_BT_KEY, format="DD/MM/YYYY",
+        help="Pick a past date: the table exactly as it read after that day's close (only data known then, "
+             "pressure fitted only on outcomes known then), and what each sector did afterwards up to the "
+             "trading date in the sidebar. Clear the box to hide it. Stances exist from 30 Jul 2018; Pressure "
+             "from about Mar 2019 (it needs 2,000 known outcomes to fit on) — earlier dates show it as '—'.")
+    if pick is None:
+        c2.caption(f"Pick a past date to see what this table said then, and what happened next up to {day:%d %b %Y}.")
+        return
+    said = cached_sector_stance_board(pick, latest)
+    if said is None or said.empty:
+        c2.caption(f"No sector reading on or before {pick:%d %b %Y}.")
+        return
+    d0 = pd.Timestamp(said["trade_date"].iloc[0])
+    rep = cached_sector_stance_replay(d0.date(), day, latest)
+    with st.container(border=True):
+        st.markdown(f"#### Back date · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")
+        if d0.date() != pick:
+            st.caption(f"You picked {pick:%a %d %b}: no session that day, so the one before.")
+        st.markdown("**1 · What the table said then**")
+        _table(said)
+        if rep is None or rep.empty or int(rep["after"].max()) == 0:
+            st.caption("No sessions on record after that date yet.")
+            return
+        k = int(rep["after"].max())
+        st.markdown(f"**2 · What happened next** — {k} session{'s' if k != 1 else ''} after the close of {d0:%d %b}")
+        rows = pd.DataFrame([_bt_cells(r) for r in rep.itertuples()])
+        held = ["mixed" if (h is not None and bool(h) and np.isfinite(f) and f <= sst.PRESS_H) else
+                (None if h is None else bool(h)) for h, f in zip(rep["held10"], rep["flip_n"])]
+        tint = {True: "background-color: rgba(38,166,91,0.30)", False: "background-color: rgba(229,57,53,0.30)",
+                "mixed": "background-color: rgba(255,193,7,0.25)"}
+        sty = rows.style.apply(lambda col: [tint.get(h, "") for h in held],
+                               subset=["Still the same 10 sessions later?"])
+        sty = sty.map(lambda v: _TINT.get(str(v).split(" · ")[0], ""), subset=["Said then"])
+        st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), column_config={
+            c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()})
+        st.markdown(_bt_story(rep))
+        st.caption("**How to read it.** The label is only known at the close, so the move is close-to-close: from "
+                   "the back date's close to the close of the session the label changed (or the latest date). "
+                   "Sector returns are gross, before costs (about 0.2% a round trip on a basket). **One date is one "
+                   "example, not proof:** a 70% pressure means about 3 in 10 such labels DO change, and sectors "
+                   "move together — one market turn flips many rows at once, so a single date's 20 rows are "
+                   "closer to one or two independent examples than to 20.")
+
+
+_BT_HELP = {
+    "Sector": "The sector, in the order the table showed it that day.",
+    "Said then": "Trend stance and pressure on the back date, computed only from data up to that day.",
+    "Still the same 10 sessions later?": "What Pressure forecast: is the label the same 10 sessions on? Green = "
+                                         "yes, red = no, yellow = same on day 10 but it changed and came back "
+                                         "in between. Blank = fewer than 10 sessions yet.",
+    "Label changed": "The first session the label changed, to what, and after how many sessions.",
+    "Move until it changed": "The sector's move from the back date's close to the close of the session the label "
+                             "changed (or the latest date), signed by the side: positive = went the stance's way.",
+    "Best / worst on the way": "The best and worst signed point along that hold.",
+    "vs Nifty 500, 10 sessions": "The sector's 10-session move minus the Nifty 500's, in percentage points.",
+    "Label now": "The label on the latest date of the window.",
+}
+
+
+def _pct(v) -> str:
+    return f"{v * 100:+.1f}%" if v is not None and np.isfinite(v) else "—"
+
+
+def _bt_cells(r) -> dict:
+    said = sst.STANCE_CHIP.get(r.stance, "—")
+    if r.stance in ("long", "short") and np.isfinite(r.pressure):
+        said += f" · {r.pressure:.0%} {r.press_word}"
+    if r.held10 is None:
+        h10 = "—" if r.stance == "no data" else "not 10 sessions yet"
+    elif r.held10 and np.isfinite(r.flip_n) and r.flip_n <= sst.PRESS_H:
+        h10 = "same on day 10, changed in between"
+    else:
+        h10 = "yes" if r.held10 else "no"
+    if np.isfinite(r.flip_n):
+        ch = (f"{pd.Timestamp(r.flip_date):%d %b} → {sst.STANCE_CHIP.get(r.flip_to, r.flip_to)} "
+              f"after {int(r.flip_n)} session{'s' if r.flip_n != 1 else ''}")
+    else:
+        ch = f"never (still {sst.STANCE_CHIP.get(r.stance, '—')})"
+    mv = _pct(r.hold_sig) if r.stance in ("long", "short") else f"{_pct(r.hold_ret)} · no side"
+    return {"Sector": r.sector, "Said then": said, "Still the same 10 sessions later?": h10, "Label changed": ch,
+            "Move until it changed": mv, "Best / worst on the way": f"{_pct(r.best)} / {_pct(r.worst)}",
+            "vs Nifty 500, 10 sessions": f"{r.rel10 * 100:+.1f} pts" if np.isfinite(r.rel10) else "—",
+            "Label now": sst.STANCE_CHIP.get(r.st_end, "—") if r.st_end else "—"}
+
+
+def _bt_story(rep: pd.DataFrame) -> str:
+    d = rep[rep["stance"].isin(["long", "short"]) & rep["held10"].notna()]
+    if d.empty:
+        return "Too few sessions since then to score the pressure forecast."
+    out = [f"**{int(d['held10'].sum())} of {len(d)}** LONG / SHORT labels were the same 10 sessions later "
+           f"(pressure expected {d['pressure'].mean():.0%})."]
+    hi = d[d["pressure"] >= 0.65]
+    lo = d[d["pressure"] < 0.5]
+    if len(hi):
+        out.append(f"Pressure 65%+: {int(hi['held10'].sum())} of {len(hi)} held.")
+    if len(lo):
+        out.append(f"Under 50%: {int(lo['held10'].sum())} of {len(lo)} held.")
+    w = d[np.isfinite(d["hold_sig"])]
+    if len(w):
+        out.append(f"Moved the stance's way until the label changed: {int((w['hold_sig'] > 0).sum())} of {len(w)}.")
+    return " ".join(out)

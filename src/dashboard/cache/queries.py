@@ -1015,3 +1015,97 @@ def cached_player_history(as_of: date, player: str) -> dict:
     """One participant's last year of positioning."""
     from src.analytics.big_players import get_player_history
     return get_player_history(as_of, player)
+
+
+# ── Sector stance board (Sector Performance page) ─────────────────────────────────────────────
+@st.cache_data(ttl=_TTL)
+def cached_sector_stance_latest() -> date | None:
+    from src.analytics.sector_stance import latest_session
+    return latest_session()
+
+
+@st.cache_resource(max_entries=1, show_spinner="Building every sector and subsector's price from its stocks "
+                   "since 2018 (first view after a new cash file: about 40 seconds)…")
+def cached_sector_stance_panel(latest: date):
+    """(sector panel, stock frame, subsector panel), one per newest cash file, shared (not copied)."""
+    from src.analytics.sector_stance import get_panel
+    return get_panel(latest)
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_sector_stance_board(trade_date: date, latest: date) -> pd.DataFrame:
+    """The stance table on `trade_date`, pressure fitted only on outcomes known by then."""
+    from src.analytics import sector_stance as sst
+    p, s, _ = cached_sector_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame()
+    model, n = sst.pressure_model(p, trade_date)
+    out = sst.board(p, s, trade_date, model)
+    return out.assign(press_n=n) if len(out) else out
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_sub_stance_model(trade_date: date, latest: date):
+    from src.analytics import sector_stance as sst
+    _, _, sp = cached_sector_stance_panel(latest)
+    if sp is None or sp.empty:
+        return None, 0
+    return sst.pressure_model(sp, trade_date, min_n=sst.SUB_MIN_FIT_NAMES)
+
+
+@st.cache_data(ttl=_TTL, max_entries=80)
+def cached_sub_stance_board(trade_date: date, sector: str, latest: date) -> pd.DataFrame:
+    """One sector's subsectors on `trade_date`, same table, their own pressure fit."""
+    from src.analytics import sector_stance as sst
+    _, s, sp = cached_sector_stance_panel(latest)
+    if sp is None or sp.empty:
+        return pd.DataFrame()
+    model, _ = cached_sub_stance_model(trade_date, latest)
+    return sst.board(sp, s, trade_date, model, level="sub", parent=sector, min_n=sst.SUB_MIN_NAMES)
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_sector_stance_replay(d0: date, d1: date, latest: date) -> pd.DataFrame:
+    """What each sector did after the board of `d0`, up to `d1`."""
+    from src.analytics import sector_stance as sst
+    p, _, _ = cached_sector_stance_panel(latest)
+    said = cached_sector_stance_board(d0, latest)
+    if p is None or p.empty or said.empty:
+        return pd.DataFrame()
+    return sst.replay(p, d0, d1, said)
+
+
+@st.cache_data(ttl=_TTL, max_entries=120)
+def cached_stock_stance_board(trade_date: date, sector: str, sub: str, latest: date) -> tuple:
+    """One subsector's stocks on `trade_date`: (board, stocks idle this session). Pressure from the
+    subsector model (measured to carry to single stocks, study section 7)."""
+    from src.analytics import sector_stance as sst
+    p, s, sp = cached_sector_stance_panel(latest)
+    if s is None or s.empty:
+        return pd.DataFrame(), []
+    model, _ = cached_sub_stance_model(trade_date, latest)
+    return sst.stock_board(s, p, trade_date, model, sector, sub)
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_stock_search(trade_date: date, latest: date) -> pd.DataFrame:
+    """Search list for the Sector Performance board: every stock mapped to a sector that printed in
+    the 21 sessions up to `trade_date` -- symbol (index), company, sector, sub, last (its last print)."""
+    from src.analytics import sector_stance as sst
+    from src.data.repository import query_dataframe
+    _, s, _ = cached_sector_stance_panel(latest)
+    if s is None or s.empty:
+        return pd.DataFrame()
+    d = pd.Timestamp(trade_date)
+    i0 = s.loc[s["trade_date"] <= d, "i"].max()
+    w = s[(s["i"] > i0 - sst.MOM_N) & (s["i"] <= i0)]
+    w = w.assign(symbol=w["symbol"].astype(str), sector=w["sector"].astype(str), sub=w["sub"].astype(str))
+    out = w.sort_values("i").groupby("symbol").agg(sector=("sector", "last"), sub=("sub", "last"),
+                                                   last=("trade_date", "max"))
+    try:
+        nm = query_dataframe("SELECT symbol, ANY_VALUE(company_name) company FROM v_sector_master GROUP BY 1", [])
+        out = out.join(nm.set_index("symbol")["company"])
+    except Exception:                                                  # noqa: BLE001 - symbols alone still search
+        out["company"] = ""
+    out["company"] = out["company"].fillna("").astype(str).str.strip()
+    return out.sort_index()

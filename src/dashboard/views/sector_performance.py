@@ -476,6 +476,20 @@ def _segment_section(selected_date: date) -> None:
 
 # ── Main render ───────────────────────────────────────────────────────────────
 def render(selected_date: date, min_turnover: float) -> None:
+    """Top: the sector stance table (the Commodity Market board's layout, one row per sector).
+    The previous page sits behind a toggle: collapsed content would still run all its queries."""
+    from src.dashboard.views.sector_stance_board import render_board
+    st.subheader("Sector Performance")
+    render_board(selected_date)
+    st.divider()
+    if st.toggle("Show the previous page — multi-period summary, 1–2 week outlook, master table",
+                 value=False, key="sp_show_legacy",
+                 help="The page as it was before the stance table. Its 1–2 week outlook score was measured "
+                      "to add nothing over ranking sectors by their 2-week price change."):
+        _legacy_render(selected_date, min_turnover)
+
+
+def _legacy_render(selected_date: date, min_turnover: float) -> None:
     st.subheader("Sector Performance — Multi-Period Summary")
     st.caption(
         f"Cumulative price change & turnover-weighted delivery — as of "

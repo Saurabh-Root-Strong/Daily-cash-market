@@ -1,0 +1,11 @@
+# Subsector board: two vocabularies meet inside one sector -- the hand-assigned business segment
+# (config/stock_segments.csv) and NSE's basic industry for stocks without a segment. Where both name
+# the SAME business, the NSE-industry stocks join the segment so the board shows one row, not two.
+# Only clear same-business pairs; anything doubtful stays its own row.
+sector,from_sub,to_sub,why
+Automobile,Castings & Forgings,"Forgings, Castings & Precision Machining","BALUFORGE, HAPPYFORGE: auto forgings, same as BHARATFORG / RKFORGE"
+Infrastructure,"Road AssetsToll, Annuity, Hybrid-Annuity",Road Concessions & Toll Assets,"BFUTILITIE toll roads, same as IRB"
+Infrastructure,Water Supply & Management,"Water, Irrigation, Hydro & Sanitation","WABAG, EIEL, IONEXCHANG water projects"
+Infrastructure,Heavy Electrical Equipment,Power T&D and Energy EPC,"SKIPPER, TRANSRAILL, BAJEL: transmission towers and lines"
+Pharma & Healthcare,Pharmacy Retail,Pharma Retail & Distribution,"MEDPLUS, ENTERO beside ZOTA"
+Chemicals,Diversified,Diversified Chemicals,DCMSHRIRAM
