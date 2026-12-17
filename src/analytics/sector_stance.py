@@ -742,6 +742,28 @@ def _with_prices(b: pd.DataFrame) -> pd.DataFrame:
     return b
 
 
+def stock_board_then(stocks: pd.DataFrame, sector_panel: pd.DataFrame, d0, d1, model, sector: str,
+                     sub: str) -> tuple:
+    """Back date: one subsector's stocks as the board read them on `d0` (only data up to d0, prices
+    of d0) joined with what each did up to `d1` -- replay columns (held10, flip_n, flip_date,
+    flip_to, hold_sig / hold_ret, st_end, after) and the close on d1 against d0's close on d1's
+    share basis (`px_end`, `px_d0`, `move_end`). Nothing after d0 feeds the d0 reading."""
+    b, idle = stock_board(stocks, sector_panel, d0, model, sector, sub)
+    if b.empty:
+        return b, idle
+    k = build_stock_panel(stocks, sector_panel, sector, sub)
+    rp = replay(k, b["trade_date"].iloc[0], d1, b)
+    rp = rp.drop(columns=[c for c in ("stance", "pressure", "press_word", "rstance") if c in rp])
+    b = b.merge(rp, on="sector", how="left")
+    end = pd.Timestamp(_day(d1))
+    try:
+        pr = stance_prices(b.assign(flip=b["trade_date"], trade_date=end))
+        b["px_end"], b["px_d0"] = pr["px_now"].to_numpy(), pr["px_flip"].to_numpy()
+    except Exception:                                                  # noqa: BLE001 - page still draws
+        b["px_end"], b["px_d0"] = np.nan, np.nan
+    b["move_end"] = b["px_end"] / b["px_d0"] - 1.0
+    return b, idle
+
 def _leaders(stocks: pd.DataFrame, d0, level: str = "sector", parent: Optional[str] = None) -> dict:
     """Per group, the stock that added most to its 21-session move and the one that took most
     away, in percentage points of the group's move (sum of weight x return, session by session),

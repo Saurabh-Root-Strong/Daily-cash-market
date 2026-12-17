@@ -1,0 +1,264 @@
+"""
+Index Performance — the futures stance table for an index and for the buckets it is made of.
+
+Nifty 50 = Top 10 + Next 10 + Rest 30 (NSE's own Top 10 / Top 20 Equal Weight membership, dated:
+index_largecap.index_meta). Stock futures are monthly, so each bucket is read on its NEAR and its
+NEXT month.
+
+A BUCKET'S STANCE is the futures board's rule (futures_stance: 21-session move, z against its own
+trailing year, ±0.25σ dead band) run on one synthetic series: the bucket's equal-weight average of its
+members' own month returns. Equal weight because only the top 10 weights are published (index weights
+are NOT recoverable from the tape, index_largecap); the members' own stances are shown beside it as a
+count, so a bucket LONG carried by three names is visible as such.
+
+Each month return is a contract's own close over close (futures_stance chains near/next per contract,
+so a roll is never a move). Before a stock had futures the panel has no month row: the bucket averages
+the members that do, and needs QUORUM of them that day.
+
+The basket is the one in force on the board's date, applied to the whole trailing window (an as-of
+basket: what a reader on that date would have averaged). index_meta is dated from Mar 2026 only: an
+earlier date reads later membership (the page warns).
+
+Pressure is the stock board's model (fit on all-months rows whose outcome was known by the date),
+scored on the bucket's own features; validated on these series in scripts/study_index_stance.py.
+"""
+from __future__ import annotations
+
+from datetime import date
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from src.analytics import futures_stance as fs
+from src.analytics import index_largecap as il
+from src.analytics import options_board as ob
+
+SLOTS = ("near", "next")
+QUORUM = 0.6            # share of a bucket's members that must have a month return that day
+OI_VOTE = 0.3           # net share of members whose OI word is long / short build-up before the bucket gets one
+
+ALL = "All 50"          # every member, equal weight (the index itself is cap-weighted: its row is above)
+# index_meta's base list is NSE's Mar-2026 selection (dated versions from 30 Sep 2026). Before this
+# date the basket is a LATER one applied backwards: the page says so.
+BASE_FROM = date(2026, 3, 31)
+
+# scripts/study_index_stance.py, 17 Dec 2026, Jan 2023 - Dec 2026, walk-forward (model refit each
+# January on the stock/index books known before it, scored on the bucket series):
+#   AUC 0.687 on 4,630 bucket readings (base survival 0.61) -- the same as single books (0.688).
+#   Top 10 0.71 / Next 10 0.71 / Rest 30 0.64 (the 30-name average is smoothest: least to read).
+#   Bands predicted -> realised: near the flip .39->.39, fading .58->.60, holding .72->.69, firm .87->.83.
+#   Labels change ~44 times a year, like a single book. near and next month carry the SAME label on
+#   97.9% of days (a calendar spread barely moves a 21-session z): the next column is a check, not news.
+#   Top 10 near vs the Nifty future: same label 80.9%, opposite 0.6%; Next 10 69.4% / 3.0%; Rest 30
+#   70.1% / 3.9%. The trend rule itself is not re-tested here: on NSE futures it earned nothing
+#   (futures_stance.VERDICT), so a bucket's stance is description.
+STUDY = {"auc": 0.687, "rows": 4630, "base": 0.611,
+         "auc_bucket": {"Top 10": 0.71, "Next 10": 0.71, "Rest 30": 0.64},
+         "bands": {"near the flip": (0.39, 0.39), "fading": (0.58, 0.60), "holding": (0.72, 0.69),
+                   "firm": (0.87, 0.83)},
+         "near_eq_next": 0.979, "top10_vs_nifty": (0.809, 0.006)}
+
+
+# EARLY SIGNS OF A TURN -- scripts/study_index_early_turn.py (+ _robust), 17 Dec 2026. Index futures
+# (Nifty, Bank, Fin, Midcap Select), 2022-26, 3,185 index-days in a LONG/SHORT stance, 372 runs.
+#  * "Will the label change?" -- PRESSURE IS THE EARLY WARNING. Walk-forward AUC 0.70 pooled; adding
+#    any bucket sign (Rest off-side, Top off-side, equal-weight off-side, members' breadth, its 5-day
+#    fall, next month off) does NOT raise it (0.695-0.704 vs 0.706; Nifty alone every sign lowers it).
+#  * "To FLAT or to the OTHER side?" -- a bucket off the index's side adds a little: the opposite side
+#    appeared within 10 sessions +12 pts (Rest off, t +2.35) / +16 pts (equal-weight off, t +2.64),
+#    pressure controlled, SE clustered by calendar month; both halves positive but 2025-26 weaker
+#    (+0.06 / +0.12); Nifty alone t +1.3 / +1.6; 18 tests, so family-wise NOT confirmed.
+#  * PRICE: nothing. Next-10-session move with any sign on: t -1.0..+0.1. After the label actually
+#    left LONG/SHORT for FLAT (331 exits), the next 10 sessions went -0.31% against the old side,
+#    t -1.58. A turn to FLAT is not a sell signal.
+#  * After LONG -> FLAT: back to LONG 49 in 100, on to SHORT 42 in 100; straight LONG -> SHORT 9 in 100.
+#  * Same-width lead check: equal-weight off-side in the 5 sessions before caught 67% of next-day exits
+#    but was also on before 29% of calm days (exit next day 38% when on vs 21% base) -- the same
+#    information pressure already carries.
+EARLY_STUDY = {
+    # (label changed 10 sessions later, opposite side within 10) by pressure band; Nifty / 4 indices
+    "NIFTY": {"near the flip": (0.58, 0.43), "fading": (0.39, 0.21), "holding": (0.32, 0.14), "firm": (0.15, 0.15)},
+    "pooled": {"near the flip": (0.66, 0.50), "fading": (0.48, 0.34), "holding": (0.33, 0.25), "firm": (0.17, 0.15)},
+    "opp_add": (0.12, 0.16), "flat_then": {"back": 0.49, "other": 0.42, "direct": 0.09},
+    "after_exit_10": (-0.31, -1.58),
+}
+
+
+def basket(day, fno_symbol: str = "NIFTY") -> dict:
+    """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member."""
+    m = il.index_meta(fno_symbol, pd.Timestamp(day).date())
+    if not m:
+        return {}
+    m = dict(m)
+    b = {k: tuple(v) for k, v in m["buckets"].items()}
+    b[ALL if fno_symbol == "NIFTY" else f"All {sum(len(v) for v in b.values())}"] = \
+        tuple(dict.fromkeys(s for v in b.values() for s in v))
+    m["buckets"] = b
+    return m
+
+
+def members(day, bucket: str, fno_symbol: str = "NIFTY") -> tuple:
+    return tuple(basket(day, fno_symbol).get("buckets", {}).get(bucket, ()))
+
+
+def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "bucket") -> pd.DataFrame:
+    """The bucket's synthetic month series and its stance, every session on record.
+
+    Columns: trade_date, ret1 (equal-weight mean of members' month returns), n (members with one),
+    oi_dir (net OI word of the members, ±1 or 0), mom, z, stance, plus symbol/slot for fs helpers."""
+    p = panel[(panel["slot"] == slot) & panel["symbol"].isin(members)]
+    if p.empty:
+        return pd.DataFrame()
+    r = p["ret1"].astype("float64")
+    g = pd.DataFrame({"trade_date": p["trade_date"].to_numpy(), "ret1": r.to_numpy(),
+                      "has": r.notna().to_numpy(),
+                      "od": p["oi_dir"].astype("float64").fillna(0).to_numpy(),
+                      "turn": p["turn"].astype("float64").to_numpy()})
+    a = g.groupby("trade_date").agg(ret1=("ret1", "mean"), n=("has", "sum"), od=("od", "sum"),
+                                    rows=("od", "size"), turn=("turn", "sum")).reset_index()
+    need = max(2, int(np.ceil(QUORUM * len(members))))
+    a.loc[a["n"] < need, "ret1"] = np.nan
+    a["oi_dir"] = np.where(a["od"] >= OI_VOTE * a["rows"], 1, np.where(a["od"] <= -OI_VOTE * a["rows"], -1, 0))
+    a = a.sort_values("trade_date").reset_index(drop=True)
+    a["mom"] = a["ret1"].rolling(fs.MOM_N, min_periods=fs.MOM_MIN).sum()
+    a["stale"] = (a["trade_date"] - a["trade_date"].shift(fs.MOM_N - 1)).dt.days > fs.STALE_DAYS
+    m = a["mom"].rolling(fs.Z_WIN, min_periods=fs.Z_MIN).mean()
+    sd = a["mom"].rolling(fs.Z_WIN, min_periods=fs.Z_MIN).std()
+    a["z"] = (a["mom"] - m) / sd.replace(0, np.nan)
+    a["stance"] = np.where(a["z"].isna() | a["stale"], "no data",
+                           np.where(a["z"].abs() < fs.DEAD, "flat", np.where(a["z"] > 0, "long", "short")))
+    a["symbol"], a["slot"] = name, slot
+    return a.drop(columns=["od", "rows"])
+
+
+def _press(s: pd.DataFrame, model) -> float:
+    """Pressure for the last row of a bucket series, with the stock board's model."""
+    if model is None or s.empty or s["stance"].iloc[-1] not in ("long", "short"):
+        return np.nan
+    f = fs.pressure_frame(s.tail(fs.PRESS_H + 1)).iloc[-1]
+    x = np.array([1.0, f["lhead"], f["slope"], f["oi_back"]])
+    if not np.all(np.isfinite(x)):
+        return np.nan
+    return float(1.0 / (1.0 + np.exp(-np.clip(x @ model, -30, 30))))
+
+
+def _member_slot(panel: pd.DataFrame, members: tuple, slot: str, day) -> pd.DataFrame:
+    """Each member's month row on `day` (expiry, sessions left, stance)."""
+    d = panel[(panel["trade_date"] == pd.Timestamp(day)) & (panel["slot"] == slot) & panel["symbol"].isin(members)]
+    return d.assign(symbol=d["symbol"].astype(object), stance=d["stance"].astype(object))
+
+
+def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY") -> pd.DataFrame:
+    """One row per bucket x month (near, next) on `day`."""
+    day = pd.Timestamp(ob._day(day))
+    meta = basket(day, fno_symbol)
+    rows = []
+    for bname, mem in (meta.get("buckets") or {}).items():
+        mem = tuple(mem)
+        for slot in SLOTS:
+            s = bucket_series(panel, mem, slot, bname)
+            s = s[s["trade_date"] <= day] if len(s) else s
+            if s.empty or s["trade_date"].iloc[-1] != day:
+                continue
+            ten = fs._tenure(s)
+            pr = _press(s, model)
+            today = _member_slot(panel, mem, slot, day)
+            cnt = today["stance"].value_counts()
+            exp = today["expiry"].mode()
+            left = today.loc[today["expiry"] == exp.iloc[0], "left"] if len(exp) else pd.Series(dtype=float)
+            turn = (panel[(panel["slot"] == slot) & panel["symbol"].isin(mem) & (panel["trade_date"] <= day)]
+                    .groupby("trade_date")["turn"].sum().tail(fs.MOM_N))
+            last = s.iloc[-1]
+            rows.append({
+                "bucket": bname, "slot": slot, "members": len(mem), "n_today": int(last["n"]),
+                "expiry": exp.iloc[0] if len(exp) else pd.NaT,
+                "left": int(left.iloc[0]) if len(left) else -1,
+                "turn_cr": float(turn.median()) if len(turn) else np.nan,
+                "stance": last["stance"], "z": float(last["z"]) if pd.notna(last["z"]) else np.nan,
+                "mom": float(last["mom"]) if pd.notna(last["mom"]) else np.nan,
+                **ten, "pressure": pr, "press_word": fs.press_word(pr),
+                "n_long": int(cnt.get("long", 0)), "n_short": int(cnt.get("short", 0)),
+                "n_flat": int(cnt.get("flat", 0)), "n_none": int(len(mem) - cnt.get("long", 0)
+                                                               - cnt.get("short", 0) - cnt.get("flat", 0)),
+                "effective": meta.get("effective"), "source": meta.get("source"),
+            })
+    return pd.DataFrame(rows)
+
+
+def member_board(panel: pd.DataFrame, day, model, members: tuple) -> pd.DataFrame:
+    """One row per member stock: its near and next month as the futures board reads them."""
+    day = pd.Timestamp(ob._day(day))
+    sub = panel[panel["symbol"].isin(members) & (panel["trade_date"] <= day)]
+    out = []
+    for sym in members:
+        b = fs.board(sub, sym, day, model)
+        if b.empty:
+            out.append({"symbol": sym})
+            continue
+        r = {"symbol": sym}
+        for slot in ("all",) + SLOTS:
+            x = b[b["slot"] == slot]
+            if x.empty:
+                continue
+            x = x.iloc[0]
+            for c in ("expiry", "left", "turn_cr", "stance", "sessions", "flip", "censored", "pressure",
+                      "press_word", "since", "worked", "px", "oi_label", "cash_n"):
+                r[f"{slot}_{c}"] = x[c]
+        out.append(r)
+    return pd.DataFrame(out)
+
+
+def member_board_then(panel: pd.DataFrame, d0, d1, model, mem: tuple) -> pd.DataFrame:
+    """member_board on d0, with each stock's near / next month replayed up to d1 (fs.replay: the row
+    follows its slot through a roll, close over close, never across two contracts)."""
+    t = member_board(panel, d0, model, mem)
+    if t.empty:
+        return t
+    d0t = pd.Timestamp(ob._day(d0))
+    sub = panel[panel["symbol"].isin(mem)]
+    extra = []
+    for sym in t["symbol"]:
+        said = fs.board(sub[sub["trade_date"] <= d0t], sym, d0t, model)
+        r = {"symbol": sym}
+        if not said.empty:
+            rep = fs.replay(sub, sym, d0t, d1, said[said["slot"].isin(SLOTS)])
+            for x in rep.itertuples():
+                r.update({f"{x.slot}_held10": x.held10, f"{x.slot}_flip_n": x.flip_n,
+                          f"{x.slot}_flip_date": x.flip_date, f"{x.slot}_flip_to": x.flip_to,
+                          f"{x.slot}_hold_sig": x.hold_sig, f"{x.slot}_hold_ret": x.hold_ret,
+                          f"{x.slot}_r_end": x.r_end, f"{x.slot}_st_end": x.st_end,
+                          f"{x.slot}_after": x.after})
+        extra.append(r)
+    return t.merge(pd.DataFrame(extra), on="symbol", how="left")
+
+
+def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: str = "NIFTY") -> pd.DataFrame:
+    """What each bucket row of the board on d0 did after it, up to d1 (same basket as d0)."""
+    d0, d1 = pd.Timestamp(ob._day(d0)), pd.Timestamp(ob._day(d1))
+    meta = basket(d0, fno_symbol)
+    out = []
+    for r in said.itertuples():
+        mem = tuple(meta["buckets"][r.bucket])
+        s = bucket_series(panel, mem, r.slot, r.bucket)
+        g = s[(s["trade_date"] > d0) & (s["trade_date"] <= d1)]
+        lab = g["stance"].to_numpy()
+        ret = np.nan_to_num(g["ret1"].to_numpy(dtype="float64"))
+        path = np.cumprod(1.0 + ret) - 1.0 if len(ret) else np.array([])
+        n = len(g)
+        ch = np.flatnonzero(lab != r.stance) if r.stance != "no data" else np.array([], dtype=int)
+        k = int(ch[0]) if len(ch) else None
+        d = {"long": 1.0, "short": -1.0}.get(r.stance, np.nan)
+        end = (k + 1) if k is not None else n
+        out.append({
+            "bucket": r.bucket, "slot": r.slot, "after": n,
+            "held10": None if r.stance == "no data" or n < fs.PRESS_H else bool(lab[fs.PRESS_H - 1] == r.stance),
+            "date10": g["trade_date"].iloc[fs.PRESS_H - 1] if n >= fs.PRESS_H else pd.NaT,
+            "flip_n": (k + 1) if k is not None else np.nan,
+            "flip_date": g["trade_date"].iloc[k] if k is not None else pd.NaT,
+            "flip_to": lab[k] if k is not None else None,
+            "hold_ret": float(path[end - 1]) if end else np.nan,
+            "hold_sig": float(path[end - 1] * d) if end and np.isfinite(d) else np.nan,
+            "st_end": lab[-1] if n else None, "r_end": float(path[-1]) if n else np.nan,
+        })
+    return pd.DataFrame(out)

@@ -288,6 +288,7 @@ def main() -> None:
         page = st.radio(
             "Page",
             options=[
+                "📊 Index Performance",
                 "Sector Performance",
                 "🔄 Sector Rotation",
                 "🎯 Big Players (F&O)",
@@ -349,7 +350,10 @@ def main() -> None:
 
     from src.dashboard.views import sector_performance
 
-    if page == "Sector Performance":
+    if page == "📊 Index Performance":
+        from src.dashboard.views import index_performance
+        index_performance.render(selected_date)
+    elif page == "Sector Performance":
         sector_performance.render(selected_date, float(min_turnover))
     elif page == "🔄 Sector Rotation":
         from src.dashboard.views import sector_rotation

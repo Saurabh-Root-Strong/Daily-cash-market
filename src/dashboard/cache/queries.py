@@ -1109,3 +1109,72 @@ def cached_stock_search(trade_date: date, latest: date) -> pd.DataFrame:
         out["company"] = ""
     out["company"] = out["company"].fillna("").astype(str).str.strip()
     return out.sort_index()
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_sub_stance_replay(d0: date, d1: date, sector: str, latest: date) -> pd.DataFrame:
+    """Back date: what each subsector of `sector`, as the board read it on d0, did up to d1."""
+    from src.analytics import sector_stance as sst
+    _, _, sp = cached_sector_stance_panel(latest)
+    said = cached_sub_stance_board(d0, sector, latest)
+    if sp is None or sp.empty or said is None or said.empty:
+        return pd.DataFrame()
+    return sst.replay(sp, said["trade_date"].iloc[0], d1, said)
+
+
+@st.cache_data(ttl=_TTL, max_entries=80)
+def cached_stock_stance_then(d0: date, d1: date, sector: str, sub: str, latest: date) -> tuple:
+    """Back date: one subsector's stocks as read on d0, with what each did up to d1."""
+    from src.analytics import sector_stance as sst
+    p, s, _ = cached_sector_stance_panel(latest)
+    if s is None or s.empty:
+        return pd.DataFrame(), []
+    model, _ = cached_sub_stance_model(d0, latest)
+    return sst.stock_board_then(s, p, d0, d1, model, sector, sub)
+
+
+# ── Index Performance: the index's buckets on the futures stance rule ─────────────────────
+@st.cache_data(ttl=_TTL, max_entries=30)
+def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY") -> pd.DataFrame:
+    """One row per bucket x month (near, next) on `trade_date`, plus the equal-weight 'All' basket."""
+    from src.analytics import index_stance as xs
+    p = cached_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame()
+    model, _ = cached_stance_model(trade_date, latest)
+    return xs.bucket_board(p, trade_date, model, symbol)
+
+
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_index_members(trade_date: date, latest: date, bucket: str, symbol: str = "NIFTY") -> pd.DataFrame:
+    """The bucket's member stocks, near and next month each, as the futures board reads them."""
+    from src.analytics import index_stance as xs
+    p = cached_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame()
+    model, _ = cached_stance_model(trade_date, latest)
+    mem = xs.members(trade_date, bucket, symbol)
+    return xs.member_board(p, trade_date, model, mem) if mem else pd.DataFrame()
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_index_buckets_then(d0: date, d1: date, latest: date, symbol: str = "NIFTY") -> pd.DataFrame:
+    """The bucket board on a back date, with what each row did up to d1 (same basket as d0)."""
+    from src.analytics import index_stance as xs
+    said = cached_index_buckets(d0, latest, symbol)
+    if said is None or said.empty:
+        return pd.DataFrame()
+    rep = xs.bucket_replay(cached_stance_panel(latest), said, d0, d1, symbol)
+    return said.merge(rep, on=["bucket", "slot"], how="left")
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_index_members_then(d0: date, d1: date, latest: date, bucket: str, symbol: str = "NIFTY") -> pd.DataFrame:
+    """Member stocks on a back date, with each month's 10-session check and move up to d1."""
+    from src.analytics import index_stance as xs
+    p = cached_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame()
+    model, _ = cached_stance_model(d0, latest)
+    mem = xs.members(d0, bucket, symbol)
+    return xs.member_board_then(p, d0, d1, model, mem) if mem else pd.DataFrame()

@@ -21,6 +21,8 @@ from src.dashboard.cache.queries import (
     cached_sector_stance_panel,
     cached_sector_stance_replay,
     cached_stock_search,
+    cached_stock_stance_then,
+    cached_sub_stance_replay,
     cached_stock_stance_board,
     cached_sub_stance_board,
 )
@@ -278,7 +280,8 @@ _W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, "Stance
       "Today": 70, "Delivery %": 85}
 
 
-def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_name: str | None = None):
+def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_name: str | None = None,
+           then: date | None = None):
     """The table; with `key`, rows are clickable (single row) and the selection event is returned.
     `open_name` = the sector whose subsectors are open: marked ▾ and highlighted, the others ▸."""
     if level == "stock":
@@ -290,11 +293,31 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
     if key and level in ("sector", "sub"):
         rows[col] = [("▾ " if i == open_name else "▸ ") + v for i, v in zip(ids, rows[col])]
     opened = [v for i, v in zip(ids, rows[col]) if open_name is not None and i == open_name]
-    helps = {"sub": _SUB_HELP, "stock": _STK_HELP}.get(level, _HELP)
+    helps = dict({"sub": _SUB_HELP, "stock": _STK_HELP}.get(level, _HELP))
+    if "_next" in t:                         # back date: what each row did afterwards
+        nx = pd.DataFrame(list(t["_next"]))
+        rows = pd.concat([rows.reset_index(drop=True), nx.reset_index(drop=True)], axis=1)
+        helps.update(_next_help(list(nx.columns)))
+    if then is not None and "Price now" in rows:
+        rows = rows.rename(columns={"Price now": f"Price on {then:%d %b}"})
+        helps[f"Price on {then:%d %b}"] = "The stock's close on the back date, as printed that day."
+        helps.pop("Price now", None)
+    if "_next" in t:                         # back date: the outcome sits beside what was said, no scrolling
+        first = [c for c in rows.columns[:1]] + [c for c in rows.columns if c.startswith("Price on") and
+                                                 c not in nx.columns] + ["Trend stance", "Pressure behind it"]
+        first += [c for c in nx.columns if c not in first]
+        rows = rows[first + [c for c in rows.columns if c not in first]]
     kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
+    if key and open_name is not None and level in ("sector", "sub"):
+        hit = [i for i, x in enumerate(ids) if x == open_name]
+        if hit:                               # the open row keeps its tick in the new layout
+            kw["selection_default"] = {"selection": {"rows": [hit[0]]}}
     sty = _style(rows, {"sub": "vs sector", "stock": "vs peers"}.get(level, "vs market"))
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v in opened else "", subset=[col])
+    if _H10 in rows:
+        sty = sty.map(lambda v: _H10_TINT.get("mixed" if str(v).startswith("same on day") else str(v), ""),
+                      subset=[_H10])
     return st.dataframe(sty, hide_index=True,
                         width="stretch", height=38 + 35 * len(rows),
                         column_config={c: st.column_config.TextColumn(c, help=h, width=_W.get(c) if key or level == "stock" else None)
@@ -326,8 +349,16 @@ def _resolve(names: list, day: date, state: str, prefix: str, ctx: str | None = 
     k = names.index(cur) + 1 if cur else 0
     for key, off in _keys(prefix, day, cur):
         stt = st.session_state.get(key)
-        rows = list(((stt or {}).get("selection") or {}).get("rows") or []) if stt is not None else []
-        if not rows:
+        if stt is None:                       # not drawn yet in this layout
+            continue
+        rows = list(((stt.get("selection") or {}).get("rows")) or [])
+        if cur is not None and off == 0:      # the top piece carries the open row's tick (selection_default)
+            if not rows:                      # tick removed -> close
+                cur = None
+                break
+            if rows[0] == k - 1:              # still ticked: nothing new
+                continue
+        elif not rows:
             continue
         i = rows[0] + (k if off is None else off)
         if i < len(names):
@@ -341,21 +372,28 @@ def _close(state: str, ctx: str | None) -> None:
     st.session_state[state] = (ctx, None)
 
 
-def _split(t: pd.DataFrame, ids: pd.Series, pick: str | None, prefix: str, day: date, level: str, under) -> None:
+def _split(t: pd.DataFrame, ids: pd.Series, pick: str | None, prefix: str, day: date, level: str, under,
+           then: date | None = None) -> None:
     """The table, cut under the open row with `under()` drawn in the gap; the rest below it."""
     if pick is None:
-        _table(t, level, key=_keys(prefix, day, None)[0][0])
+        _table(t, level, key=_keys(prefix, day, None)[0][0], then=then)
         return
     k = int(np.flatnonzero(ids.astype(str).to_numpy() == pick)[0]) + 1
     (top, _), (bot, _) = _keys(prefix, day, pick)
-    _table(t.iloc[:k], level, key=top, open_name=pick)
+    _table(t.iloc[:k], level, key=top, open_name=pick, then=then)
     under(t.iloc[k - 1])
     if k < len(t):
-        _table(t.iloc[k:], level, key=bot)
+        _table(t.iloc[k:], level, key=bot, then=then)
 
 
-def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None) -> None:
-    sb, idle = cached_stock_stance_board(day, sector, sub, latest)
+def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None,
+            end: date | None = None) -> None:
+    if mode == "bt":
+        sb, idle = cached_stock_stance_then(day, end, sector, sub, latest)
+        if sb is not None and len(sb):
+            sb = sb.assign(_next=[_next_cells(r, end, stock=True) for r in sb.itertuples()])
+    else:
+        sb, idle = cached_stock_stance_board(day, sector, sub, latest)
     with st.container(border=True):
         chip = sst.STANCE_CHIP.get(row["stance"], "—")
         with st.container(horizontal=True, vertical_alignment="center"):
@@ -363,7 +401,7 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
                         + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
                         width="stretch")
             st.button("Close", icon=":material/close:", key=f"{mode}_close_sub_{sector}_{sub}", on_click=_close,
-                      args=(_SUB, sector), width="content",
+                      args=(_BT_SUB if mode == "bt" else _SUB, sector), width="content",
                       help="Fold the stocks away (or click the subsector's row again).")
         if sb is None or sb.empty:
             st.caption("No stock of this subsector printed on this session.")
@@ -382,7 +420,7 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
         if idle:
             bits.append("no trade this session: " + ", ".join(idle))
         st.caption(" · ".join(bits))
-        _table(sb, "stock", open_name=hl)
+        _table(sb, "stock", open_name=hl, then=day if mode == "bt" else None)
         st.caption(
             f"**A record of each stock, not a call.** Pressure carries down to single stocks (AUC {_K['auc']:.2f}, "
             "unseen years): it says how long a label lasts. **Direction does not — it reverses:** inside a "
@@ -393,7 +431,8 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
             "94% of turnover mapped, still show it. A LONG here is not a buy.")
 
 
-def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None) -> None:
+def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl: str | None = None,
+                end: date | None = None) -> None:
     """The sector's subsector box. mode 'sp' = under the main table's row; 'sq' = inside the stock
     search result (own widget keys, its Close clears the search, `hl` = the stock to highlight)."""
     sb = cached_sub_stance_board(day, sector, latest)
@@ -403,7 +442,10 @@ def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl:
             st.markdown(f"**{sector} — subsectors** · sector {chip}"
                         + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
                         width="stretch")
-            if mode == "sq":
+            if mode == "bt":
+                st.button("Close", icon=":material/close:", key=f"bt_close_{sector}", on_click=_close,
+                          args=(_BT_SEL, None), width="content", help="Fold the subsectors away.")
+            elif mode == "sq":
                 st.button("Close", icon=":material/close:", key=f"sq_close_{sector}", on_click=_clear_find,
                           width="content", help="Clear the stock search.")
             else:
@@ -424,10 +466,15 @@ def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl:
             bits.append(f"dragging it: **{lag['name'].iloc[0]}** ({lag['rmom'].iloc[0] * 100:+.1f} pts)")
         st.caption(" · ".join(bits) + (" (leader and dragger picked among baskets of 3+ stocks)"
                                          if len(lead) or len(lag) else "") + " · :blue[**click a row to open its stocks**]")
+        if mode == "bt":
+            rp = cached_sub_stance_replay(day, end, sector, latest)
+            m = {r.sector: r for r in rp.itertuples()} if rp is not None and len(rp) else {}
+            sb = sb.assign(_next=[_next_cells(m[k_], end) if k_ in m else {} for k_ in sb["sector"]])
         names = list(sb["name"].astype(str))
-        pick = _resolve(names, day, _SUB, f"{mode}_sub_{sector}", ctx=sector)
+        state = _BT_SUB if mode == "bt" else _SUB
+        pick = _resolve(names, day, state, f"{mode}_sub_{sector}", ctx=sector)
         _split(sb, sb["name"], pick, f"{mode}_sub_{sector}", day, "sub",
-               lambda r: _stocks(sector, pick, r, day, latest, mode, hl))
+               lambda r: _stocks(sector, pick, r, day, latest, mode, hl, end))
         single = int((sb["n_med"] < 1.5).sum())
         st.caption(
             f"**A record of the sector's business lines, not a forecast.** {len(sb)} subsectors"
@@ -558,6 +605,61 @@ def render_board(selected_date: date) -> None:
 
 # ── back date: the table on a past session, and what happened after it ───────────────────────
 _BT_KEY = "sp_bt_day"
+_BT_SEL = "sp_bt_open_sector"     # back-date box: its own open sector / subsector, never the live table's
+_BT_SUB = "sp_bt_open_sub"
+_H10 = "Same 10 sessions later?"
+_H10_TINT = {"yes": "background-color: rgba(38,166,91,0.30)", "no": "background-color: rgba(229,57,53,0.30)",
+             "mixed": "background-color: rgba(255,193,7,0.25)"}
+
+
+def _next_cells(r, end: date, stock: bool = False) -> dict:
+    """Back date: what a subsector / stock row did after the back date, up to `end`."""
+    h10 = ("—" if r.stance == "no data" else "not 10 sessions yet") if r.held10 is None or pd.isna(r.held10) else \
+        "same on day 10, changed in between" if (r.held10 and np.isfinite(r.flip_n) and r.flip_n <= sst.PRESS_H) else \
+        ("yes" if r.held10 else "no")
+    if np.isfinite(r.flip_n):
+        ch = (f"{pd.Timestamp(r.flip_date):%d %b} → {sst.STANCE_CHIP.get(r.flip_to, r.flip_to)} "
+              f"after {int(r.flip_n)} session{'s' if r.flip_n != 1 else ''}")
+    else:
+        ch = "—" if r.stance == "no data" else f"never (still {sst.STANCE_CHIP.get(r.stance, '—')})"
+    mv = _pct(r.hold_sig) if r.stance in ("long", "short") else (f"{_pct(r.hold_ret)} · no side"
+                                                                 if r.stance == "flat" else "—")
+    out = {_H10: h10, "Label changed": ch, "Move until it changed": mv,
+           f"Label on {end:%d %b}": sst.STANCE_CHIP.get(r.st_end, "—") if isinstance(r.st_end, str) else "—"}
+    if stock:
+        pe, p0, pr = r.px_end, r.px_d0, r.px_now
+        out[f"Price on {end:%d %b}"] = f"₹{pe:,.2f}" if np.isfinite(pe) else "—"
+        if np.isfinite(r.move_end):
+            d = {"long": 1, "short": -1}.get(r.stance, 0)
+            mvs = f"{r.move_end * 100:+.1f}%"
+            if d:
+                mvs += " · went its way" if d * r.move_end > 5e-4 else " · went against" if d * r.move_end < -5e-4 else ""
+            if np.isfinite(pr) and pr > 0 and abs(p0 / pr - 1) > 0.005:
+                mvs += " (adj.)"
+            out["Move since then"] = mvs
+        else:
+            out["Move since then"] = "—"
+    return out
+
+
+def _next_help(cols: list) -> dict:
+    h = {_H10: "What Pressure forecast on the back date: is the label the same 10 sessions on? Green = yes, red = "
+               "no, yellow = same on day 10 but changed and came back in between.",
+         "Label changed": "The first session after the back date the label changed, to what, after how many sessions.",
+         "Move until it changed": "From the back date's close to the close of the session the label changed (or "
+                                  "the latest date), signed by the side: positive = went the stance's way.",
+         "Move since then": "Close on the latest date over the close on the back date, minus 1 -- unsigned. 'went "
+                            "its way' = the direction the stance said. '(adj.)' = a split / bonus / demerger in "
+                            "between, the back-date price put on today's share basis."}
+    out = {}
+    for c in cols:
+        if c in h:
+            out[c] = h[c]
+        elif c.startswith("Label on"):
+            out[c] = "The label on the latest date of the window."
+        elif c.startswith("Price on"):
+            out[c] = "The stock's close on the latest date of the window."
+    return out
 _BT_FIRST = date(2018, 8, 1)
 
 
@@ -585,8 +687,11 @@ def _backtest(day: date, latest: date, c1, c2) -> None:
         st.markdown(f"#### Back date · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")
         if d0.date() != pick:
             st.caption(f"You picked {pick:%a %d %b}: no session that day, so the one before.")
-        st.markdown("**1 · What the table said then**")
-        _table(said)
+        st.markdown("**1 · What the table said then** · :blue[**click a row to open its subsectors and stocks "
+                    f"as they read on {d0:%d %b}, with what each did up to {day:%d %b}**]")
+        bpick = _resolve(list(said["sector"].astype(str)), d0.date(), _BT_SEL, "bt_tbl")
+        _split(said, said["sector"], bpick, "bt_tbl", d0.date(), "sector",
+               lambda r: _subsectors(bpick, r, d0.date(), latest, mode="bt", end=day))
         if rep is None or rep.empty or int(rep["after"].max()) == 0:
             st.caption("No sessions on record after that date yet.")
             return

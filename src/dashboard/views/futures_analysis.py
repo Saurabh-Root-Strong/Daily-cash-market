@@ -470,16 +470,17 @@ def _chip(s) -> str:
     return fs.STANCE_CHIP.get(s, "—") if s else "—"
 
 
-def _backtest(b: dict) -> None:
+def _backtest(b: dict, key: str = _BT_KEY):
+    """The backtest picker and its tables; returns the session it snapped to (None = no pick)."""
     day = b["day"]
     hi = day - timedelta(days=1)
     # a stored pick outside today's range (the sidebar date moved back) would make the widget raise
-    v = st.session_state.get(_BT_KEY)
+    v = st.session_state.get(key)
     if v is not None and not (_BT_FIRST <= v <= hi):
-        st.session_state[_BT_KEY] = None
+        st.session_state[key] = None
     c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
     pick = c1.date_input(
-        "Backtest date", value=None, min_value=_BT_FIRST, max_value=hi, key=_BT_KEY, format="DD/MM/YYYY",
+        "Backtest date", value=None, min_value=_BT_FIRST, max_value=hi, key=key, format="DD/MM/YYYY",
         help="Pick a past date. You get this table exactly as it read after that day's close (only data known "
              "then), and what each month's label and price did afterwards, up to the close of the trading date "
              "in the sidebar. Clear the box to hide it.")
@@ -509,13 +510,13 @@ def _backtest(b: dict) -> None:
             st.caption(snapped.strip(" ()").capitalize() + ".")
         if b0 is None or said is None or said.empty:
             st.caption(f"No stance row for {_name(b['symbol'])} on {d0:%d %b %Y}.")
-            return
+            return d0d
         st.markdown("**1 · What the table said then**")
         _stance(b0, backtest=True)
         rep = fs.replay(panel, b["symbol"], d0, day, said)
         if rep.empty or int(rep["after"].max()) == 0:
             st.caption("No sessions on record after that date yet.")
-            return
+            return d0d
         n = int(rep.loc[rep["slot"] == "all", "after"].iloc[0]) if (rep["slot"] == "all").any() else int(rep["after"].max())
         st.markdown(f"**2 · What happened next** — {n} session{'s' if n != 1 else ''} after the close of {d0:%d %b}")
         rows = pd.DataFrame([_bt_cells(r, d0) for r in rep.itertuples()])
@@ -549,6 +550,7 @@ def _backtest(b: dict) -> None:
             "(roughly 6-7% a year): that is the real futures result. **One date is one example, not proof:** a 70% pressure means about 3 in 10 "
             "such labels DO change. The tested numbers are in the Pressure hover (156,860 readings); following the "
             "label itself earned nothing over 2022-26.")
+    return d0d
 
 
 _BT_HELP = {
