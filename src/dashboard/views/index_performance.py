@@ -22,7 +22,7 @@ from src.analytics import index_stance as xs
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
     cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
-    cached_stance_board, cached_stance_panel,
+    cached_options_stance, cached_stance_board, cached_stance_panel,
 )
 from src.dashboard.views import futures_analysis as fa
 
@@ -204,14 +204,24 @@ def _page(selected_date: date) -> None:
     b = cached_futures_board(view, sym)
     with st.container(border=True):
         st.markdown(f"#### {_INDICES[sym]} futures — month by month")
+        fut = st.empty()
         if not b:
             st.info(f"No {_INDICES[sym]} futures on {view:%d %b %Y}.")
         else:
-            fa._stance(b)
+            with fut.container():
+                fa._stance(b)                       # at once; the options column fills in below
+    if latest is not None:
+        with st.container(border=True):
+            _buckets(sym, view, latest, back=view != day)
+    if b:
+        # the options read takes seconds on a first visit: it redraws the table once the page is up
+        opts, onote = _options_words(view, sym)
+        with fut.container():
+            fa._stance(b, opts=opts, opts_help=_OPT_HELP)
+            if onote:
+                st.caption(f":orange[⚠ {onote}]")
     if latest is None:
         return
-    with st.container(border=True):
-        _buckets(sym, view, latest, back=view != day)
     if view != day and panel is not None:
         # the page above is the back date exactly; what followed is there on request, never by default
         if st.toggle(f"Show what happened after {view:%d %b %Y}, up to {day:%d %b %Y}", value=False,
@@ -227,6 +237,41 @@ def _page(selected_date: date) -> None:
 
 
 _BT_KEY = "ip_bt_day"
+
+_FO = xs.FO_STUDY
+_OPT_HELP = (
+    "The same month's OPTIONS, from Options Analysis (its 'Positions say', the same day's close): over the last 5 "
+    "sessions, contracts whose new positions help the index up against those pushing it down, net share ≥ +15% = "
+    "BULLISH, ≤ −15% = BEARISH, between = BALANCED, QUIET = too little changed hands. Matched to the futures row by "
+    "EXPIRY date (an options month with no future, or the reverse, shows —). ALL MONTHS = every option contract "
+    "together. Next 1–2 days = Nifty's nearest weekly; the other indices list no weekly, so the whole book.\n\n"
+    "'same side' / 'other side' = the options word against this row's Futures stance.\n\n"
+    f"**Tested ({_FO['rows']:,} index-month-days, {_FO['from']} – {_FO['to']}, 5 indices):** on futures LONG / "
+    f"SHORT days options sat on the same side {_FO['agree']:.0%} of the time and on the other side "
+    f"{_FO['oppose']:.0%}. Agreement did NOT add to the futures move over the next 5 or 10 sessions (t "
+    f"{_FO['ret5_agree_t']:+.1f} / {_FO['ret10_agree_t']:+.1f}, halves disagree). The label stayed 10 sessions "
+    f"{_FO['held_raw'][0]:.0%} when options agreed vs {_FO['held_raw'][2]:.0%} when against — but that is the trend's "
+    f"own strength, already in Pressure (after it, t {_FO['held_t']:+.1f}). On FLAT months the options side said "
+    f"nothing about the next 5 sessions (t {_FO['flat_t']:+.1f}). Read it as a description, not a confirmation. "
+    "scripts/study_index_fut_opt.py.")
+
+
+def _options_words(day: date, sym: str) -> tuple:
+    """Options' 'Positions say' per futures row key ('all', 'short', expiry Timestamp) and a note.
+    Same cached contract table the Options Analysis page draws, so the two pages agree."""
+    try:
+        t = cached_options_stance(day, sym, "OPTIDX")
+    except Exception as e:                                              # noqa: BLE001 - futures table still renders
+        return {}, f"options not read for {day:%d %b %Y} ({type(e).__name__})"
+    if t is None or t.empty or "stance" not in t:
+        return {}, f"no index options read on {day:%d %b %Y}"
+    from src.analytics.options_stance import book_read
+    out = {pd.Timestamp(r["expiry"]).normalize(): r["stance"] for _, r in t.iterrows()
+           if r["slot"] in ("week", "near", "next", "far")}
+    out["all"] = book_read(t)["word"] if "bull5" in t else None
+    wk = t[t["slot"] == "week"]
+    out["short"] = wk["stance"].iloc[0] if len(wk) else out["all"]
+    return out, None
 
 
 def _pick_view(sym: str, day: date, latest) -> tuple:

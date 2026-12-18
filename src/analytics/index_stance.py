@@ -84,6 +84,18 @@ EARLY_STUDY = {
     "after_exit_10": (-0.31, -1.58),
 }
 
+# Futures stance x options "Positions say" on the same contract month (scripts/study_index_fut_opt.py,
+# pre-registered 18 Dec 2026): 7,644 index-month-days Jul 2022 - Dec 2026, 5 indices. Bar |t| >= 3 and
+# both halves >= 2 (month-clustered). Nothing passed: the options word restates the futures trend.
+FO_STUDY = {
+    "rows": 7644, "from": "Jul 2022", "to": "Dec 2026",
+    "agree": 0.578, "oppose": 0.217,                    # of futures LONG / SHORT days
+    "ret5_agree_t": 1.83, "ret10_agree_t": 0.44,        # signed futures return, agree vs balanced
+    "held_raw": (0.668, 0.551, 0.453),                  # label same 10 later: agree / balanced / oppose
+    "held_t": 1.59,                                     # agree, after lhead / slope / oi_back
+    "flat_t": -0.72,                                    # FLAT days: options side -> next 5 sessions
+}
+
 
 def basket(day, fno_symbol: str = "NIFTY") -> dict:
     """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member."""

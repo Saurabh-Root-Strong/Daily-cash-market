@@ -279,6 +279,23 @@ _ST_TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "bac
             # the 5-session read: muted, it is a description with no tested edge, not a stance
             "▲ up": "background-color:rgba(31,111,67,0.35)",
             "▼ down": "background-color:rgba(122,42,42,0.45)"}
+# options' "Positions say" beside a futures month (Index Performance): same green / red, muted
+_OPT_TINT = {"▲ BULLISH": "background-color:rgba(31,111,67,0.55);color:#fff",
+             "▼ BEARISH": "background-color:rgba(122,42,42,0.65);color:#fff"}
+_OPT_CHIP = {"bullish": "▲ BULLISH", "bearish": "▼ BEARISH", "balanced": "◆ BALANCED", "quiet": "· QUIET",
+             "no data": "—"}
+
+
+def _opt_cell(word, fut_cell: str) -> str:
+    """The options word for one futures row, with whether it sits on the futures row's side."""
+    chip = _OPT_CHIP.get(word, "—") if isinstance(word, str) else "—"
+    o = {"bullish": 1, "bearish": -1}.get(word)
+    f = 1 if str(fut_cell).startswith("▲") else -1 if str(fut_cell).startswith("▼") else 0
+    if o and f:
+        chip += " · same side" if o == f else " · other side"
+    return chip
+
+
 _OI_TINT = {"long build-up": "color:#4ade80", "short build-up": "color:#f87171"}
 _ST_HELP = {
     "Month": "NEXT 1–2 DAYS = the last 5 sessions of the whole book (price × open interest against its usual "
@@ -412,7 +429,9 @@ def _st_cells(r, b: dict) -> dict:
             "What OI says": says, "OI vs previous session": day}
 
 
-def _stance(b: dict, backtest: bool = False) -> None:
+def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help: str | None = None) -> None:
+    """The month-by-month table. `opts` (Index Performance) adds the options' "Positions say" per row:
+    keys "all" (whole book), "short" (the 1-2 day row) and each expiry as a normalised Timestamp."""
     latest = cached_fno_latest()
     if latest is None:
         return
@@ -427,11 +446,35 @@ def _stance(b: dict, backtest: bool = False) -> None:
     lean = cached_lean_row(b["day"], b["symbol"], latest)
     if lean is not None and rows:
         rows.insert(1, _lean_cells(lean, b, t))
+    if opts is not None:
+        keys = ["all" if r["slot"] == "all" else pd.Timestamp(r["expiry"]).normalize() for _, r in t.iterrows()]
+        if lean is not None and len(keys):
+            keys.insert(1, "short")
+        out = []
+        for row, k in zip(rows, keys):
+            d = {}
+            for c, v in row.items():
+                d[c] = v
+                if c == "Trend stance":
+                    d["Options say"] = _opt_cell(opts.get(k), v)
+            out.append(d)
+        rows = out
     rows = pd.DataFrame(rows)
-    sty = rows.style.map(lambda v: _ST_TINT.get(v, ""), subset=["Trend stance"]).map(
+    help_ = dict(_ST_HELP)
+    stc = "Trend stance"
+    if opts is not None:
+        # beside the options' word, say whose stance it is (Futures page: futures only, name kept)
+        ren = {"Trend stance": "Futures stance", "Stance held for": "Futures stance held for"}
+        rows = rows.rename(columns=ren)
+        help_ = {ren.get(c, c): h for c, h in help_.items()}
+        stc = ren[stc]
+    sty = rows.style.map(lambda v: _ST_TINT.get(v, ""), subset=[stc]).map(
         lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
+    if "Options say" in rows:
+        sty = sty.map(lambda v: _OPT_TINT.get(str(v).split(" · ")[0], ""), subset=["Options say"])
+        help_["Options say"] = opts_help or ""
     st.dataframe(sty, hide_index=True, width="stretch",
-                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in _ST_HELP.items()})
+                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in help_.items()})
     notes = []
     if (t["stance"] == "no data").all():
         notes.append(f"no stance yet: the rule needs about {fs.WARMUP} sessions of price history (futures, or for a "

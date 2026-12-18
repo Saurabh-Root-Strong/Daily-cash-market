@@ -91,3 +91,20 @@ def test_early_study_covers_every_pressure_word():
         assert all(0 <= a <= 1 and 0 <= b <= 1 for a, b in xs.EARLY_STUDY[k].values())
     fl = xs.EARLY_STUDY["flat_then"]
     assert abs(fl["back"] + fl["other"] + fl["direct"] - 1) < 0.02
+
+
+def test_options_cell_marks_side_against_futures():
+    from src.dashboard.views import futures_analysis as fa
+    assert fa._opt_cell("bullish", "▲ LONG") == "▲ BULLISH · same side"
+    assert fa._opt_cell("bearish", "▲ LONG") == "▼ BEARISH · other side"
+    assert fa._opt_cell("bearish", "▼ down") == "▼ BEARISH · same side"      # the 1-2 day row
+    assert fa._opt_cell("bullish", "■ FLAT") == "▲ BULLISH"                  # no futures side: no verdict
+    assert fa._opt_cell("balanced", "▲ LONG") == "◆ BALANCED"
+    assert fa._opt_cell(None, "▲ LONG") == "—"                               # no options month on that expiry
+
+
+def test_fo_study_failed_bar_and_help_says_so():
+    from src.dashboard.views import index_performance as ip
+    S = xs.FO_STUDY
+    assert max(abs(S["ret5_agree_t"]), abs(S["ret10_agree_t"]), abs(S["held_t"]), abs(S["flat_t"])) < 3
+    assert "not a confirmation" in ip._OPT_HELP and "EXPIRY" in ip._OPT_HELP
