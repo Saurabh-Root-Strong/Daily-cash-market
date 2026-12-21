@@ -257,7 +257,7 @@ def _opt_cell(sym: str, opt: pd.DataFrame) -> str:
         return "⏳ reading options…"
     o = opt.loc[sym]
     if isinstance(o.get("err"), str) and o["err"]:
-        return f"— options unreadable ({o['err']}): reopen the page to retry"
+        return f"— options unreadable ({str(o['err']).split(':')[0]}): reopen the page to retry"
     word = o["lean"] if isinstance(o["lean"], str) else "no data"
     lean = {"bullish": "🟢 up", "bearish": "🔴 down"}.get(word, "⚪ unclear" if word in ("balanced", "quiet") else "—")
     months = f"{_DOT.get(o['near'], '—')}, {_DOT.get(o['next'], '—')}"

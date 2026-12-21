@@ -71,7 +71,7 @@ def read_one(day: date, sym: str) -> dict:
             tb = osn.contract_table(day, sym, "OPTSTK")
             break
         except Exception as exc:                                       # noqa: BLE001 - lock / transient
-            last = type(exc).__name__
+            last = f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"     # the message, not just the kind
             time.sleep(1.5 * (k + 1))
     else:
         return {"symbol": sym, "err": last or "error", "stamp": stamp(day)}

@@ -71,6 +71,18 @@ def _is_lock_error(exc: Exception) -> bool:
     )
 
 
+def _is_attach_race(exc: Exception) -> bool:
+    """Two threads of THIS process opening / closing the same file at once.
+
+    Every query opens and closes its own connection. When one thread closes the last connection
+    (DuckDB tears the database down) while another opens one, the opener gets
+    "Binder Error: Unique file handle conflict: Cannot attach ... already attached". Nothing is
+    wrong with the file or the SQL: it clears within milliseconds. Seen with the F&O Trades
+    options reader (3 threads: 9 failures in 2 rounds of 24 stocks) and possible whenever two
+    browser sessions query at the same moment. Not a lock: the page must not say 'nightly update'."""
+    return "unique file handle conflict" in str(exc).lower()
+
+
 def _open(db_path: str, read_only: bool) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection, retrying transient cross-process lock errors.
 
@@ -83,11 +95,15 @@ def _open(db_path: str, read_only: bool) -> duckdb.DuckDBPyConnection:
         try:
             return duckdb.connect(db_path, read_only=read_only)
         except Exception as exc:  # noqa: BLE001 — re-raised below unless it's a lock
-            if not _is_lock_error(exc):
+            race = _is_attach_race(exc)
+            if not race and not _is_lock_error(exc):
                 raise
             last_exc = exc
             if attempt == _MAX_RETRIES:
                 break
+            if race:                     # in-process teardown: gone in milliseconds
+                time.sleep(0.005 + random.random() * 0.02)
+                continue
             # jitter in [0.5, 1.0) of the current delay
             time.sleep(min(delay, _MAX_DELAY) * (0.5 + random.random() * 0.5))
             delay = min(delay * 1.6, _MAX_DELAY)
