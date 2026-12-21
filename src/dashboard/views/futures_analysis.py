@@ -306,6 +306,14 @@ _ST_HELP = {
              "stock-days are a few hundred independent days); 'stands out' needs |t| of 3. Tested on NSE 2022-26: it does not call "
              "the next 1-2 days (47-51% either way; 'trend LONG but last 5 days bearish' fell next only 48% of the time "
              "on stocks, 45% on indices). Read it as what positions did, not what comes next. "
+             "On this row the stance cell names WHO: new longs / new shorts (open interest rising) or longs closing / "
+             "shorts closing (falling); Held for = sessions the same side has shown; Pressure first gives the chance the "
+             "SAME side still shows 2 sessions on — measured, walk-forward AUC 0.75 index / 0.72 stocks, calibrated. "
+             "It rests mostly on window arithmetic: the 2 oldest of the 5 sessions leave the read next, and their "
+             "moves are known; a read built on old days fades, one built on recent days holds. How long it has "
+             "shown, and closing vs opening, added almost nothing. It is how long the READ lasts, NOT where price "
+             "goes: the next 2 sessions went the read's way 50% (index) / 50% (stocks), no feature passed "
+             "(scripts/study_lean_strength.py). "
              "ALL MONTHS = every listed month together (the roll moves positions between months, so this "
              "row never mistakes it for closing). near / next / far = each contract on its own, with the sessions "
              "left to its expiry.",
@@ -332,7 +340,9 @@ _ST_HELP = {
         "| fading | 50–65% | 56 in 100 | about 7 |\n"
         "| near the flip | under 50% | 41 in 100 | about 4 |\n\n"
         "**Low** = the move is only just past the LONG / SHORT line and shrinking: the label will likely turn "
-        "FLAT soon (not SHORT). **Not a buy / sell signal.** (NSE 2022-26, tested on unseen years)"),
+        "FLAT soon (not SHORT). **Not a buy / sell signal.** (NSE 2022-26, tested on unseen years)\n\n"
+        "**On the next 1–2 days row** it is the chance the SAME 5-session side still shows 2 sessions on (same "
+        "words, a 2-session horizon), then the price base rate. Hover Month for how it was tested."),
     "Since the flip": "What the stance has done since it appeared: the month's own return from the session "
                       "after the flip, signed by the side. 'working' = the move went the stance's way. A record, "
                       "not evidence about what comes next.",
@@ -468,7 +478,7 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
         rows = rows.rename(columns=ren)
         help_ = {ren.get(c, c): h for c, h in help_.items()}
         stc = ren[stc]
-    sty = rows.style.map(lambda v: _ST_TINT.get(v, ""), subset=[stc]).map(
+    sty = rows.style.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=[stc]).map(
         lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
     if "Options say" in rows:
         sty = sty.map(lambda v: _OPT_TINT.get(str(v).split(" · ")[0], ""), subset=["Options say"])
@@ -717,10 +727,16 @@ def _lean_cells(r: dict, b: dict, t: pd.DataFrame) -> dict:
     elif q5 == "quiet":
         chip = "■ no clear side"
     else:
-        chip = "▲ up" if fs.LEAN_SIDE[q5] > 0 else "▼ down"
+        chip = ("▲ up" if fs.LEAN_SIDE[q5] > 0 else "▼ down") + f" · {fs.LEAN_KIND[q5]}"
     trend = str(t.loc[t["slot"] == "all", "stance"].iloc[0]) if (t["slot"] == "all").any() else "no data"
-    rel = {"with": f"same side as the {trend.upper()} trend", "against": f"AGAINST the {trend.upper()} trend",
+    rel = {"with": f"with the {trend.upper()} trend", "against": f"AGAINST the {trend.upper()} trend",
            "no trend": "trend is FLAT / not read", "no side": "no side to compare"}.get(r.get("rel"), "—")
+    runn, since = r.get("runn"), r.get("run_from")
+    if q5 in fs.LEAN_SIDE and runn and pd.notna(since):
+        rel = f"{int(runn)} session{'s' if runn != 1 else ''} · since {pd.Timestamp(since):%d %b} · {rel}"
+    pr = r.get("press", np.nan)
+    keep = (f"{pr * 100:.0f}% still {'up' if fs.LEAN_SIDE.get(q5, 0) > 0 else 'down'} in 2 sessions · "
+            f"{fs.press_word(pr)}" if q5 in fs.LEAN_SIDE and pr is not None and np.isfinite(pr) else None)
     up, n = r.get("up", np.nan), int(r.get("n", 0) or 0)
     base = r.get("up_all", np.nan)
     if q5 in ("—",):
@@ -730,8 +746,10 @@ def _lean_cells(r: dict, b: dict, t: pd.DataFrame) -> dict:
     else:
         tt, days = r.get("t", np.nan), int(r.get("days", 0) or 0)
         verdict = ("stands out" if np.isfinite(tt) and abs(tt) >= fs.LEAN_T else "no real difference")
-        odds = (f"next 2 days rose {up * 100:.0f} in 100" + (f" · any day {base * 100:.0f}" if np.isfinite(base) else "")
+        odds = (f"price: next 2 days rose {up * 100:.0f} in 100" + (f" vs {base * 100:.0f} any day" if np.isfinite(base) else "")
                 + f" · {verdict} ({days:,} days)")
+    if keep:
+        odds = keep + " · " + odds
     r5 = r.get("r5", np.nan)
     tv = r.get("turn5", np.nan)
     oi5 = r.get("oi5", np.nan)

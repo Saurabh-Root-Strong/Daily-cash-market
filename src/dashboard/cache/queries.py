@@ -473,7 +473,16 @@ def cached_lean_row(trade_date: date, symbol: str, latest: date) -> dict | None:
     r["up"], r["n"] = fs.lean_odds(lf, trade_date, r["inst"], r["q5"], r["rel"])
     r["up_all"], _ = fs.lean_odds(lf, trade_date, r["inst"], None, None)
     r["t"], r["days"] = fs.lean_test(lf, trade_date, r["inst"], r["q5"], r["rel"])
+    r["press"] = fs.lean_press(r, cached_lean_model(trade_date, r["inst"], latest))
     return r
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_lean_model(trade_date: date, inst: str, latest: date):
+    """How long the 5-session word lasts: fitted on outcomes known by `trade_date` only."""
+    from src.analytics import futures_stance as fs
+    lf = cached_lean_frame(latest)
+    return fs.lean_model(lf, trade_date, inst) if lf is not None else None
 
 
 @st.cache_data(ttl=_TTL, max_entries=30)

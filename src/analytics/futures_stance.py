@@ -864,7 +864,8 @@ def lean_frame(panel: pd.DataFrame) -> pd.DataFrame:
     rel  the word against the trend stance that day: 'with' / 'against' / 'no trend'
     up2  1 if the next 2 sessions' move was up, 0 if down, NaN until both are on record"""
     a = panel[panel["slot"] == "all"].sort_values(["symbol", "trade_date"])
-    a = a[["symbol", "inst", "trade_date", "stance", "ret1", "oi_rel", "oi_raw", "turn", "settle"]].copy()
+    a = a.reindex(columns=["symbol", "inst", "trade_date", "stance", "ret1", "oi_rel", "oi_raw", "turn", "settle",
+                           "vol21"]).copy()                  # vol21 absent (old panel) -> strength blank
     for c in ("symbol", "inst", "stance"):
         a[c] = a[c].astype(object)
     g = a.groupby("symbol", sort=False)
@@ -898,7 +899,76 @@ def lean_frame(panel: pd.DataFrame) -> pd.DataFrame:
     # the same day's rate for every book of the kind: market days move all stocks together, so a
     # pattern is judged against its own day, and counted in DAYS, not stock-days
     a["mkt_up2"] = a.groupby(["inst", "trade_date"])["up2"].transform("mean")
-    return a.reset_index(drop=True)
+    return _lean_strength(a).reset_index(drop=True)
+
+
+# ── how long the 5-session word lasts (scripts/study_lean_strength.py, pre-registered 21 Dec 2026) ──
+# The word reads a ROLLING window: the two oldest sessions leave it over the next two, and their
+# moves are known today. So whether '▼ down' still says down in 2 sessions is partly arithmetic.
+# Walk-forward by year: index AUC 0.746 (size alone 0.662), stocks 0.721 (0.625); calibrated
+# (index pred 0.19/0.44/0.58/0.77 -> held 0.16/0.40/0.60/0.75). Drop-off alone 0.715 / 0.691.
+# Run length (0.49) and closing-vs-opening (0.52) add ~nothing. PRICE: next 2 sessions with the
+# word 50.2% index / 49.7% stocks, no feature passes |t| 3 with both halves -> DURATION, not direction.
+LEAN_F = ["mag", "drop", "run", "close", "oimag", "today"]
+LEAN_MIN_FIT = 300
+LEAN_STUDY = {"FUTIDX": {"auc": 0.746, "auc_mag": 0.662, "rows": 3690, "base": 0.585, "hit": 0.502},
+              "FUTSTK": {"auc": 0.721, "auc_mag": 0.625, "rows": 152273, "base": 0.552, "hit": 0.497}}
+LEAN_KIND = {"long build-up": "new longs", "short build-up": "new shorts", "short covering": "shorts closing",
+             "long unwinding": "longs closing"}
+
+
+def _lean_strength(a: pd.DataFrame) -> pd.DataFrame:
+    """Per row: the word's side, its run (sessions, first session), the six features and whether the
+    same side still shows 2 sessions later (`held2`, NaN until known or across a gap)."""
+    g = a.groupby("symbol", sort=False)
+    a["side"] = a["q5"].map(LEAN_SIDE).fillna(0).astype(int)
+    a.loc[a["q5"] == "—", "side"] = 0
+    a["mag"] = a["r5"].abs() / (a["vol21"].astype("float64") * np.sqrt(LEAN_N))
+    old = g["ret1"].shift(LEAN_N - 1).astype("float64") + g["ret1"].shift(LEAN_N - 2).astype("float64")
+    a["drop"] = (old * a["side"] / a["r5"].abs()).clip(-3, 3)
+    brk = (a["side"] != g["side"].shift()) | (a["trade_date"] - g["trade_date"].shift()).dt.days.gt(LEAN_GAP_DAYS) \
+        | a["symbol"].ne(a["symbol"].shift())
+    run_id = brk.cumsum()
+    a["runn"] = a.groupby(run_id).cumcount() + 1
+    a["run_from"] = a.groupby(run_id)["trade_date"].transform("first")
+    a["run"] = np.log1p(a["runn"])
+    a["close"] = a["q5"].isin(["long unwinding", "short covering"]).astype(float)
+    a["oimag"] = a["oi5"].abs()
+    a["today"] = (a["ret1"].astype("float64") * a["side"] > 0).astype(float)
+    s2 = g["side"].shift(-LEAN_H)
+    ahead = (g["trade_date"].shift(-LEAN_H) - a["trade_date"]).dt.days
+    a["held2"] = np.where(s2.isna() | (ahead > LEAN_GAP_DAYS) | g["q5"].shift(-LEAN_H).eq("—") | (a["side"] == 0),
+                          np.nan, (s2 == a["side"]).astype(float))
+    return a
+
+
+def lean_model(lf: pd.DataFrame, day, inst: str):
+    """(coefficients, means, sds) fitted on this kind of book's sided rows whose 2-session outcome was
+    known by `day`; None when too few. Never borrows from after the board's date."""
+    day = pd.Timestamp(ob._day(day))
+    cal = np.array(sorted(lf["trade_date"].unique()))
+    i = int(np.searchsorted(cal, np.datetime64(day), "right")) - 1
+    if i - LEAN_H < 0:
+        return None
+    tr = lf[(lf["inst"] == inst) & (lf["trade_date"] <= cal[i - LEAN_H]) & lf["held2"].notna()]
+    tr = tr.dropna(subset=LEAN_F)
+    if len(tr) < LEAN_MIN_FIT or tr["held2"].nunique() < 2:
+        return None
+    mu, sd = tr[LEAN_F].mean(), tr[LEAN_F].std().replace(0, 1)
+    b = logit_fit(((tr[LEAN_F] - mu) / sd).to_numpy(), tr["held2"].to_numpy())
+    return (b, mu.to_numpy(), sd.to_numpy()) if np.all(np.isfinite(b)) else None
+
+
+def lean_press(r: dict, model) -> float:
+    """Chance the same side still shows 2 sessions on, for one lean_frame row (dict)."""
+    if model is None or not r.get("side"):
+        return np.nan
+    x = np.array([r.get(c, np.nan) for c in LEAN_F], dtype=float)
+    if not np.all(np.isfinite(x)):
+        return np.nan
+    b, mu, sd = model
+    z = np.concatenate([[1.0], (x - mu) / sd])
+    return float(1.0 / (1.0 + np.exp(-np.clip(z @ b, -30, 30))))
 
 
 def lean_odds(lf: pd.DataFrame, day, inst: str, q5: Optional[str], rel: Optional[str]) -> tuple:

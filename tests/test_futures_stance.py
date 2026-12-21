@@ -342,6 +342,37 @@ def test_lean_reads_a_bearish_week_against_a_long_trend():
     assert np.isnan(lf.iloc[-1]["up2"]) and np.isnan(lf.iloc[-2]["up2"])   # outcome not on record yet
 
 
+def test_lean_strength_counts_the_run_and_the_days_about_to_leave():
+    # 5 down days then 2 more: on day 9 the read is down for 5 sessions in a row (days 5-9)
+    rets = [0.0] * 5 + [-0.03, -0.01, -0.005, -0.005, -0.0] + [-0.01, 0.0, 0.0]
+    oi = [0.0] * 5 + [0.04 * k for k in range(1, 9)]      # past the 3% dead zone from day 5
+    p = _lean_panel(rets, oi).assign(vol21=0.01)
+    lf = fs.lean_frame(p)
+    r = lf.iloc[9]
+    assert r["side"] == -1 and fs.LEAN_KIND[r["q5"]] == "new shorts"
+    assert r["runn"] == 5 and r["run_from"] == lf["trade_date"].iloc[5]
+    # the 2 oldest sessions (days 5, 6) hold -4% of the -5% move: most of it leaves the read next
+    assert np.isclose(r["drop"], 0.8)
+    assert r["held2"] in (0.0, 1.0) and np.isnan(lf.iloc[-1]["held2"])      # outcome not known yet
+    # no vol21 (old panel): strength blank, nothing breaks
+    assert np.isnan(fs.lean_frame(_lean_panel(rets, oi)).iloc[9]["mag"])
+
+
+def test_lean_model_trains_only_on_known_outcomes():
+    rng = np.random.default_rng(0)
+    rets = list(rng.normal(0, 0.01, 900))
+    oi = list(np.cumsum(rng.normal(0, 0.03, 900)))
+    lf = fs.lean_frame(_lean_panel(rets, oi).assign(vol21=0.01))
+    day = lf["trade_date"].iloc[800]
+    m = fs.lean_model(lf, day, "FUTSTK")
+    lf2 = lf.copy()
+    lf2.loc[lf2["trade_date"] > lf["trade_date"].iloc[798], "held2"] = 1.0   # rewrite the future
+    m2 = fs.lean_model(lf2, day, "FUTSTK")
+    assert m is not None and np.allclose(m[0], m2[0])
+    pr = fs.lean_press(lf.iloc[800].to_dict(), m)
+    assert np.isnan(pr) or 0 < pr < 1
+
+
 def test_lean_odds_use_only_outcomes_known_by_the_day():
     rets = list(np.tile([0.01, -0.01], 20))
     oi = list(np.linspace(0, 2, 40))
