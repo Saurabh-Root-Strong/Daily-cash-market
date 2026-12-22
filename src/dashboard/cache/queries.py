@@ -1227,6 +1227,14 @@ def cached_index_members_then(d0: date, d1: date, latest: date, bucket: str, sym
     return xs.member_board_then(p, d0, d1, model, mem) if mem else pd.DataFrame()
 
 
+@st.cache_data(ttl=_TTL, max_entries=40, show_spinner=False)
+def cached_positions(trade_date: date, want: tuple, inst: str = "OPTSTK") -> dict:
+    """Options 'Positions say' for many stock-months at once: want = ((symbol, (expiry, ...)), ...).
+    {(symbol, expiry): {...}}; equals the Options Analysis table's word (options_stance.positions_batch)."""
+    from src.analytics.options_stance import positions_batch
+    return positions_batch(trade_date, {s: list(es) for s, es in want}, inst)
+
+
 @st.cache_data(ttl=_TTL, max_entries=60)
 def cached_index_weights(trade_date: date, symbol: str, members: tuple) -> tuple:
     """({member: index weight %} at the close of `trade_date`, info) -- NSE's file, drifted by price."""

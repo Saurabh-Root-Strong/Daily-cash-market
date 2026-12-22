@@ -125,6 +125,31 @@ OWNER_STUDY = {"auc": 0.705, "rows": 3098, "pvt_same": 0.786, "pvt_opp": 0.016, 
                "tests": 16, "best_t": 1.80}
 
 
+# A BUCKET'S OPTIONS (Index Performance, 22 Dec 2026): each member's 'Positions say' net share over 5
+# sessions (options_stance, the Options Analysis read), averaged at EQUAL weight like the futures series,
+# then the same cut (>= +FLOW_CUT bullish, <= -FLOW_CUT bearish). A member counts only with a real read
+# (not QUIET / no data); under OPT_QUORUM of the members reading -> QUIET. Description only: the single
+# stock word did not call the stock (options_stance.STUDY_STK) and this average is not tested on its own.
+OPT_QUORUM = 0.6
+
+
+def bucket_options(pos: dict, members: tuple, expiry) -> dict:
+    """{word, flow, n_read, n} for one bucket-month from positions_batch output {(sym, expiry): read}."""
+    from src.analytics.options_stance import FLOW_CUT
+    n = len(members)
+    if not n or expiry is None or pd.isna(expiry):
+        return dict(word="no data", flow=np.nan, n_read=0, n=n)
+    e = pd.Timestamp(expiry).date()
+    fl = [r["flow5"] for s in members if (r := pos.get((s, e))) and r.get("stance") not in ("quiet", "no data")
+          and np.isfinite(r.get("flow5", np.nan))]
+    if len(fl) < max(2, int(np.ceil(OPT_QUORUM * n))):
+        return dict(word="quiet" if any((s, e) in pos for s in members) else "no data", flow=np.nan,
+                    n_read=len(fl), n=n)
+    f = float(np.mean(fl))
+    return dict(word="bullish" if f >= FLOW_CUT else "bearish" if f <= -FLOW_CUT else "balanced", flow=f,
+                n_read=len(fl), n=n)
+
+
 def basket(day, fno_symbol: str = "NIFTY", split: str = "size") -> dict:
     """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member.
 

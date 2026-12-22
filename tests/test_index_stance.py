@@ -133,3 +133,76 @@ def test_owner_lists_do_not_overlap_and_unknown_is_flagged(monkeypatch):
     monkeypatch.setattr(xs, "basket", lambda day, sym="NIFTY", split="size":
                         {"buckets": {"Top 2": ("HDFCBANK", "NEWBANK")}} if split == "size" else real(day, sym, split))
     assert xs.owner_unknown(date(2026, 12, 21)) == ["NEWBANK"]
+
+
+def test_stock_options_cell_marks_side_settles_and_waits():
+    from src.dashboard.views import index_performance as ip
+    d, e = date(2026, 12, 21), date(2026, 12, 29)
+    opts = {"_day": d, ("SBIN", e): {"stance": "bearish"}}
+    assert ip._opt_word(None, "SBIN", e, "▼ SHORT") == "…"                       # not read yet
+    assert ip._opt_word(opts, "SBIN", e, "▼ SHORT") == "▼ SHORT"
+    assert ip._opt_word(opts, "PNB", d, "■ FLAT") == "— settles today"
+    assert ip._opt_word(opts, "PNB", e, "■ FLAT") == "—"                         # no options read
+    assert ip._opt_word(opts, "PNB", None, "■ FLAT") == "—"
+
+
+def test_futures_options_cell_colour_says_agreement():
+    from src.dashboard.views import index_performance as ip
+    t = ip._fo_tags
+    assert t("▲ LONG", "▲ LONG") == ["F▲ LONG", "SEP", "O▲ LONG"]                      # same word: still two tags
+    assert t("■ FLAT", "▼ SHORT") == ["F■ FLAT", "SEP", "O▼ SHORT"]
+    assert t("▼ SHORT", "— settles today") == ["F▼ SHORT", "SEP", "Osettles today"]
+    assert t("— no futures", "…") == ["F— no futures", "SEP", "O…"]
+    assert t("??", "??") == ["F—", "SEP", "O—"]
+    assert all(x in ip._TAGS for x in t("▲ LONG", "· QUIET"))
+    assert ip._TAG_COLOR["■ FLAT"] != ip._TAG_GREY
+    assert ip._hp("8 sessions · since 10 Dec", "86% · firm") == "8 sessions · since 10 Dec | 86%"
+    assert ip._hp("8 sessions", "— · too few readings") == "8 sessions"
+    assert ip._tag_label("SEP") == ip._tag_label("SEPH") == "|" and "SEPH" in ip._TAGS and ip._tag_label("O▼ SHORT") == "▼ SHORT"
+    assert ip._hp("1 session · since 21 Dec", "—") == "1 session · since 21 Dec"
+    assert ip._hp("—", "—") == "—"
+
+
+def test_bucket_options_equal_weight_quorum_and_quiet():
+    e = date(2026, 12, 29)
+    r = lambda f, w="bullish": {"flow5": f, "stance": w}                     # noqa: E731
+    mem = ("A", "B", "C", "D", "E")
+    # equal weight: mean of shares, not of contracts
+    pos = {("A", e): r(0.5), ("B", e): r(0.3), ("C", e): r(-0.2, "bearish"), ("D", e): r(0.1, "balanced")}
+    b = xs.bucket_options(pos, mem, e)
+    assert b["word"] == "bullish" and b["n_read"] == 4 and abs(b["flow"] - 0.175) < 1e-9
+    # a QUIET member does not vote; 2 of 5 reading < 60% -> quiet
+    pos = {("A", e): r(-0.5, "bearish"), ("B", e): r(-0.4, "bearish"), ("C", e): r(0.9, "quiet")}
+    assert xs.bucket_options(pos, mem, e)["word"] == "quiet"
+    assert xs.bucket_options({}, mem, e)["word"] == "no data"
+    pos = {(s, e): r(-0.1, "balanced") for s in mem}
+    assert xs.bucket_options(pos, mem, e)["word"] == "balanced"
+    assert xs.bucket_options(pos, mem, None)["word"] == "no data"
+
+
+def test_bucket_options_label_settles_and_fails_soft():
+    from src.dashboard.views import index_performance as ip
+    d, e = date(2026, 12, 21), date(2026, 12, 29)
+    pos = {"_day": d, **{(s, e): {"flow5": -0.4, "stance": "bearish"} for s in ("A", "B")}}
+    assert ip._bucket_opt_label(pos, ("A", "B"), e) == "▼ SHORT"
+    assert ip._bucket_opt_label(pos, ("A", "B"), d) == "— settles today"
+    assert ip._bucket_opt_label({"_day": d, "_err": "X"}, ("A", "B"), e) == "—"
+    assert ip._bucket_opt_label(pos, ("A", "B"), None) == "—"
+
+
+def test_basket_opts_reads_renamed_member_under_the_days_name(monkeypatch):
+    """On a past date the options files say TATAMOTORS, the panel TMPV: ask under the old name, file under the new."""
+    from src.dashboard.views import index_performance as ip
+    d, e = date(2025, 6, 2), date(2025, 6, 26)
+    monkeypatch.setattr(ip, "cached_index_buckets", lambda *a, **k: pd.DataFrame({"expiry": [pd.Timestamp(e)]}))
+    monkeypatch.setattr(ip.xs, "basket", lambda *a, **k: {"buckets": {"Top 10": ["TMPV", "TCS"]}})
+    monkeypatch.setattr(ip, "symbol_on", lambda s, day, latest: {"TMPV": "TATAMOTORS"}.get(s, s))
+    asked = {}
+
+    def fake_pos(day, want, inst="OPTSTK"):
+        asked["want"] = want
+        return {(s, x): {"stance": "bullish"} for s, xs_ in want for x in xs_}
+    monkeypatch.setattr(ip, "cached_positions", fake_pos)
+    out = ip._basket_opts("NIFTY", d, date(2026, 12, 21))
+    assert {s for s, _ in asked["want"]} == {"TATAMOTORS", "TCS"}
+    assert ("TMPV", e) in out and ("TATAMOTORS", e) not in out and ("TCS", e) in out

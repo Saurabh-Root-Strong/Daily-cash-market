@@ -279,9 +279,14 @@ _ST_TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "bac
             # the 5-session read: muted, it is a description with no tested edge, not a stance
             "▲ up": "background-color:rgba(31,111,67,0.35)",
             "▼ down": "background-color:rgba(122,42,42,0.45)"}
-# options' "Positions say" beside a futures month (Index Performance): same green / red, muted
-_OPT_TINT = {"▲ BULLISH": "background-color:rgba(31,111,67,0.55);color:#fff",
-             "▼ BEARISH": "background-color:rgba(122,42,42,0.65);color:#fff"}
+# FLAT on Index Performance: sky blue, so a FLAT cell reads as a state, not as "no colour = no data"
+FLAT_BG = "background-color:rgba(148,163,184,0.18)"      # muted slate: FLAT recedes, green / red stand out
+# Index Performance: brighter green / red, so a side reads at a glance beside the muted FLAT
+UP_BRIGHT, DOWN_BRIGHT = "#16a34a", "#dc2626"
+# whole-cell fills a touch see-through: a solid fill paints over the grid lines and stacked cells merge
+UP_CELL, DOWN_CELL = "rgba(22,163,74,0.70)", "rgba(220,38,38,0.70)"
+IP_TINT = {"▲ LONG": f"background-color:{UP_CELL};color:#fff", "▼ SHORT": f"background-color:{DOWN_CELL};color:#fff",
+           "■ FLAT": FLAT_BG}
 _OPT_CHIP = {"bullish": "▲ BULLISH", "bearish": "▼ BEARISH", "balanced": "◆ BALANCED", "quiet": "· QUIET",
              "no data": "—"}
 
@@ -439,6 +444,13 @@ def _st_cells(r, b: dict) -> dict:
             "What OI says": says, "OI vs previous session": day}
 
 
+def _block_color(v: str) -> str:
+    """Block colour on Index Performance: ▲ green, ▼ red, ■ / ◆ muted slate, anything else faint grey."""
+    t = str(v).strip()
+    return UP_BRIGHT if t.startswith("▲") else DOWN_BRIGHT if t.startswith("▼") else \
+        "rgba(148,163,184,0.24)" if t[:1] in ("■", "◆") else "rgba(128,128,128,0.10)"
+
+
 def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help: str | None = None) -> None:
     """The month-by-month table. `opts` (Index Performance) adds the options' "Positions say" per row:
     keys "all" (whole book), "short" (the 1-2 day row) and each expiry as a normalised Timestamp."""
@@ -478,13 +490,22 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
         rows = rows.rename(columns=ren)
         help_ = {ren.get(c, c): h for c, h in help_.items()}
         stc = ren[stc]
-    sty = rows.style.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=[stc]).map(
-        lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
-    if "Options say" in rows:
-        sty = sty.map(lambda v: _OPT_TINT.get(str(v).split(" · ")[0], ""), subset=["Options say"])
+    cfg = {c: st.column_config.TextColumn(c, help=h) for c, h in help_.items()}
+    if opts is None:
+        sty = rows.style.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=[stc])
+    else:
+        # Index Performance: stance and options as coloured blocks inside plain cells (a whole-cell fill
+        # paints over the grid lines, and stacked red cells merge into one slab)
         help_["Options say"] = opts_help or ""
-    st.dataframe(sty, hide_index=True, width="stretch",
-                 column_config={c: st.column_config.TextColumn(c, help=h) for c, h in help_.items()})
+        for c in (stc, "Options say"):
+            vals = [str(v) for v in rows[c]]
+            uniq = list(dict.fromkeys(vals))
+            rows[c] = [[v] for v in vals]
+            cfg[c] = st.column_config.MultiselectColumn(c, help=help_.get(c), options=uniq,
+                                                        color=[_block_color(v) for v in uniq])
+        sty = rows.style
+    sty = sty.map(lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
+    st.dataframe(sty, hide_index=True, width="stretch", column_config=cfg)
     notes = []
     if (t["stance"] == "no data").all():
         notes.append(f"no stance yet: the rule needs about {fs.WARMUP} sessions of price history (futures, or for a "
