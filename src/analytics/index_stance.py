@@ -97,21 +97,70 @@ FO_STUDY = {
 }
 
 
-def basket(day, fno_symbol: str = "NIFTY") -> dict:
-    """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member."""
+# A SECOND CUT, BY OWNER (Bank Nifty only): the same members split into government-owned (PSU) and
+# private banks. PSU = the Government of India holds the majority (NSE basic industry "Public Sector
+# Bank"); every other bank is private, AU Small Finance Bank included (NSE: "Other Bank"). IDBI is
+# government + LIC owned but RBI re-classed it private in 2019 (NSE agrees) -- not in Bank Nifty anyway.
+# Ownership of these names has not changed in the F&O record (2022-26), so a fixed set is not
+# look-ahead. A new PSU entrant must be added here: owner_unknown() lists Bank Nifty names in neither.
+PSU_BANKS = frozenset({"SBIN", "BANKBARODA", "PNB", "CANBK", "UNIONBANK", "BANKINDIA", "INDIANB", "IOB",
+                       "UCOBANK", "CENTRALBK", "MAHABANK", "PSB"})
+PVT_BANKS = frozenset({"HDFCBANK", "ICICIBANK", "KOTAKBANK", "AXISBANK", "INDUSINDBK", "FEDERALBNK", "AUBANK",
+                       "IDFCFIRSTB", "BANDHANBNK", "YESBANK", "RBLBANK", "IDBI", "CUB", "KARURVYSYA"})
+OWNER_SPLIT = ("BANKNIFTY",)
+PVT, PSU = "Private banks", "PSU banks"
+
+# scripts/study_bank_owner_split.py, fixed before running 22 Dec 2026; Bank Nifty 2022-26, 1,092 sessions.
+#   Pressure on the owner buckets: walk-forward AUC 0.705 on 3,098 readings (PSU 0.70, Private 0.71),
+#     calibrated (near the flip .40->.39, fading .58->.58, holding .72->.72, firm .87->.85). ~43 label
+#     changes a year each; near == next 97.6% of days.
+#   vs the Bank Nifty future: Private same label 78.6% / opposite 1.6%; PSU 63.7% / 8.7%.
+#   Private and PSU on OPPOSITE sides 12.3% of days (134); the future then read with Private 58%, with
+#     PSU 13%, FLAT 29% -- Private is ~80% of the index weight.
+#   16 tests (PSU off-side / Private off-side / split x label change, other side within 10, next 5 / 10
+#     move; FLAT days: bucket side -> next 5 / 10). Bar |t| >= 3 and both halves >= 2, SE by month.
+#     NOTHING PASSED (best: Private off-side -> other side within 10, +16 pts, t +1.8). Description only.
+OWNER_STUDY = {"auc": 0.705, "rows": 3098, "pvt_same": 0.786, "pvt_opp": 0.016, "psu_same": 0.637,
+               "psu_opp": 0.087, "split": 0.123, "split_n": 134, "split_with": (0.58, 0.13, 0.29),
+               "tests": 16, "best_t": 1.80}
+
+
+def basket(day, fno_symbol: str = "NIFTY", split: str = "size") -> dict:
+    """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member.
+
+    split="owner" (Bank Nifty): the same members as Private banks / PSU banks, no 'All' row (the size
+    table above it carries that one)."""
     m = il.index_meta(fno_symbol, pd.Timestamp(day).date())
     if not m:
         return {}
     m = dict(m)
     b = {k: tuple(v) for k, v in m["buckets"].items()}
-    b[ALL if fno_symbol == "NIFTY" else f"All {sum(len(v) for v in b.values())}"] = \
-        tuple(dict.fromkeys(s for v in b.values() for s in v))
+    allm = tuple(dict.fromkeys(s for v in b.values() for s in v))
+    if split == "owner":
+        if fno_symbol not in OWNER_SPLIT:
+            return {}
+        own = {PVT: tuple(s for s in allm if s not in PSU_BANKS), PSU: tuple(s for s in allm if s in PSU_BANKS)}
+        m["buckets"] = {k: v for k, v in own.items() if v}
+        return m
+    b[ALL if fno_symbol == "NIFTY" else f"All {len(allm)}"] = allm
     m["buckets"] = b
     return m
 
 
+def owner_unknown(day, fno_symbol: str = "BANKNIFTY") -> list:
+    """Members in neither owner list: counted as private by basket(), so the page flags them."""
+    b = basket(day, fno_symbol)
+    allm = dict.fromkeys(s for v in (b.get("buckets") or {}).values() for s in v)
+    return [s for s in allm if s not in PSU_BANKS and s not in PVT_BANKS]
+
+
 def members(day, bucket: str, fno_symbol: str = "NIFTY") -> tuple:
-    return tuple(basket(day, fno_symbol).get("buckets", {}).get(bucket, ()))
+    """A bucket's members by name, from either cut (the owner names never clash with the size ones)."""
+    for split in ("size", "owner"):
+        got = basket(day, fno_symbol, split).get("buckets", {}).get(bucket)
+        if got:
+            return tuple(got)
+    return ()
 
 
 def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "bucket") -> pd.DataFrame:
@@ -161,10 +210,11 @@ def _member_slot(panel: pd.DataFrame, members: tuple, slot: str, day) -> pd.Data
     return d.assign(symbol=d["symbol"].astype(object), stance=d["stance"].astype(object))
 
 
-def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY") -> pd.DataFrame:
+def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY",
+                 split: str = "size") -> pd.DataFrame:
     """One row per bucket x month (near, next) on `day`."""
     day = pd.Timestamp(ob._day(day))
-    meta = basket(day, fno_symbol)
+    meta = basket(day, fno_symbol, split)
     rows = []
     for bname, mem in (meta.get("buckets") or {}).items():
         mem = tuple(mem)
@@ -248,10 +298,11 @@ def member_board_then(panel: pd.DataFrame, d0, d1, model, mem: tuple) -> pd.Data
 def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: str = "NIFTY") -> pd.DataFrame:
     """What each bucket row of the board on d0 did after it, up to d1 (same basket as d0)."""
     d0, d1 = pd.Timestamp(ob._day(d0)), pd.Timestamp(ob._day(d1))
-    meta = basket(d0, fno_symbol)
     out = []
     for r in said.itertuples():
-        mem = tuple(meta["buckets"][r.bucket])
+        mem = members(d0, r.bucket, fno_symbol)
+        if not mem:
+            continue
         s = bucket_series(panel, mem, r.slot, r.bucket)
         g = s[(s["trade_date"] > d0) & (s["trade_date"] <= d1)]
         lab = g["stance"].to_numpy()

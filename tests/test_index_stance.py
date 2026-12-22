@@ -66,7 +66,7 @@ def test_replay_counts_from_after_d0():
     said = pd.DataFrame([{"bucket": "T", "slot": "near", "stance": s["stance"].iloc[300]}])
     # replay looks the basket up by name: point it at a synthetic one
     orig = xs.basket
-    xs.basket = lambda day, sym="NIFTY": {"buckets": {"T": ("A", "B")}}
+    xs.basket = lambda day, sym="NIFTY", split="size": {"buckets": {"T": ("A", "B")}} if split == "size" else {}
     try:
         rep = xs.bucket_replay(p, said, d0, days.iloc[-1]).iloc[0]
     finally:
@@ -108,3 +108,28 @@ def test_fo_study_failed_bar_and_help_says_so():
     S = xs.FO_STUDY
     assert max(abs(S["ret5_agree_t"]), abs(S["ret10_agree_t"]), abs(S["held_t"]), abs(S["flat_t"])) < 3
     assert "not a confirmation" in ip._OPT_HELP and "EXPIRY" in ip._OPT_HELP
+
+
+def test_bank_nifty_owner_split_covers_every_member_once():
+    d = date(2026, 12, 21)
+    size = xs.basket(d, "BANKNIFTY")
+    own = xs.basket(d, "BANKNIFTY", "owner")["buckets"]
+    allm = [s for k, v in size["buckets"].items() if not k.startswith("All") for s in v]
+    assert set(own) == {xs.PVT, xs.PSU}
+    assert sorted(own[xs.PVT] + own[xs.PSU]) == sorted(allm)          # same stocks, each once
+    assert set(own[xs.PSU]) == {"SBIN", "BANKBARODA", "CANBK", "PNB", "UNIONBANK"}
+    assert "AUBANK" in own[xs.PVT] and "YESBANK" in own[xs.PVT]
+    assert xs.owner_unknown(d) == []
+    assert xs.basket(d, "NIFTY", "owner") == {}                       # Bank Nifty only
+    assert "All 50" in xs.basket(d, "NIFTY")["buckets"]               # size cut unchanged
+    assert xs.members(d, xs.PSU, "BANKNIFTY") == own[xs.PSU]          # members() finds either cut
+    assert xs.members(d, "Top 2", "BANKNIFTY") == size["buckets"]["Top 2"]
+    assert xs.members(d, "nope", "BANKNIFTY") == ()
+
+
+def test_owner_lists_do_not_overlap_and_unknown_is_flagged(monkeypatch):
+    assert not (xs.PSU_BANKS & xs.PVT_BANKS)
+    real = xs.basket
+    monkeypatch.setattr(xs, "basket", lambda day, sym="NIFTY", split="size":
+                        {"buckets": {"Top 2": ("HDFCBANK", "NEWBANK")}} if split == "size" else real(day, sym, split))
+    assert xs.owner_unknown(date(2026, 12, 21)) == ["NEWBANK"]

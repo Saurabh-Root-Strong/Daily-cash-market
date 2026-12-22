@@ -1180,14 +1180,15 @@ def cached_stock_stance_then(d0: date, d1: date, sector: str, sub: str, latest: 
 
 # ── Index Performance: the index's buckets on the futures stance rule ─────────────────────
 @st.cache_data(ttl=_TTL, max_entries=30)
-def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY") -> pd.DataFrame:
-    """One row per bucket x month (near, next) on `trade_date`, plus the equal-weight 'All' basket."""
+def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY", split: str = "size") -> pd.DataFrame:
+    """One row per bucket x month (near, next) on `trade_date`, plus the equal-weight 'All' basket.
+    split="owner": Bank Nifty's Private banks / PSU banks instead."""
     from src.analytics import index_stance as xs
     p = cached_stance_panel(latest)
     if p is None or p.empty:
         return pd.DataFrame()
     model, _ = cached_stance_model(trade_date, latest)
-    return xs.bucket_board(p, trade_date, model, symbol)
+    return xs.bucket_board(p, trade_date, model, symbol, split)
 
 
 @st.cache_data(ttl=_TTL, max_entries=40)
@@ -1203,10 +1204,11 @@ def cached_index_members(trade_date: date, latest: date, bucket: str, symbol: st
 
 
 @st.cache_data(ttl=_TTL, max_entries=20)
-def cached_index_buckets_then(d0: date, d1: date, latest: date, symbol: str = "NIFTY") -> pd.DataFrame:
+def cached_index_buckets_then(d0: date, d1: date, latest: date, symbol: str = "NIFTY",
+                              split: str = "size") -> pd.DataFrame:
     """The bucket board on a back date, with what each row did up to d1 (same basket as d0)."""
     from src.analytics import index_stance as xs
-    said = cached_index_buckets(d0, latest, symbol)
+    said = cached_index_buckets(d0, latest, symbol, split)
     if said is None or said.empty:
         return pd.DataFrame()
     rep = xs.bucket_replay(cached_stance_panel(latest), said, d0, d1, symbol)

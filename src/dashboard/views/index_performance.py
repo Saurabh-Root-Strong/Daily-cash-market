@@ -6,6 +6,7 @@ Index Performance — the first page.
   2  What the index is made of: Top 10 / Next 10 / Rest 30 (and all members, equal weight), each read
      on its NEAR and its NEXT month of stock futures with the same rule. Click a bucket: its stocks
      open right under it. The backtest date above drives this part too.
+  3  Bank Nifty only: the same members by OWNER (Private banks / PSU banks), same columns, same rule.
 
 Numbers: src/analytics/index_stance.py (buckets) and futures_stance.py (books). This file only draws.
 """
@@ -70,6 +71,18 @@ _HELP = {
                      "day). A bucket LONG carried by a few names shows here.",
     "Since the flip": "The bucket's near-month equal-weight move since its label appeared, signed by the side: "
                       "'working' = it went the label's way. A record, not evidence about what comes next.",
+}
+_OS = xs.OWNER_STUDY
+_OWN_HELP = {
+    **_HELP,
+    "Bucket": "Bank Nifty's members split by owner. PSU banks = the Government of India holds the majority (SBI, "
+              "Bank of Baroda, Canara, PNB, Union Bank); Private banks = the rest, AU Small Finance Bank included. "
+              "Same stocks as the table above, cut another way. Click a bucket to open its stocks.",
+    "Index weight": "The bucket's share of Bank Nifty: its members' NSE weights summed. Private banks carry most of "
+                    "the index, so the future mostly follows them. The stance still averages members EQUALLY.",
+    "Near pressure": (f"**Chance the label is still the same 10 sessions from now** — how LONG it lasts, not how far "
+                      f"price goes. Tested walk-forward on these two buckets, 2023-26: AUC {_OS['auc']:.2f} on "
+                      f"{_OS['rows']:,} readings, bands calibrated as below.\n\n" + _BAND_TABLE + "Not a buy / sell signal."),
 }
 _STK_HELP = {
     "Stock": "Bucket member, heaviest in the index first. Click a column title to sort by it instead.",
@@ -213,6 +226,9 @@ def _page(selected_date: date) -> None:
     if latest is not None:
         with st.container(border=True):
             _buckets(sym, view, latest, back=view != day)
+        if sym in xs.OWNER_SPLIT:
+            with st.container(border=True):
+                _buckets(sym, view, latest, back=view != day, split="owner")
     if b:
         # the options read takes seconds on a first visit: it redraws the table once the page is up
         opts, onote = _options_words(view, sym)
@@ -234,6 +250,8 @@ def _page(selected_date: date) -> None:
                 if said is not None and len(said):
                     fa._next_tables(sym, pd.Timestamp(view), day, said, panel)
                 _buckets_then(sym, view, day, latest)
+                if sym in xs.OWNER_SPLIT:
+                    _buckets_then(sym, view, day, latest, split="owner")
 
 
 _BT_KEY = "ip_bt_day"
@@ -397,7 +415,32 @@ def _expiry_line(t: pd.DataFrame) -> str:
     return " · ".join(out)
 
 
-def _bucket_notes(t: pd.DataFrame, day: date, sym: str) -> list:
+def _owner_read(sym: str, day: date, t: pd.DataFrame) -> None:
+    """Owner table: one line when Private and PSU sit on opposite sides, and its how-to-read box."""
+    near = dict(zip(t.loc[t["slot"] == "near", "bucket"], t.loc[t["slot"] == "near", "stance"]))
+    pv, ps = near.get(xs.PVT), near.get(xs.PSU)
+    w = _OS["split_with"]
+    if {pv, ps} == {"long", "short"}:
+        st.markdown(f"**Private {fs.STANCE_CHIP[pv]} · PSU {fs.STANCE_CHIP[ps]} — opposite sides.** Seen on "
+                    f"{_OS['split']:.0%} of sessions since 2022; the Bank Nifty future then read with Private {w[0] * 100:.0f} "
+                    f"in 100, with PSU {w[1] * 100:.0f}, FLAT {w[2] * 100:.0f}. What came next: nothing measurable.")
+    unk = xs.owner_unknown(day, sym)
+    if unk:
+        st.markdown(f":orange[⚠ owner not on record for {', '.join(unk)}: counted as private — check]")
+    with st.expander("How to read this table", icon=":material/info:"):
+        st.caption(
+            "**Description of who is carrying Bank Nifty, not a call.** The same members as the table above, split "
+            "by owner; same rule (21-session equal-weight move, z against its own year), near and next month. "
+            f"Since 2022 Private banks carried the future's label {_OS['pvt_same']:.0%} of days (opposite "
+            f"{_OS['pvt_opp']:.1%}), PSU banks {_OS['psu_same']:.0%} (opposite {_OS['psu_opp']:.1%}): the future "
+            f"mostly follows the private side, which is most of its weight. Pressure works on these buckets as on "
+            f"the others (AUC {_OS['auc']:.2f}). **Tested and found nothing:** PSU off the future's side, Private off "
+            f"it, or the two on opposite sides did not change how long the future's label lasted or where it went "
+            f"next ({_OS['tests']} tests, best t {_OS['best_t']:+.1f}, bar 3). Click a bucket to open its stocks. "
+            "scripts/study_bank_owner_split.py.")
+
+
+def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> list:
     notes = []
     if pd.Timestamp(day).date() < xs.BASE_FROM:
         notes.append(f"basket = NSE's Mar-2026 selection applied backwards: on {day:%d %b %Y} the index held other "
@@ -420,18 +463,26 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str) -> list:
     if diff:
         notes.append(f"near and next read differently for {', '.join(diff)} (they agree on "
                      f"{_ST['near_eq_next']:.0%} of days): the thin next month or the calendar spread")
-    if sym != "NIFTY":
+    if sym != "NIFTY" and split == "size":
         notes.append("buckets cut on the widest gaps in NSE's published weights; the pressure check was run on "
                      "Nifty's buckets")
     return notes
 
 
-def _buckets(sym: str, day: date, latest: date, back: bool = False) -> None:
+def _ids(sym: str, split: str) -> tuple:
+    """(open-bucket state key, widget-key prefix stem) for one table: the size and owner tables of one
+    index never share a tick or an open row."""
+    tag = "" if split == "size" else "o"
+    return f"ip_open_{sym}{tag}", f"ip_b{tag}_{sym}"
+
+
+def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str = "size") -> None:
     name = _INDICES[sym]
-    t = cached_index_buckets(day, latest, sym)
-    meta = xs.basket(day, sym)
+    own = split == "owner"
+    t = cached_index_buckets(day, latest, sym, split)
+    meta = xs.basket(day, sym, split)
     labels = " · ".join(k for k in (meta.get("buckets") or {}) if not k.startswith("All"))
-    st.markdown(f"#### What {name} is made of — {labels}")
+    st.markdown(f"#### {name} by owner — {labels}" if own else f"#### What {name} is made of — {labels}")
     if t is None or t.empty:
         st.caption("No bucket rows for this session: the newest F&O file is still being read into the table — "
                    "try again in a few minutes." if day > latest else "No stock futures rows for this session.")
@@ -441,11 +492,16 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False) -> None:
     names = list(w["bucket"])
     rows = pd.DataFrame([_bucket_cells(r) for r in w.itertuples()])
     rows.insert(1, "Index weight", _bucket_weights(sym, day, names, meta))
-    pick = _resolve(names, f"ip_open_{sym}", f"ip_b_{sym}_{day:%Y%m%d}")
-    _split(rows, names, pick, f"ip_b_{sym}_{day:%Y%m%d}", _HELP, lambda b: _members(sym, b, day, latest))
-    notes = _bucket_notes(t, day, sym)
+    state, stem = _ids(sym, split)
+    pick = _resolve(names, state, f"{stem}_{day:%Y%m%d}")
+    _split(rows, names, pick, f"{stem}_{day:%Y%m%d}", _OWN_HELP if own else _HELP,
+           lambda b: _members(sym, b, day, latest, state))
+    notes = _bucket_notes(t, day, sym, split)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
+    if own:
+        _owner_read(sym, day, t)
+        return
     _early_turn(sym, day, latest, t, back)
     with st.expander("How to read this table", icon=":material/info:"):
         st.caption("**Description of the buckets, not a call.** Stock futures are monthly, so each bucket is read on "
@@ -593,13 +649,13 @@ def _stock_cells(r) -> dict:
             "What OI says": oi if isinstance(oi, str) else "—"}
 
 
-def _members(sym: str, bucket: str, day: date, latest: date) -> None:
+def _members(sym: str, bucket: str, day: date, latest: date, state: str | None = None) -> None:
     m = cached_index_members(day, latest, bucket, sym)
     with st.container(border=True):
         c1, c2 = st.columns([6, 1], vertical_alignment="center")
         c1.markdown(f"**{bucket} — stocks**, near and next month · {day:%d %b %Y}")
         if c2.button("Close", key=f"ip_close_{sym}_{bucket}", icon=":material/close:", width="stretch"):
-            st.session_state[f"ip_open_{sym}"] = None
+            st.session_state[state or f"ip_open_{sym}"] = None
             st.rerun()
         if m is None or m.empty:
             st.caption("No member rows for this session.")
@@ -621,14 +677,15 @@ def _members(sym: str, bucket: str, day: date, latest: date) -> None:
 
 
 # ── back date: the bucket table as it read then, and what followed ─────────────────────────
-def _buckets_then(sym: str, d0: date, d1: date, latest: date) -> None:
+def _buckets_then(sym: str, d0: date, d1: date, latest: date, split: str = "size") -> None:
     panel = cached_stance_panel(latest)
     s = fs.session_on_or_before(panel, sym, d0) if panel is not None and len(panel) else None
     if s is None:
         return
     d0 = s.date()
-    t = cached_index_buckets_then(d0, d1, latest, sym)
-    st.markdown(f"#### Backtest · buckets on {d0:%a %d %b %Y} → {d1:%a %d %b %Y}")
+    t = cached_index_buckets_then(d0, d1, latest, sym, split)
+    what = "by owner" if split == "owner" else "buckets"
+    st.markdown(f"#### Backtest · {what} on {d0:%a %d %b %Y} → {d1:%a %d %b %Y}")
     if t is None or t.empty:
         st.caption(f"No bucket rows on {d0:%d %b %Y}.")
         return
@@ -636,11 +693,14 @@ def _buckets_then(sym: str, d0: date, d1: date, latest: date) -> None:
     w = _wide(t)
     names = list(w["bucket"])
     rows = pd.DataFrame([_then_cells(r, d0, d1) for r in w.itertuples()])
-    prefix = f"ip_bt_{sym}_{d0:%Y%m%d}_{d1:%Y%m%d}"
-    pick = _resolve(names, f"ip_bt_open_{sym}", prefix)
-    helps = {"Bucket": _HELP["Bucket"], **_BT_HELP, "Stocks (near)": "Members' own near-month stances on the back date."}
-    _split(rows, names, pick, prefix, helps, lambda b: _members_then(sym, b, d0, d1, latest))
-    notes = _bucket_notes(t, d0, sym)
+    tag = "" if split == "size" else "o"
+    prefix = f"ip_bt{tag}_{sym}_{d0:%Y%m%d}_{d1:%Y%m%d}"
+    state = f"ip_bt_open_{sym}{tag}"
+    pick = _resolve(names, state, prefix)
+    helps = {"Bucket": (_OWN_HELP if tag else _HELP)["Bucket"], **_BT_HELP,
+             "Stocks (near)": "Members' own near-month stances on the back date."}
+    _split(rows, names, pick, prefix, helps, lambda b: _members_then(sym, b, d0, d1, latest, state))
+    notes = _bucket_notes(t, d0, sym, split)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in dict.fromkeys(notes)))
     with st.expander("How to read the backtest", icon=":material/info:"):
@@ -674,13 +734,13 @@ def _then_cells(r, d0, d1) -> dict:
             "Stocks (near)": cnt}
 
 
-def _members_then(sym: str, bucket: str, d0: date, d1: date, latest: date) -> None:
+def _members_then(sym: str, bucket: str, d0: date, d1: date, latest: date, state: str | None = None) -> None:
     m = cached_index_members_then(d0, d1, latest, bucket, sym)
     with st.container(border=True):
         c1, c2 = st.columns([6, 1], vertical_alignment="center")
         c1.markdown(f"**{bucket} — stocks on {d0:%d %b %Y}** (that day's basket) → {d1:%d %b %Y}")
         if c2.button("Close", key=f"ip_bt_close_{sym}_{bucket}", icon=":material/close:", width="stretch"):
-            st.session_state[f"ip_bt_open_{sym}"] = None
+            st.session_state[state or f"ip_bt_open_{sym}"] = None
             st.rerun()
         if m is None or m.empty or "near_stance" not in m:
             st.caption("No member futures rows on that date.")
