@@ -203,3 +203,16 @@ def test_fetch_live_reads_cmsymbol(tmp_path, monkeypatch):
     f = iw.fetch_live("S_IT")
     assert f is not None
     assert json.loads(f.read_text())["w"] == {"INFY": 60.0, "TCS": 40.0}
+
+
+def test_sector_rows_run_long_to_short_futures_first_then_options():
+    from src.dashboard.views.index_performance import _fo_tags, _sector_order
+    L, F, S = "▲ LONG", "■ FLAT", "▼ SHORT"
+    near = [(S, L), (L, S), (F, S), (L, F), (L, "· QUIET"), (L, L), (F, L), (S, S), (L, L)]
+    rows = pd.DataFrame({"Near futures | options": [_fo_tags(*x) for x in near],
+                         "Next futures | options": [_fo_tags(L, L)] * 9})
+    got = _sector_order(rows, [.5, .5, np.nan, .5, .5, .6, np.nan, .5, .9])
+    assert [near[i] for i in got] == [(L, L), (L, L), (L, F), (L, S), (L, "· QUIET"), (F, L), (F, S), (S, L), (S, S)]
+    assert got[:2] == [8, 5]                                   # same words: higher pressure first
+    rows.at[8, "Next futures | options"] = _fo_tags(L, S)
+    assert _sector_order(rows, [.5] * 9)[:2] == [5, 8]         # then the next month's pair

@@ -12,6 +12,7 @@ Numbers: src/analytics/index_stance.py (buckets) and futures_stance.py (books). 
 """
 from __future__ import annotations
 
+import zlib
 from datetime import date, timedelta
 
 import numpy as np
@@ -215,7 +216,9 @@ _SEC_HELP = {
     "Sector": "An NSE sector index, read through EVERY member that has stock futures that day (NSE's "
               "own weights, saved each night); the count is how many. No sector index has futures of its own, so this is a basket of "
               "stock futures, weighted by NSE's own weights (futures and options both). Click a sector to open its Top / Next / Rest; click a "
-              "bucket there to open its stocks.\n\n" + _SEC_TRACK,
+              "bucket there to open its stocks.\n\n**Order:** near futures LONG, then FLAT, then SHORT; inside each, "
+              "near options LONG, FLAT, SHORT, then no read (QUIET); then the next month the same way, then the "
+              "higher pressure.\n\n" + _SEC_TRACK,
     "Weight covered": "Those F&O stocks' share of the sector index (their NSE weights summed). The rest is members "
                       "with no stock futures. ⚠ thin = under 80%: there the basket tracked its index visibly "
                       "worse (Chemicals 67% covered: 72% same label, Defence 78%: 76%; sectors above 85%: 88% or more).",
@@ -1128,6 +1131,20 @@ def _sectors_page(day: date, latest) -> None:
                 _buckets_then(code, view, day, latest)
 
 
+_SIDE = {"▲ LONG": 0, "■ FLAT": 1, "▼ SHORT": 2}       # anything else (QUIET, settles today, —) = 3, last
+
+
+def _sector_order(rows: pd.DataFrame, pressure: list) -> list:
+    """Row positions from most LONG to most SHORT: near futures, then near options, then the next month's
+    pair, each LONG -> FLAT -> SHORT -> no read; equal rows by near pressure, highest first."""
+    def key(i):
+        side = [_SIDE.get(t[1:], 3) for slot in ("Near", "Next")
+                for t in (rows[f"{slot} futures | options"].iloc[i][0], rows[f"{slot} futures | options"].iloc[i][2])]
+        p = _num(pressure[i])
+        return (*side, -p if np.isfinite(p) else 0.0)
+    return sorted(range(len(rows)), key=key)
+
+
 def _sector_board(day: date, latest: date, back: bool = False) -> None:
     st.markdown("#### F&O sectors — each sector index read through its F&O stocks")
     t, metas = cached_sector_overview(day, latest)
@@ -1172,16 +1189,21 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
         out["No futures (left out)"] = [_left_out(metas[c]) for c in codes]
         return out
 
+    press = list(w["near_pressure"]) if "near_pressure" in w else [np.nan] * len(codes)
     ph = st.empty()
     if st.session_state.get(_SEC_OPEN) is None:   # the options read takes seconds the first time: futures at once
         with ph.container():
-            _draw(cells(None), _SEC_HELP, None)
+            out = cells(None)
+            _draw(out.iloc[_sector_order(out, press)], _SEC_HELP, None)
     with st.spinner(f"Reading {len(allm)} stocks' options…"):
         pos = _positions(day, latest, allm, es) if es else {"_day": day}
     rows = cells(pos)
+    order = _sector_order(rows, press)
+    rows, codes = rows.iloc[order].reset_index(drop=True), [codes[i] for i in order]
     if pos.get("_err"):
         st.caption(f":orange[⚠ options not read ({pos['_err']}): the futures blocks stand]")
-    prefix = f"ip_sec_{day:%Y%m%d}"
+    # a click arrives as a row number: another order gets other widget keys, so it never opens a wrong sector
+    prefix = f"ip_sec_{day:%Y%m%d}_{zlib.crc32('|'.join(codes).encode()):08x}"
     pick = _resolve(codes, _SEC_OPEN, prefix)
     if pick in codes:
         i = codes.index(pick)
