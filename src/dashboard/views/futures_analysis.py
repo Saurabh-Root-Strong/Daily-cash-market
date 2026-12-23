@@ -467,9 +467,10 @@ def _block_color(v: str) -> str:
 
 FUT_HP, OPT_HP = "Futures stance held for | pressure", "Options stance held for | pressure"
 OPT_ST = "Options stance"
-# Index Performance: default px, as the user set them by dragging (23 Dec 2026); together under 1,355, so both
+# Index Performance: default CSS px, as the user set them by dragging (23 Dec 2026; their screen is at 125%, so
+# a screenshot measures 1.25x these); together under the 1,084 px box, so both
 # stances and both held-fors are on screen before the table scrolls
-_IP_W = {"Month": 235, "Traded value ₹ Cr/day": 168, "Futures stance": 187, FUT_HP: 255, OPT_ST: 238, OPT_HP: 265}
+_IP_W = {"Month": 188, "Traded value ₹ Cr/day": 134, "Futures stance": 150, FUT_HP: 204, OPT_ST: 190, OPT_HP: 212}
 
 
 def _held_press(held: str, press: str) -> str:
