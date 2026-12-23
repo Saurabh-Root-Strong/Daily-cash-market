@@ -20,6 +20,7 @@ from src.dashboard.cache.queries import (
     cached_sector_stance_latest,
     cached_sector_stance_panel,
     cached_sector_stance_replay,
+    cached_stock_close,
     cached_stock_search,
     cached_stock_stance_then,
     cached_sub_stance_replay,
@@ -271,6 +272,17 @@ def _style(rows: pd.DataFrame, rel_col: str = "vs market"):
 
 
 _OPEN_BG = "background-color: rgba(59,130,246,0.28); font-weight: 700"
+_CAP = "sp_price_cap"             # 'Price up to ₹' box
+_UNDER = "_sp_under"              # stocks at or under it on the board's day (search index rows)
+
+
+def _cap() -> float | None:
+    v = st.session_state.get(_CAP)
+    return float(v) if v else None
+
+
+def _cap_col() -> str:
+    return f"≤ ₹{_cap():,.0f}"
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
 _W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, "Stance held for": 165,
       "Pressure behind it": 145, "Since the flip": 140, "What changed today": 270, "vs market": 215,
@@ -278,6 +290,10 @@ _W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, "Stance
       "Subsector": 330, "vs sector": 215,
       "Stock": 110, "Price now": 100, "Stance price": 125, "vs peers": 240, "Weight in subsector": 125,
       "Today": 70, "Delivery %": 85}
+
+
+def _cap_col_in(rows: pd.DataFrame) -> bool:
+    return bool(_cap()) and _cap_col() in rows
 
 
 def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_name: str | None = None,
@@ -288,12 +304,19 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
         rows = pd.DataFrame([_stock_cells(r) for r in t.itertuples()])
     else:
         rows = pd.DataFrame([_cells(r, level) for r in t.itertuples()])
+    if "_under" in t and _cap():
+        rows.insert(1, _cap_col(), t["_under"].to_numpy())
     col = {"sector": "Sector", "sub": "Subsector", "stock": "Stock"}[level]
     ids = t["name"] if level == "sub" else t["sector"]
     if key and level in ("sector", "sub"):
         rows[col] = [("▾ " if i == open_name else "▸ ") + v for i, v in zip(ids, rows[col])]
     opened = [v for i, v in zip(ids, rows[col]) if open_name is not None and i == open_name]
     helps = dict({"sub": _SUB_HELP, "stock": _STK_HELP}.get(level, _HELP))
+    if _cap_col_in(rows):
+        helps = {list(helps)[0]: helps[list(helps)[0]],
+                 _cap_col(): "How many of this row's stocks closed at or under the 'Price up to' amount on this "
+                             "session (stocks that printed in the last 21 sessions).",
+                 **{k: v for k, v in list(helps.items())[1:]}}
     if "_next" in t:                         # back date: what each row did afterwards
         nx = pd.DataFrame(list(t["_next"]))
         rows = pd.concat([rows.reset_index(drop=True), nx.reset_index(drop=True)], axis=1)
@@ -406,6 +429,13 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
         if sb is None or sb.empty:
             st.caption("No stock of this subsector printed on this session.")
             return
+        cap, all_n = _cap(), len(sb)
+        if cap:
+            px = pd.to_numeric(sb["px_now"], errors="coerce")
+            sb = sb[(px <= cap) | (sb["sector"].astype(str) == (hl or ""))]
+            if sb.empty:
+                st.caption(f"None of its {all_n} stocks closed at or under ₹{cap:,.0f} on this session.")
+                return
         n = sb["stance"].value_counts()
         liq = sb[sb["liquid"] & (sb["rstance"] != "no data")]
         bits = [f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
@@ -419,6 +449,8 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
             bits.append(f"{ill} illiquid (under ₹1 Cr/day) listed after the others")
         if idle:
             bits.append("no trade this session: " + ", ".join(idle))
+        if cap and len(sb) < all_n:
+            bits.insert(0, f"**{len(sb)} of {all_n}** at or under ₹{cap:,.0f}")
         st.caption(" · ".join(bits))
         _table(sb, "stock", open_name=hl, then=day if mode == "bt" else None)
         st.caption(
@@ -466,6 +498,10 @@ def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl:
             bits.append(f"dragging it: **{lag['name'].iloc[0]}** ({lag['rmom'].iloc[0] * 100:+.1f} pts)")
         st.caption(" · ".join(bits) + (" (leader and dragger picked among baskets of 3+ stocks)"
                                          if len(lead) or len(lag) else "") + " · :blue[**click a row to open its stocks**]")
+        ok = st.session_state.get(_UNDER)
+        if mode != "bt" and ok is not None:
+            cnt = ok[ok["sector"] == sector]["sub"].value_counts()
+            sb = sb.assign(_under=sb["name"].astype(str).map(cnt).fillna(0).astype(int).to_numpy())
         if mode == "bt":
             rp = cached_sub_stance_replay(day, end, sector, latest)
             m = {r.sector: r for r in rp.itertuples()} if rp is not None and len(rp) else {}
@@ -568,7 +604,22 @@ def render_board(selected_date: date) -> None:
     st.session_state["_sp_find_idx"] = idx
     if st.session_state.get(_FIND) is not None and (idx.empty or st.session_state[_FIND] not in idx.index):
         st.session_state[_FIND] = None                    # a stock with no print near this date
-    c1, c2, c3 = st.columns([1, 1.7, 1.5], vertical_alignment="bottom")
+    c1, c2, c3, c4 = st.columns([1, 1.45, 1.35, 0.65], vertical_alignment="bottom")
+    with c4:
+        st.number_input("Price up to ₹", min_value=0.0, value=None, step=50.0, format="%.0f", key=_CAP,
+                        placeholder="any",
+                        help="Only stocks that closed at or under this price on the board's session: each sector "
+                             "and subsector gets a count column, an opened subsector lists only those stocks "
+                             "(the back date uses that day's close). Empty = every stock.")
+    cap = _cap()
+    if cap and not idx.empty:
+        px = cached_stock_close(d0.date()).reindex(idx.index)
+        ok = idx[px <= cap]
+        st.session_state[_UNDER] = ok
+        t = t.assign(_under=t["sector"].astype(str).map(ok["sector"].value_counts()).fillna(0).astype(int).to_numpy())
+    else:
+        ok = None
+        st.session_state[_UNDER] = None
     with c3:
         sym = st.selectbox(
             "Find a stock", options=list(idx.index) if not idx.empty else [], index=None, key=_FIND,
@@ -577,6 +628,9 @@ def render_board(selected_date: date) -> None:
             if x in idx.index else str(x),
             help="Opens the stock's sector, then its subsector, then its stocks with it highlighted — right "
                  "here, no scrolling. Every stock mapped to a sector that traded in the last 21 sessions.")
+    if ok is not None:
+        st.caption(f"**{len(ok)} stocks** closed at or under ₹{cap:,.0f} on {d0:%d %b %Y} · the "
+                   f"'{_cap_col()}' column counts them per sector · open a sector, then a subsector, to see them")
     found = st.container()
     bt = st.container()
     with bt:
