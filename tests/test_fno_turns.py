@@ -98,7 +98,7 @@ def test_stock_record_counts_the_run():
 
 def test_on_live_panel_if_present():
     import glob
-    f = glob.glob("data/futures_stance/panel_v6_*.parquet")
+    f = glob.glob("data/futures_stance/panel_v*_*.parquet")
     if not f:
         pytest.skip("no cached stance panel")
     p = pd.read_parquet(f[0])

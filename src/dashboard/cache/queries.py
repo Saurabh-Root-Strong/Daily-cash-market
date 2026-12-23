@@ -1256,6 +1256,12 @@ def cached_sector_fno_options(trade_date: date, fno_latest: date, symbols: tuple
 
 
 # ── Index Performance: the index's buckets on the futures stance rule ─────────────────────
+def _futures_cash(latest: date):
+    """The F&O stocks' cash returns, for the sessions before a basket member had futures."""
+    from src.analytics.futures_stance import get_cash
+    return get_cash(latest)
+
+
 @st.cache_data(ttl=_TTL, max_entries=30)
 def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY", split: str = "size") -> pd.DataFrame:
     """One row per bucket x month (near, next) on `trade_date`, plus the equal-weight 'All' basket.
@@ -1265,7 +1271,7 @@ def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY", 
     if p is None or p.empty:
         return pd.DataFrame()
     model, _ = cached_stance_model(trade_date, latest)
-    return xs.bucket_board(p, trade_date, model, symbol, split)
+    return xs.bucket_board(p, trade_date, model, symbol, split, cash=_futures_cash(latest))
 
 
 @st.cache_data(ttl=_TTL, max_entries=20)
@@ -1283,7 +1289,7 @@ def cached_sector_overview(trade_date: date, latest: date) -> tuple:
     for c, m in metas.items():
         if not m.get("buckets"):
             continue
-        b = xs.bucket_board(p, trade_date, model, c, only_all=True)
+        b = xs.bucket_board(p, trade_date, model, c, only_all=True, cash=_futures_cash(latest))
         if len(b):
             out.append(b.assign(code=c))
     return (pd.concat(out, ignore_index=True) if out else pd.DataFrame()), metas
@@ -1309,7 +1315,7 @@ def cached_index_buckets_then(d0: date, d1: date, latest: date, symbol: str = "N
     said = cached_index_buckets(d0, latest, symbol, split)
     if said is None or said.empty:
         return pd.DataFrame()
-    rep = xs.bucket_replay(cached_stance_panel(latest), said, d0, d1, symbol)
+    rep = xs.bucket_replay(cached_stance_panel(latest), said, d0, d1, symbol, _futures_cash(latest))
     return said.merge(rep, on=["bucket", "slot"], how="left")
 
 

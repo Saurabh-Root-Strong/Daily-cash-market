@@ -1,0 +1,7 @@
+# F&O companies that merged away before the sector master was built: sector and subsector are taken from `like`,
+# a peer the master holds. The master wins if it ever lists the symbol. Used by src/analytics/sector_stance.py.
+symbol,like,last_session,note
+HDFC,LICHSGFIN,2023-07-12,Housing Development Finance Corp; merged into HDFC Bank
+IDFC,CHOLAHLDNG,2024-10-09,Holding company of IDFC First Bank; merged into it
+MINDTREE,LTM,2022-11-22,Merged into LTI (LTIMindtree; now LTM)
+PEL,BAJFINANCE,2025-09-22,Piramal Enterprises; merged into Piramal Finance. Also held the pharma business until its August 2022 demerger

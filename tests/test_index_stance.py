@@ -206,3 +206,19 @@ def test_basket_opts_reads_renamed_member_under_the_days_name(monkeypatch):
     out = ip._basket_opts("NIFTY", d, date(2026, 12, 21))
     assert {s for s, _ in asked["want"]} == {"TATAMOTORS", "TCS"}
     assert ("TMPV", e) in out and ("TATAMOTORS", e) not in out and ("TCS", e) in out
+
+
+def test_members_without_futures_yet_use_their_cash_returns():
+    p = _panel(drift={"A": .0}, syms=("A", "B", "C"))
+    days = sorted(p["trade_date"].unique())
+    late = p[~(p["symbol"].isin(["B", "C"]) & (p["trade_date"] < days[-30]))]        # B, C joined F&O 30 sessions ago
+    cash = p[p["slot"] == "near"][["symbol", "trade_date", "ret1"]].rename(columns={"ret1": "r"})
+    m = ("A", "B", "C")
+    assert xs.bucket_series(late, m, "near")["stance"].iloc[-1] == "no data"
+    full, got = xs.bucket_series(p, m, "near"), xs.bucket_series(late, m, "near", cash=cash)
+    assert np.allclose(got["z"], full["z"], equal_nan=True) and len(got) == len(full)
+    assert (xs.bucket_series(late, m, "near", cash=cash.assign(r=.5))["ret1"].tail(29) ==
+            full["ret1"].tail(29)).all()                                             # futures are never replaced
+    # the series starts with futures: cash alone makes no rows
+    only = xs.bucket_series(late[late["trade_date"] >= days[-30]], m, "near", cash=cash)
+    assert len(only) == 30 and only["stance"].iloc[-1] != "no data"

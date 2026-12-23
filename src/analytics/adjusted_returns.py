@@ -49,7 +49,7 @@ from pathlib import Path
 import pandas as pd
 
 __all__ = ["ret_sql", "prev_close_sql", "up_sql", "factor_sql", "demerger_sql",
-           "symbol_sql", "bridge_sql", "ca_symbol_map", "back_adjust"]
+           "open_gap_sql", "symbol_sql", "bridge_sql", "ca_symbol_map", "back_adjust"]
 
 # used when the config file or the database cannot be read
 _FALLBACK = {"ZOMATO": "ETERNAL", "TATAMOTORS": "TMPV"}
@@ -127,6 +127,11 @@ def ret_sql(a: str = "daily_data") -> str:
     """Adjusted one-day % return. NULL when prev_close is 0 or missing."""
     pc = prev_close_sql(a)
     return f"(({a}.close_price - ({pc})) / NULLIF(({pc}), 0) * 100)"
+
+
+def open_gap_sql(a: str = "daily_data") -> str:
+    """The open against the adjusted previous close, as a fraction. NULL when either is missing."""
+    return f"(NULLIF({a}.open_price, 0) / NULLIF(({prev_close_sql(a)}), 0) - 1)"
 
 
 def up_sql(a: str = "daily_data") -> str:

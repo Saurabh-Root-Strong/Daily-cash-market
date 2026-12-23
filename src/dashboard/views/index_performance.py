@@ -677,10 +677,8 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> 
                      "(not in F&O yet, or an ex-date) — the average is over the rest")
     if (t["stance"] == "no data").any():
         nd = ", ".join(dict.fromkeys(t.loc[t["stance"] == "no data", "bucket"]))
-        notes.append(f"no stance for {nd}: the rule needs about {fs.WARMUP} sessions of futures history from at "
-                     f"least {xs.QUORUM:.0%} of the members (several joined F&O later)" if sec else
-                     f"no bucket stance yet: the rule needs about {fs.WARMUP} sessions of "
-                     "futures history and the F&O record starts 03 Jan 2022")
+        notes.append(f"no stance for {nd}: under {xs.QUORUM:.0%} of its stocks had a futures return on enough of the "
+                     "sessions the rule reads (several joined F&O later)")
     near = t[t["slot"] == "near"]
     if len(near) and int(near["left"].iloc[0]) == 0:
         notes.append("the near month settles today: from the next session 'near' is the current next month")

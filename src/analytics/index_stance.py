@@ -200,18 +200,51 @@ def members(day, bucket: str, fno_symbol: str = "NIFTY") -> tuple:
     return ()
 
 
+def with_cash(p: pd.DataFrame, cash: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Near / next rows `p` plus each stock's adjusted cash return on sessions it had NO futures, and on the
+    first session of a stint (no futures close to compare with): the stock-level rule's own stand-in
+    (futures_stance._with_cash). Futures returns are never replaced. Added rows carry no open interest or
+    turnover (NaN), so they vote on price only."""
+    if cash is None or cash.empty or p.empty:
+        return p
+    p = p.assign(symbol=p["symbol"].astype(str), slot=p["slot"].astype(str), ret1=p["ret1"].astype("float64"))
+    end = p["trade_date"].max()
+    c = cash.loc[cash["r"].notna() & (cash["trade_date"] <= end), ["symbol", "trade_date", "r"]]
+    c = c[c["symbol"].isin(set(p["symbol"]))].assign(symbol=lambda d: d["symbol"].astype(str))
+    if c.empty:
+        return p
+    has = p[["symbol", "trade_date"]].drop_duplicates()
+    cal = pd.DatetimeIndex(sorted(set(c["trade_date"]) | set(has["trade_date"])))
+    had = set(zip(has["symbol"], cal.get_indexer(has["trade_date"])))
+    at = list(zip(c["symbol"], cal.get_indexer(c["trade_date"])))
+    fut = np.array([x in had for x in at], dtype=bool)
+    start = c[fut & np.array([(s, i - 1) not in had for s, i in at], dtype=bool)]
+    if len(start):
+        k = p[["symbol", "trade_date"]].merge(start, on=["symbol", "trade_date"], how="left")["r"]
+        p["ret1"] = p["ret1"].fillna(pd.Series(k.to_numpy(dtype="float64"), index=p.index))
+    gone = c[~fut].rename(columns={"r": "ret1"})
+    if gone.empty:
+        return p
+    add = [gone.assign(slot=s, oi_dir=np.nan, turn=np.nan) for s in SLOTS]
+    return pd.concat([p, *add], ignore_index=True)
+
+
 def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "bucket",
-                  weights: Optional[dict] = None) -> pd.DataFrame:
+                  weights: Optional[dict] = None, cash: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """The bucket's synthetic month series and its stance, every session on record.
 
     Columns: trade_date, ret1 (mean of members' month returns: equal weight, or `weights` {symbol: w}
     renormalised over the members that have a return that day), n (members with one), oi_dir (net OI
     word of the members, ±1 or 0), mom, z, stance, plus symbol/slot for fs helpers.
     Weighted: also needs W_QUORUM of the total weight present that day (a missing heavyweight is not
-    papered over by the small names)."""
+    papered over by the small names).
+    `cash` (fs.get_cash): returns for a member's sessions before it had futures. They feed the rule; the
+    series itself still starts with the first session any member had futures."""
     p = panel[(panel["slot"] == slot) & panel["symbol"].isin(members)]
     if p.empty:
         return pd.DataFrame()
+    p = with_cash(p, cash)
+    p = p[p["slot"] == slot]
     r = p["ret1"].astype("float64")
     has = r.notna().to_numpy()
     w = (p["symbol"].astype(str).map(weights).astype("float64").fillna(0.0).to_numpy() if weights
@@ -219,9 +252,10 @@ def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "b
     g = pd.DataFrame({"trade_date": p["trade_date"].to_numpy(), "wr": np.where(has, r.to_numpy() * w, 0.0),
                       "wh": np.where(has, w, 0.0), "has": has,
                       "od": p["oi_dir"].astype("float64").fillna(0).to_numpy(),
+                      "live": p["oi_dir"].notna().to_numpy(),
                       "turn": p["turn"].astype("float64").to_numpy()})
     a = g.groupby("trade_date").agg(wr=("wr", "sum"), wh=("wh", "sum"), n=("has", "sum"), od=("od", "sum"),
-                                    rows=("od", "size"), turn=("turn", "sum")).reset_index()
+                                    rows=("live", "sum"), turn=("turn", "sum")).reset_index()
     a["ret1"] = a["wr"] / a["wh"].replace(0, np.nan)
     need = max(2, int(np.ceil(QUORUM * len(members))))
     a.loc[a["n"] < need, "ret1"] = np.nan
@@ -239,7 +273,7 @@ def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "b
     a["stance"] = np.where(a["z"].isna() | a["stale"], "no data",
                            np.where(a["z"].abs() < fs.DEAD, "flat", np.where(a["z"] > 0, "long", "short")))
     a["symbol"], a["slot"] = name, slot
-    return a.drop(columns=["od", "rows"])
+    return a[a["rows"] > 0].drop(columns=["od", "rows"]).reset_index(drop=True)
 
 
 def _press(s: pd.DataFrame, model) -> float:
@@ -260,7 +294,7 @@ def _member_slot(panel: pd.DataFrame, members: tuple, slot: str, day) -> pd.Data
 
 
 def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY",
-                 split: str = "size", only_all: bool = False) -> pd.DataFrame:
+                 split: str = "size", only_all: bool = False, cash: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """One row per bucket x month (near, next) on `day`. only_all: just the equal-weight 'All' bucket
     (the F&O sectors overview reads one row per sector)."""
     day = pd.Timestamp(ob._day(day))
@@ -270,12 +304,13 @@ def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY"
     allm = {s for v in (meta.get("buckets") or {}).values() for s in v}
     if allm:                     # every step below filters by members: cut the 1M-row panel once
         panel = panel[panel["symbol"].isin(allm) & (panel["trade_date"] <= day)]
+        cash = cash[cash["symbol"].isin(allm)] if cash is not None else None
     rows = []
     for bname, mem in (meta.get("buckets") or {}).items():
         mem = tuple(mem)
         wts = (meta.get("cap") or {}).get(bname)
         for slot in SLOTS:
-            s = bucket_series(panel, mem, slot, bname, wts)
+            s = bucket_series(panel, mem, slot, bname, wts, cash)
             s = s[s["trade_date"] <= day] if len(s) else s
             if s.empty or s["trade_date"].iloc[-1] != day:
                 continue
@@ -352,7 +387,8 @@ def member_board_then(panel: pd.DataFrame, d0, d1, model, mem: tuple) -> pd.Data
     return t.merge(pd.DataFrame(extra), on="symbol", how="left")
 
 
-def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: str = "NIFTY") -> pd.DataFrame:
+def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: str = "NIFTY",
+                  cash: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """What each bucket row of the board on d0 did after it, up to d1 (same basket as d0)."""
     d0, d1 = pd.Timestamp(ob._day(d0)), pd.Timestamp(ob._day(d1))
     out = []
@@ -360,7 +396,7 @@ def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: s
         mem = members(d0, r.bucket, fno_symbol)
         if not mem:
             continue
-        s = bucket_series(panel, mem, r.slot, r.bucket, (basket(d0, fno_symbol).get("cap") or {}).get(r.bucket))
+        s = bucket_series(panel, mem, r.slot, r.bucket, (basket(d0, fno_symbol).get("cap") or {}).get(r.bucket), cash)
         g = s[(s["trade_date"] > d0) & (s["trade_date"] <= d1)]
         lab = g["stance"].to_numpy()
         ret = np.nan_to_num(g["ret1"].to_numpy(dtype="float64"))

@@ -19,7 +19,6 @@ stock's own month row. scripts/study_sector_fno.py measures it.
 """
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
 from src.analytics import futures_stance as fs
@@ -71,29 +70,6 @@ def month_rows(panel: pd.DataFrame, day, names: dict | None = None) -> pd.DataFr
     return p[["symbol", "fut", "slot", "expiry", "stance"]].astype({"slot": str, "stance": str})
 
 
-def _with_cash(p: pd.DataFrame, stocks: pd.DataFrame, first, day) -> pd.DataFrame:
-    """`p` (near / next rows) plus the stock's adjusted cash return on sessions it had NO futures, and on the
-    first session of a stint (no futures close to compare with). Futures returns are never replaced."""
-    c = stocks[(stocks["trade_date"] >= first) & (stocks["trade_date"] <= day)]
-    cal = pd.DatetimeIndex(sorted(c["trade_date"].unique()))
-    c = c[["symbol", "trade_date", "r"]].assign(symbol=c["symbol"].astype(str))
-    c = c[c["symbol"].isin(set(p["symbol"])) & c["r"].notna()]
-    has = p[["symbol", "trade_date"]].drop_duplicates()
-    c = c.merge(has.assign(_f=1), on=["symbol", "trade_date"], how="left")
-    c["i"] = cal.get_indexer(c["trade_date"])
-    had = set(zip(has["symbol"], cal.get_indexer(has["trade_date"])))
-    gone = c[c["_f"].isna()]
-    start = c[c["_f"].notna() & np.array([(s, i - 1) not in had and i > 0 for s, i in zip(c["symbol"], c["i"])], dtype=bool)]
-    if len(start):
-        k = p.merge(start[["symbol", "trade_date", "r"]], on=["symbol", "trade_date"], how="left")
-        p = p.assign(ret1=p["ret1"].astype(float).fillna(pd.Series(k["r"].to_numpy(), index=p.index)))
-    if gone.empty:
-        return p
-    add = [gone.assign(slot=s, ret1=gone["r"], oi_dir=0.0, turn=0.0)[["symbol", "slot", "trade_date", "ret1", "oi_dir",
-                                                                    "turn"]] for s in xs.SLOTS]
-    return pd.concat([p.assign(slot=p["slot"].astype(str)), *add], ignore_index=True)
-
-
 def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = None, names: dict | None = None) -> dict:
     """{row key: {"members": {symbol: weight}, "near": stance | None, "next": ...}}: futures only.
     None = under MIN_STOCKS members that month; 'no data' = the rule could not read the basket yet.
@@ -110,7 +86,8 @@ def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = Non
     used = {s for w in grp.values() for s in w} & has["near"]
     p = p[p["symbol"].isin(used)]
     if stocks is not None and len(p):
-        p = _with_cash(p, stocks, first, day)
+        c = stocks[(stocks["trade_date"] >= first) & (stocks["trade_date"] <= day)]
+        p = xs.with_cash(p, c[["symbol", "trade_date", "r"]].assign(symbol=c["symbol"].astype(str)))
     by = {k: g for k, g in p.groupby("symbol", observed=True)}
     out = {}
     for key, w in grp.items():

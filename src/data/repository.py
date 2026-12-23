@@ -77,7 +77,7 @@ class MarketDataRepository:
         if df.empty:
             return 0
         trade_date = df["trade_date"].iloc[0]
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             conn.execute("DELETE FROM daily_data WHERE trade_date = ?", [trade_date])
             conn.register("_upsert_df", df)
             conn.execute("INSERT INTO daily_data SELECT * FROM _upsert_df")
@@ -130,7 +130,7 @@ class MarketDataRepository:
             return 0
         dates = df["trade_date"].unique().tolist()
         ph = ", ".join("?" * len(dates))
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             conn.execute(f"DELETE FROM fao_participant WHERE trade_date IN ({ph})", dates)
             conn.register("_fao_df", df)
             conn.execute("""
@@ -160,7 +160,7 @@ class MarketDataRepository:
             return 0
         dates = df["trade_date"].unique().tolist()
         ph = ", ".join("?" * len(dates))
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             conn.execute(f"DELETE FROM fii_derivatives_stats WHERE trade_date IN ({ph})", dates)
             conn.register("_fii_stats_df", df)
             conn.execute("""
@@ -232,7 +232,7 @@ class MarketDataRepository:
             df["open_interest"] = df["open_interest"].clip(lower=0)
         dates = df["trade_date"].unique().tolist()
         ph = ", ".join("?" * len(dates))
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             self._check_fno_sanity(conn, df)     # before the DELETE -- see the gate above
             df = self._settle_to_prev_close(conn, df)
             conn.execute(f"DELETE FROM fno_bhavcopy WHERE trade_date IN ({ph})", dates)
@@ -296,7 +296,7 @@ class MarketDataRepository:
             return 0
         dates = df["trade_date"].unique().tolist()
         ph = ", ".join("?" * len(dates))
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             conn.execute(f"DELETE FROM fpi_nsdl_flows WHERE trade_date IN ({ph})", dates)
             conn.register("_fpi_df", df)
             conn.execute("""
@@ -317,7 +317,7 @@ class MarketDataRepository:
                 df = df.copy(); df[c] = None
         dates = df["trade_date"].unique().tolist()
         ph = ", ".join("?" * len(dates))
-        with self._cm.connect() as conn:
+        with self._cm.transaction() as conn:
             conn.execute(f"DELETE FROM fii_dii_cash WHERE trade_date IN ({ph})", dates)
             conn.register("_fiidii_df", df)
             conn.execute("""

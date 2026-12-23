@@ -70,7 +70,7 @@ def test_sessions_before_fno_take_the_cash_return_and_futures_are_never_replaced
     g = {"s": {"A": .5, "B": .5}}
     assert sf.board(p, DAY, g)["s"]["near"] == "no data"
     assert sf.board(p, DAY, g, _cash({"A": -.01, "B": -.01}))["s"]["near"] == "long"      # cash falls, futures rule
-    full = sf._with_cash(sf._filed(p, None), _cash({"A": 0., "B": 0.}), DAYS[0], DAY)
+    full = sf.xs.with_cash(sf._filed(p, None), _cash({"A": 0., "B": 0.}))
     assert not full.duplicated(["symbol", "slot", "trade_date"]).any() and len(full) == 2 * 2 * len(DAYS)
 
 

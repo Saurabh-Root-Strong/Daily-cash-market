@@ -60,7 +60,8 @@ OI_DEAD = 0.05          # |excess| under 5% in log terms = open interest as usua
 RANK_N, RANK_MIN = 120, 40
 PRESS_H = 10
 PRESS_MIN_FIT = 2000
-MAX_RET = 0.30          # a futures close 30% from the previous one is a change of units
+MAX_RET = 0.30          # a futures close 30% from the previous one is a change of units ...
+CONFIRM = 0.05          # ... unless the stock's own cash move that day agrees within this (`_confirmed`)
 SLOTS = ("all", "near", "next", "far")
 
 STANCE_CHIP = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT", "no data": "—"}
@@ -213,8 +214,9 @@ def _cash(start, end, ren: dict) -> pd.DataFrame:
     empty = pd.DataFrame({"symbol": pd.Series(dtype=object), "trade_date": pd.Series(dtype="datetime64[ns]"),
                           "r": pd.Series(dtype="float64")})
     try:
-        from src.analytics.adjusted_returns import ret_sql
-        x = query_dataframe(f"""SELECT b.symbol, b.trade_date, {ret_sql('b')} / 100.0 r FROM daily_data b
+        from src.analytics.adjusted_returns import open_gap_sql, ret_sql
+        x = query_dataframe(f"""SELECT b.symbol, b.trade_date, {ret_sql('b')} / 100.0 r, {open_gap_sql('b')} gap
+                                FROM daily_data b
                                 WHERE b.series = 'EQ' AND b.trade_date >= ? AND b.trade_date <= ?""",
                             [start, end])
     except Exception:                                                  # noqa: BLE001 - no bridge
@@ -242,9 +244,11 @@ def _cash(start, end, ren: dict) -> pd.DataFrame:
     x["trade_date"] = pd.to_datetime(x["trade_date"]).astype("datetime64[ns]")
     x["r"] = pd.to_numeric(x["r"], errors="coerce").astype("float64")
     x = x.drop_duplicates(["symbol", "trade_date"], keep="last")
-    # the futures rule's guard: a 30% close-to-close is read as a change of units, not a move
-    x["r"] = x["r"].where(x["r"].abs() < MAX_RET)
-    return x.reset_index(drop=True)
+    # the futures rule's guard: a 30% close-to-close is a change of units, unless the stock opened near its
+    # previous close and traded there (POLICYBZR 24 Sep 2026: open -10%, close -36%)
+    gap = pd.to_numeric(x["gap"], errors="coerce").abs()
+    x["r"] = x["r"].where((x["r"].abs() < MAX_RET) | (gap <= ob.ADJ_JUMP))
+    return x.drop(columns="gap").reset_index(drop=True)
 
 
 def _with_cash(a: pd.DataFrame, cash: Optional[pd.DataFrame]) -> pd.DataFrame:
@@ -296,7 +300,18 @@ def _with_cash(a: pd.DataFrame, cash: Optional[pd.DataFrame]) -> pd.DataFrame:
 
 
 # ── panel ─────────────────────────────────────────────────────────────────────────────────
-def build_panel(end) -> pd.DataFrame:
+def _confirmed(r: pd.DataFrame, ret: pd.Series, cash: pd.DataFrame) -> np.ndarray:
+    """Futures moves of MAX_RET or more that the stock itself made in cash that day (within CONFIRM)."""
+    if cash is None or cash.empty:
+        return np.zeros(len(r), dtype=bool)
+    big = cash.loc[cash["r"].abs() >= MAX_RET - CONFIRM, ["symbol", "trade_date", "r"]]
+    if big.empty:
+        return np.zeros(len(r), dtype=bool)
+    c = r[["symbol", "trade_date"]].merge(big, on=["symbol", "trade_date"], how="left")["r"].to_numpy(dtype="float64")
+    return np.abs(ret.to_numpy(dtype="float64") - c) <= CONFIRM
+
+
+def build_panel(end, with_cash: bool = False):
     """One row per symbol x session x slot ('all', 'near', 'next', 'far'), every reading causal.
 
     Columns: symbol, inst, slot, trade_date, expiry, left (sessions to expiry, 0 on the day), age
@@ -305,7 +320,7 @@ def build_panel(end) -> pd.DataFrame:
     and the derived mom / z / stance / oi words (see `_derive`)."""
     r = _raw(end)
     if r.empty:
-        return pd.DataFrame()
+        return (pd.DataFrame(), pd.DataFrame()) if with_cash else pd.DataFrame()
     cal = np.array(sorted(r["trade_date"].unique()), dtype="datetime64[ns]")
     pos = pd.Series(np.arange(len(cal)), index=pd.DatetimeIndex(cal))
     r["i"] = r["trade_date"].map(pos).astype(int)
@@ -332,7 +347,9 @@ def build_panel(end) -> pd.DataFrame:
     c0, p0, o0 = g["close_price"].shift(), g["contracts"].shift(), g["open_interest"].shift()
     ok = adj & (r["contracts"] > 0) & (p0 > 0) & (r["close_price"] > 0) & (c0 > 0) & ~r["unit"]
     ret = (r["close_price"] / c0 - 1).where(ok)
-    r["ret1"] = ret.where(ret.abs() < MAX_RET)
+    c0_ = (pd.Timestamp(cal[0]) - pd.Timedelta(days=int(CASH_BACK * 1.6))).date()
+    cash = _cash(c0_, last.date(), ren)
+    r["ret1"] = ret.where((ret.abs() < MAX_RET) | _confirmed(r, ret, cash))
     first = g.cumcount() == 0
     r["age"] = g.cumcount()
     # a month's own change: against its previous session; a month listed today brings all its OI
@@ -381,8 +398,10 @@ def build_panel(end) -> pd.DataFrame:
                           "open_interest": "oi"})
     a["settle"] = (a["slot"] == "all") & (a["left"] == 0)
     a = a.sort_values(["symbol", "slot", "trade_date"]).reset_index(drop=True)
-    c0 = (pd.Timestamp(cal[0]) - pd.Timedelta(days=int(CASH_BACK * 1.6))).date()
-    return _derive(a, _cash(c0, last.date(), ren))
+    a = _derive(a, cash)
+    if not with_cash:
+        return a
+    return a, cash[cash["symbol"].isin(set(a.loc[a["inst"] == "FUTSTK", "symbol"]))].reset_index(drop=True)
 
 
 def _rescale_units(r: pd.DataFrame, known: dict | None = None) -> pd.DataFrame:
@@ -666,7 +685,7 @@ def _cache_dir():
     return d
 
 
-SCHEMA = 6      # bump on any change to how the panel is built: a cached file from older code is not reused
+SCHEMA = 7      # bump on any change to how the panel is built: a cached file from older code is not reused
 _KEEP = ["symbol", "inst", "slot", "trade_date", "expiry", "left", "lf", "age", "ret1", "px", "turn", "vol",
          "oi", "d_oi", "oi_raw", "d_oi_raw", "unit", "settle", "stale", "mom", "z", "stance", "vol21", "vol63",
          "cash_n", "f_since", "oi_rel",
@@ -712,19 +731,48 @@ def get_panel(end: Optional[date] = None) -> pd.DataFrame:
     else:
         p = None
     if p is None:
-        p = build_panel(end)
+        p, cash = build_panel(end, with_cash=True)
         if p.empty:
             return p
+        tmp = _cash_file(key).with_suffix(".tmp")
+        cash.to_parquet(tmp, index=False)
+        tmp.replace(_cash_file(key))
         p = _compact(p[_KEEP])
         tmp = f.with_suffix(".tmp")
         p.to_parquet(tmp, index=False)
         tmp.replace(f)
-        for old in _cache_dir().glob("panel_*.parquet"):
-            if old != f:
+        for old in [*_cache_dir().glob("panel_*.parquet"), *_cache_dir().glob("cash_*.parquet")]:
+            if old not in (f, _cash_file(key)):
                 old.unlink(missing_ok=True)
     _MEM.clear()
     _MEM[key] = p
     return p
+
+
+def _cash_file(key: str):
+    return _cache_dir() / f"cash_{key}.parquet"
+
+
+_CASH_MEM: dict = {}
+
+
+def get_cash(end: Optional[date] = None) -> pd.DataFrame:
+    """symbol, trade_date, r: the F&O stocks' adjusted cash returns the panel was built with (`_cash`), for a
+    basket whose member had no futures yet. Empty if the file is missing: the basket is then futures only."""
+    end = end or latest_session()
+    empty = pd.DataFrame({"symbol": pd.Series(dtype=object), "trade_date": pd.Series(dtype="datetime64[ns]"),
+                          "r": pd.Series(dtype="float64")})
+    if end is None:
+        return empty
+    key = file_stamp(end)
+    if key not in _CASH_MEM:
+        try:
+            c = pd.read_parquet(_cash_file(key))
+        except Exception:                                              # noqa: BLE001 - not kept: retried next call
+            return empty
+        _CASH_MEM.clear()
+        _CASH_MEM[key] = c
+    return _CASH_MEM[key]
 
 
 def _compact(p: pd.DataFrame) -> pd.DataFrame:

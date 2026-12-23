@@ -11,7 +11,7 @@ price is BUILT from its stocks. Traps that walks into, each handled here:
 
 1. CORPORATE ACTIONS. `daily_data.prev_close` is raw: a 1:1 bonus is a -50% "crash" in that stock
    and a dent in its whole sector. Returns come from `adjusted_returns.ret_sql`, the one allowed
-   definition; anything still beyond MAX_RET is a change of units or a relisting, not a move.
+   definition; anything still beyond MAX_RET that also OPENED that far off is a change of units.
 2. ONE STOCK IS NOT A SECTOR. Weighting by turnover makes Telecom = BHARTIARTL (up to 48% of the
    sector's rupees) and the sector's verdict that stock's shadow. Each stock's weight is capped at
    W_CAP of the sector and the excess is shared out over the rest (water-filling); a basket too
@@ -28,8 +28,8 @@ price is BUILT from its stocks. Traps that walks into, each handled here:
    shows (`_printed_changes`) chain old to new, or the old name falls out of its sector for the years
    before the rename.
 7. MEMBERSHIP IS TODAY'S. The canonical taxonomy is a current map applied to the past: a company
-   that delisted or merged before it was mapped is not in its sector's history (HDFC Ltd. is not in
-   Financial Services before July 2023). That is a survivor tilt in the history; the study measures
+   that delisted or merged before it was mapped is not in its sector's history, except the four that
+   had futures (config/merged_companies.csv: HDFC, IDFC, MINDTREE, PEL). That is a survivor tilt in the history; the study measures
    how much of each year's turnover the map covers (80% in 2018, 95% in 2026).
 """
 from __future__ import annotations
@@ -41,6 +41,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from src.analytics.options_board import ADJ_JUMP
 from src.data.repository import query_dataframe
 
 MOM_N = 21              # the move the stance is read on, in sessions
@@ -51,7 +52,7 @@ WARMUP = MOM_MIN + Z_MIN
 W_WIN, W_MIN = 21, 5    # trailing sessions behind a stock's weight
 W_CAP = 0.20            # most of a sector one stock may carry
 LIQ_MIN = 1.0           # Rs Cr/day (trailing median): under it a stock does not vote in the move
-MAX_RET = 0.35          # an adjusted close-to-close beyond this is a change of units, not a move
+MAX_RET = 0.35          # an adjusted close-to-close beyond this must have opened inside ADJ_JUMP to be a move
 MIN_NAMES = 5           # fewer voting stocks than this = a thin basket
 PRESS_H = 10
 PRESS_MIN_FIT = 2000
@@ -64,6 +65,7 @@ REL_CHIP = {"long": "leading", "short": "lagging", "flat": "in line", "no data":
 
 
 _CHANGES_FILE = Path(__file__).resolve().parents[2] / "config" / "symbol_changes.csv"
+_MERGED_FILE = _CHANGES_FILE.with_name("merged_companies.csv")
 
 
 def _file_crc(f: Path) -> int:
@@ -151,9 +153,22 @@ def _names() -> dict:
     return _NAMES_MEM[key]
 
 
+def _merged() -> dict:
+    """{merged F&O company: the listed peer whose sector and subsector it takes} (config/merged_companies.csv)."""
+    try:
+        m = pd.read_csv(_MERGED_FILE, comment="#", dtype=str)
+        return dict(zip(m["symbol"].str.strip(), m["like"].str.strip()))
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def _with_merged(m: dict) -> dict:
+    return {**{s: m[p] for s, p in _merged().items() if p in m}, **m}
+
+
 def _sector_map() -> dict:
     m = query_dataframe("SELECT symbol, sector FROM v_sector_master WHERE sector IS NOT NULL", [])
-    return {s: x for s, x in zip(m["symbol"].astype(str), m["sector"].astype(str)) if x not in EXCLUDE}
+    return _with_merged({s: x for s, x in zip(m["symbol"].astype(str), m["sector"].astype(str)) if x not in EXCLUDE})
 
 
 SEP = " › "             # sector › subsector, the subsector panel's group key
@@ -173,8 +188,8 @@ def _sub_map() -> dict:
                  USING (symbol)""", [])
     except Exception:                                                  # noqa: BLE001 - no segment table
         m = query_dataframe("SELECT symbol, industry sub FROM v_sector_master", [])
-    return {s: (x if isinstance(x, str) and x else UNCLASSIFIED)
-            for s, x in zip(m["symbol"].astype(str), m["sub"])}
+    return _with_merged({s: (x if isinstance(x, str) and x else UNCLASSIFIED)
+                         for s, x in zip(m["symbol"].astype(str), m["sub"])})
 
 
 _MERGE_FILE = Path(__file__).resolve().parents[2] / "config" / "subsector_merge.csv"
@@ -191,15 +206,15 @@ def _sub_merge() -> dict:
 
 
 def _raw(end) -> pd.DataFrame:
-    from src.analytics.adjusted_returns import ret_sql
+    from src.analytics.adjusted_returns import open_gap_sql, ret_sql
     r = query_dataframe(
         f"""SELECT b.symbol, b.trade_date, {ret_sql('b')} / 100.0 r, b.turnover_lacs / 100.0 turn,
-                   b.deliv_per
+                   b.deliv_per, {open_gap_sql('b')} gap
             FROM daily_data b WHERE b.series = 'EQ' AND b.trade_date <= ?""", [end])
     if r.empty:
         return r
     r["trade_date"] = pd.to_datetime(r["trade_date"]).astype("datetime64[ns]")
-    for c in ("r", "turn", "deliv_per"):
+    for c in ("r", "turn", "deliv_per", "gap"):
         r[c] = pd.to_numeric(r[c], errors="coerce").astype("float64")
     return r
 
@@ -238,7 +253,12 @@ def build_stocks(end) -> pd.DataFrame:
     g = r.groupby("symbol", sort=False)
     gap = g["i"].diff() != 1                         # first row, or back after missing sessions
     r.loc[gap, "r"] = np.nan
-    r.loc[r["r"].abs() >= MAX_RET, "r"] = np.nan
+    # beyond MAX_RET: a change of units already OPENS there (PHILIPCARB's split -80%, M&M Financial's rights
+    # -41%); a real fall or rise opens inside its price band and trades there (POLICYBZR 24 Sep 2026: open
+    # -10%, close -36%; Yes Bank 6 Mar 2020: -10%, -56%) and is kept
+    r.loc[(r["r"].abs() >= MAX_RET) & ~(r["gap"].abs() <= ADJ_JUMP), "r"] = np.nan
+    r = r.drop(columns="gap")
+    g = r.groupby("symbol", sort=False)
     # weight: median turnover over the W_WIN sessions BEFORE today
     prev = g["turn"].shift()
     r["w0"] = _roll(prev, [r["symbol"]], W_WIN, W_MIN, "median")
@@ -930,7 +950,7 @@ def replay(panel: pd.DataFrame, d0, d1, said: pd.DataFrame) -> pd.DataFrame:
 
 
 # ── cache: built once per cash file and kept on disk ─────────────────────────────────────────
-SCHEMA = 6      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
+SCHEMA = 7      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
                 # 4: duplicate subsector names merged, config/subsector_merge.csv, 5: every stock row
                 # kept with turnover / delivery / liquidity -- the stock drill-down)
 _KEEP_S = ["symbol", "sector", "sub", "trade_date", "i", "r", "w", "w_sub", "vote",
@@ -969,7 +989,7 @@ def file_stamp(day) -> str:
         v.append(int(g["h"].iloc[0] or 0))
     except Exception:                                                  # noqa: BLE001
         v.append(0)
-    v += [_file_crc(_MERGE_FILE), _file_crc(_CHANGES_FILE)]
+    v += [_file_crc(_MERGE_FILE), _file_crc(_CHANGES_FILE), _file_crc(_MERGED_FILE)]
     return f"v{SCHEMA}_{pd.Timestamp(day):%Y%m%d}_" + "_".join(str(x) for x in v)
 
 

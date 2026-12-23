@@ -131,6 +131,19 @@ class ConnectionManager:
         finally:
             conn.close()
 
+    @contextmanager
+    def transaction(self) -> Generator[duckdb.DuckDBPyConnection, None, None]:
+        """connect() with everything inside kept or nothing: a day is deleted and re-written as one step,
+        so a failed insert or a killed process leaves the stored day as it was."""
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+
     def raw_connection(self) -> duckdb.DuckDBPyConnection:
         """
         Non-managed connection for Streamlit's @st.cache_resource.
