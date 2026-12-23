@@ -129,7 +129,7 @@ _STK_HELP = {
              "pressure, SHORT, FLAT, then stocks too new for a reading. Today's symbol; renames are chained.",
     "Price now": "The stock's closing price on this board's session (NSE cash file, EQ series).",
     "Stance price": "The closing price on the session the CURRENT label appeared (the date in 'Stance held "
-                    "for') -- the price the stance was given at, read after that day's close. If a split, bonus "
+                    "for | pressure') -- the price the stance was given at, read after that day's close. If a split, bonus "
                     "or demerger came after it, the price is put on TODAY's share basis so it compares with Price "
                     "now ('adj.', the printed price beside it). 'Since the flip' = Price now / Stance price − 1. "
                     "'≤' = the run reaches the start of the record: the first price on file.",
@@ -165,6 +165,19 @@ _STK_HELP = {
     "Signal strength": "The 21-session move in standard deviations of the stock's own last year.",
 }
 
+HP = "Stance held for | pressure"
+
+
+def _join_help(h: dict) -> dict:
+    """Held-for and pressure share one column, in held-for's place: '5 sessions · since 16 Dec | 66%'."""
+    both = (f"**Left of | :** {h['Stance held for']}\n\n**Right of | :** {h['Pressure behind it']}\n\n"
+            "No percentage = a FLAT label, or too few readings.")
+    return {(HP if k == "Stance held for" else k): (both if k == "Stance held for" else v)
+            for k, v in h.items() if k != "Pressure behind it"}
+
+
+_HELP, _SUB_HELP, _STK_HELP = _join_help(_HELP), _join_help(_SUB_HELP), _join_help(_STK_HELP)
+
 
 def _stock_cells(r) -> dict:
     c = _cells(r, "stock")
@@ -194,8 +207,7 @@ def _stock_cells(r) -> dict:
             sp += f" (adj.; printed ₹{praw:,.2f})"
     return {"Stock": r.sector, "Price now": now, "Stance price": sp,
             "Traded value ₹ Cr/day": f"₹{tv:,.1f} Cr" if tv < 10 else f"₹{tv:,.0f} Cr",
-            "Trend stance": c["Trend stance"], "Stance held for": c["Stance held for"],
-            "Pressure behind it": c["Pressure behind it"], "Since the flip": c["Since the flip"],
+            "Trend stance": c["Trend stance"], HP: c[HP], "Since the flip": c["Since the flip"],
             "What changed today": " · ".join(flags) if flags else "nothing unusual",
             "vs peers": rel, "Weight in subsector": wt,
             "Today": f"{r.ret1 * 100:+.1f}%" if np.isfinite(r.ret1) else "—",
@@ -212,10 +224,8 @@ def _cells(r, level: str = "sector") -> dict:
     else:
         held = (f"{'>' if r.censored else ''}{r.sessions} session{'s' if r.sessions != 1 else ''}"
                 f" · since {pd.Timestamp(r.flip):%d %b}")
-    if r.stance in ("long", "short"):
-        press = f"{r.pressure:.0%} · {r.press_word}" if np.isfinite(r.pressure) else "— · too few readings yet"
-    else:
-        press = "—"
+    if r.stance in ("long", "short") and np.isfinite(r.pressure):
+        held += f" | {r.pressure:.0%}"           # the number only: the bands are in the column help
     if r.stance == "no data":
         since = "—"
     elif r.sessions <= 1:
@@ -259,7 +269,7 @@ def _cells(r, level: str = "sector") -> dict:
         name += f" · {mem[0]} only" if len(mem) == 1 else f" · {' + '.join(mem)}"
     return {("Subsector" if sub else "Sector"): name,
             "Traded value ₹ Cr/day": f"₹{r.turn_cr:,.0f} Cr", "Trend stance": stance,
-            "Stance held for": held, "Pressure behind it": press, "Since the flip": since,
+            HP: held, "Since the flip": since,
             "What changed today": changed, ("vs sector" if sub else "vs market"): rel, "Breadth": brd,
             "Driven by": drv, "21-session move": f"{r.mom * 100:+.1f}%" if np.isfinite(r.mom) else "—",
             "Signal strength": f"{r.z:+.2f}σ" if np.isfinite(r.z) else "—", "Stocks": stocks}
@@ -284,8 +294,8 @@ def _cap() -> float | None:
 def _cap_col() -> str:
     return f"≤ ₹{_cap():,.0f}"
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
-_W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, "Stance held for": 165,
-      "Pressure behind it": 145, "Since the flip": 140, "What changed today": 270, "vs market": 215,
+_W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, HP: 205,
+      "Since the flip": 140, "What changed today": 270, "vs market": 215,
       "Breadth": 135, "Driven by": 210, "21-session move": 110, "Signal strength": 105, "Stocks": 70,
       "Subsector": 330, "vs sector": 215,
       "Stock": 110, "Price now": 100, "Stance price": 125, "vs peers": 240, "Weight in subsector": 125,
@@ -327,7 +337,7 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
         helps.pop("Price now", None)
     if "_next" in t:                         # back date: the outcome sits beside what was said, no scrolling
         first = [c for c in rows.columns[:1]] + [c for c in rows.columns if c.startswith("Price on") and
-                                                 c not in nx.columns] + ["Trend stance", "Pressure behind it"]
+                                                 c not in nx.columns] + ["Trend stance", HP]
         first += [c for c in nx.columns if c not in first]
         rows = rows[first + [c for c in rows.columns if c not in first]]
     kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
@@ -421,7 +431,7 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
         chip = sst.STANCE_CHIP.get(row["stance"], "—")
         with st.container(horizontal=True, vertical_alignment="center"):
             st.markdown(f"**{sub} — stocks** · subsector {chip}"
-                        + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
+                        + (f" {row['pressure']:.0%}" if np.isfinite(row["pressure"]) else ""),
                         width="stretch")
             st.button("Close", icon=":material/close:", key=f"{mode}_close_sub_{sector}_{sub}", on_click=_close,
                       args=(_BT_SUB if mode == "bt" else _SUB, sector), width="content",
@@ -472,7 +482,7 @@ def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl:
         chip = sst.STANCE_CHIP.get(row["stance"], "—")
         with st.container(horizontal=True, vertical_alignment="center"):
             st.markdown(f"**{sector} — subsectors** · sector {chip}"
-                        + (f" {row['pressure']:.0%} {row['press_word']}" if np.isfinite(row["pressure"]) else ""),
+                        + (f" {row['pressure']:.0%}" if np.isfinite(row["pressure"]) else ""),
                         width="stretch")
             if mode == "bt":
                 st.button("Close", icon=":material/close:", key=f"bt_close_{sector}", on_click=_close,
@@ -556,9 +566,10 @@ def _found(sym: str, idx: pd.DataFrame, t: pd.DataFrame, d0: pd.Timestamp, lates
         me = sb[sb["sector"].astype(str) == sym] if sb is not None and len(sb) else pd.DataFrame()
         if len(me):
             c = _stock_cells(me.iloc[0])
+            held, _, press = c[HP].partition(" | ")
             k = int(np.flatnonzero(sb["sector"].astype(str).to_numpy() == sym)[0]) + 1
-            st.markdown(f"**{c['Trend stance']}** · {c['Stance held for']} · stance price {c['Stance price']} → "
-                        f"now {c['Price now']} ({c['Since the flip']}) · pressure {c['Pressure behind it']} · "
+            st.markdown(f"**{c['Trend stance']}** · {held} · stance price {c['Stance price']} → "
+                        f"now {c['Price now']} ({c['Since the flip']}) · pressure {press or '—'} · "
                         f"vs peers {c['vs peers']} · row {k} of {len(sb)} in its subsector, highlighted below")
         row = t[t["sector"].astype(str) == sector]
         if row.empty:
@@ -792,7 +803,7 @@ def _pct(v) -> str:
 def _bt_cells(r) -> dict:
     said = sst.STANCE_CHIP.get(r.stance, "—")
     if r.stance in ("long", "short") and np.isfinite(r.pressure):
-        said += f" · {r.pressure:.0%} {r.press_word}"
+        said += f" · {r.pressure:.0%}"
     if r.held10 is None:
         h10 = "—" if r.stance == "no data" else "not 10 sessions yet"
     elif r.held10 and np.isfinite(r.flip_n) and r.flip_n <= sst.PRESS_H:
