@@ -21,14 +21,22 @@ import streamlit as st
 from src.analytics import futures_stance as fs
 from src.analytics import index_stance as xs
 from src.analytics import options_stance as osn
+from src.analytics import sector_index as si
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
     cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
-    cached_options_stance, cached_positions, cached_stance_board, cached_stance_panel, symbol_on,
+    cached_options_stance, cached_options_tenure, cached_positions, cached_sector_overview, cached_stance_board, cached_stance_panel,
+    symbol_on,
 )
 from src.dashboard.views import futures_analysis as fa
 
 _INDICES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty", "MIDCPNIFTY": "Midcap Select"}
+_SECT = "SECTORS"            # the fifth tab: NSE sector indices read through their stocks' futures
+_TABS = {**_INDICES, _SECT: "F&O sectors"}
+
+
+def _name(sym: str) -> str:
+    return _INDICES.get(sym) or si.name(sym)
 _TINT = {**fa._ST_TINT, **fa.IP_TINT}
 _H10_TINT = {"✅": "background-color: rgba(38,166,91,0.30)", "❌": "background-color: rgba(229,57,53,0.30)",
              "🟡": "background-color: rgba(255,193,7,0.25)"}
@@ -164,8 +172,6 @@ for _s in ("Near", "Next"):
         "No pressure on a FLAT label: only how long.")
     for _k in ("stance", "held for", "pressure", "options"):
         _STK_HELP.pop(f"{_s} {_k}", None)
-_SW = {"Near futures | options": 190, "Next futures | options": 190,
-       "Near held for | pressure": 300, "Next held for | pressure": 300}
 _BT_HELP = {
     "Near said then": "The bucket's near-month stance and pressure after the close of the back date, from data "
                       "known then (the pressure model is fitted only on outcomes known by that date).",
@@ -177,6 +183,52 @@ _BT_HELP = {
     "Near now": "The near month's label at the latest date and the move from the back date to it.",
     "Next said then": "The next-month stance and pressure on the back date.",
     "Next · same 10 sessions later?": "As for near, on the next month.",
+}
+
+_SS = si.STUDY
+_SEC_PRESS = (
+    f"**Chance the label is still the same 10 sessions from now** — how LONG it lasts, not how far price goes. The "
+    f"futures board's model scored on each sector basket, tested walk-forward 2023-26: AUC {_SS['auc']:.2f} on "
+    f"{_SS['rows']:,} readings.\n\n| Word | Pressure | Still the same 10 sessions later |\n|---|---|---|\n"
+    + "".join(f"| {w} | {r} | {_SS['bands'][w][1] * 100:.0f} in 100 |\n" for w, r in
+              (("firm", "80% +"), ("holding", "65–80%"), ("fading", "50–65%"), ("near the flip", "under 50%")))
+    + "\nNot a buy / sell signal.")
+_SEC_TRACK = (f"**Does the basket stand for the sector?** The same rule run on the real sector index's closes, "
+              f"2023-26: same label on {_SS['same']:.0%} of sessions, the opposite side {_SS['opp']:.1%} (a basket "
+              f"against ANOTHER sector's index: {_SS['base']:.0%}; equal weight instead of NSE's: {_SS['same_eq']:.0%}). "
+              f"Weakest where little of the index has futures: {_SS['worst'][0]} {_SS['worst'][1]:.0%} (⚠ thin = under "
+              f"{si.THIN_COVER:.0f}% covered). Measured with today's members applied backwards, so an upper bound.")
+_SEC_BHELP = {
+    **_HELP,
+    "Bucket": "Every member of the sector index that has STOCK futures that day (NSE's own weights), cut "
+              "into Top / Next / Rest on the widest gaps between their weights (each at least 2 stocks). "
+              "Top / Next / Rest average their stocks EQUALLY (as on the Nifty tabs); 'All' = every one of them "
+              "weighted by NSE's own weights, so it stands for the index. The split is kept from day to day "
+              "while it still separates the weights (it is re-cut only when it stops doing so or a stock joins / "
+              "leaves F&O), so a bucket's history is not rewritten by a small price move. Click a bucket to open "
+              "its stocks.",
+    "Index weight": "The bucket's share of the sector index: its members' NSE weights summed.",
+    "Near held for | pressure": _HELP["Near held for | pressure"].split("**Right of | :**")[0]
+                                + "**Right of | :** " + _SEC_PRESS,
+}
+_SEC_HELP = {
+    "Sector": "An NSE sector index, read through EVERY member that has stock futures that day (NSE's "
+              "own weights, saved each night); the count is how many. No sector index has futures of its own, so this is a basket of "
+              "stock futures, weighted by NSE's own weights (futures and options both). Click a sector to open its Top / Next / Rest; click a "
+              "bucket there to open its stocks.\n\n" + _SEC_TRACK,
+    "Weight covered": "Those F&O stocks' share of the sector index (their NSE weights summed). The rest is members "
+                      "with no stock futures. ⚠ thin = under 80%: there the basket tracked its index visibly "
+                      "worse (Chemicals 67% covered: 72% same label, Defence 78%: 76%; sectors above 85%: 88% or more).",
+    "Traded value ₹ Cr/day": "The basket's stock futures in that month, all members together: median of the last "
+                             "21 sessions.",
+    "Near futures | options": _HELP["Near futures | options"],
+    "Near held for | pressure": _SEC_BHELP["Near held for | pressure"],
+    "Next futures | options": _HELP["Next futures | options"],
+    "Next held for | pressure": _HELP["Next held for | pressure"],
+    "Stocks (near)": _HELP["Stocks (near)"],
+    "Since the flip": _HELP["Since the flip"],
+    "No futures (left out)": "Index members with no stock futures that day, heaviest first (weight in brackets): the "
+                             "basket cannot read them, so they are skipped. Their total = 100% minus Weight covered.",
 }
 
 
@@ -237,9 +289,12 @@ def _tag_label(t: str) -> str:
     return f"{p}{w}{p}"
 
 
+_TAG_W = 175   # fits "▲ LONG | ▼ SHORT"
+
+
 def _tag_col(label: str, help_: str):
     return st.column_config.MultiselectColumn(
-        label, help=help_, width=205, options=_TAGS,
+        label, help=help_, width=_TAG_W, options=_TAGS,
         color=[_TAG_COLOR.get(t if t in ("SEP", "SEPH") else t[1:], _TAG_GREY) for t in _TAGS],
         format_func=_tag_label)
 
@@ -315,11 +370,14 @@ def _page(selected_date: date) -> None:
         st.info(f"No F&O file on or before {selected_date:%d %b %Y}: the record starts {dates[-1]:%d %b %Y}.")
         return
     day = dates[i]
-    sym = st.segmented_control("Index", list(_INDICES), default="NIFTY", key="ip_index",
-                               format_func=lambda s: _INDICES[s], label_visibility="collapsed") or "NIFTY"
+    sym = st.segmented_control("Index", list(_TABS), default="NIFTY", key="ip_index",
+                               format_func=lambda s: _TABS[s], label_visibility="collapsed") or "NIFTY"
     if day != selected_date:
         st.caption(f"⚠️ No F&O file for {selected_date:%d %b %Y} — showing {day:%d %b %Y}.")
     latest = cached_fno_latest()
+    if sym == _SECT:
+        _sectors_page(day, latest)
+        return
     view, panel = _pick_view(sym, day, latest)
     b = cached_futures_board(view, sym)
     with st.container(border=True):
@@ -329,7 +387,7 @@ def _page(selected_date: date) -> None:
             st.info(f"No {_INDICES[sym]} futures on {view:%d %b %Y}.")
         else:
             with fut.container():
-                fa._stance(b)                       # at once; the options column fills in below
+                fa._stance(b, joined=True)          # at once; the options columns fill in below
     if latest is not None:
         with st.container(border=True):
             _buckets(sym, view, latest, back=view != day)
@@ -339,8 +397,9 @@ def _page(selected_date: date) -> None:
     if b:
         # the options read takes seconds on a first visit: it redraws the table once the page is up
         opts, onote = _options_words(view, sym)
+        held = _options_held(view, sym, opts) if opts else {}
         with fut.container():
-            fa._stance(b, opts=opts, opts_help=_OPT_HELP)
+            fa._stance(b, opts=opts, opts_help=_OPT_HELP, joined=True, opts_held=held, opts_held_help=_OPT_HELD_HELP)
             if onote:
                 st.caption(f":orange[⚠ {onote}]")
     if latest is None:
@@ -381,6 +440,21 @@ _OPT_HELP = (
     "scripts/study_index_fut_opt.py.")
 
 
+_OP = osn.OPT_PRESS_STUDY
+_OPT_HELD_HELP = (
+    "**Left of | :** sessions in a row the options word ('Options stance') has been the same, and the session it "
+    "appeared. '>' = older than the record read here. ALL MONTHS = the whole option book's word; next 1–2 days = "
+    "Nifty's nearest weekly, elsewhere the whole book.\n\n"
+    f"**Right of | :** **chance the word is still the same {osn.OPT_PRESS_H} sessions from now.** Not the futures' 10: "
+    f"the word sums the last {osn.FLOW_N} sessions, and 5 or 10 sessions out it could not be told from a coin flip "
+    f"(AUC {_OP['auc_5']:.2f} / {_OP['auc_10']:.2f}). So do not compare the two percentages.\n\n"
+    f"| Pressure | Still the same {osn.OPT_PRESS_H} sessions later |\n|---|---|\n"
+    + "".join(f"| {b} | {n} in 100 |\n" for b, n in _OP["bands"])
+    + f"\nTested walk-forward 2023-26 on {_OP['rows']:,} readings, 4 indices: AUC {_OP['auc']:.2f}. No percentage = "
+    f"BALANCED, QUIET, a contract that settles within {osn.OPT_PRESS_H} sessions, or a date before 2023.\n\n"
+    "How long the word lasts, not where price goes. scripts/study_options_pressure.py.")
+
+
 def _options_words(day: date, sym: str) -> tuple:
     """Options' 'Positions say' per futures row key ('all', 'short', expiry Timestamp) and a note.
     Same cached contract table the Options Analysis page draws, so the two pages agree."""
@@ -397,6 +471,24 @@ def _options_words(day: date, sym: str) -> tuple:
     wk = t[t["slot"] == "week"]
     out["short"] = wk["stance"].iloc[0] if len(wk) else out["all"]
     return out, None
+
+
+def _options_held(day: date, sym: str, words: dict) -> dict:
+    """'2 sessions · since 21 Dec | 72%' per futures row key, for the very words `_options_words` shows."""
+    try:
+        t = cached_options_stance(day, sym, "OPTIDX")
+        ten = dict(cached_options_tenure(day, sym))
+    except Exception:                                                   # noqa: BLE001 - the words still stand
+        return {}
+    wk = t[t["slot"] == "week"] if t is not None and "slot" in t else []
+    ten["short"] = ten.get(pd.Timestamp(wk["expiry"].iloc[0]).normalize()) if len(wk) else ten.get("all")
+    out = {}
+    for k, w in words.items():
+        q = ten.get(k)
+        if q and q["word"] == w:                       # never a run that belongs to another word
+            p = q["p"]
+            out[k] = _hp(_held(w, q["n"], q["since"], q["cut"]), f"{p:.0%}" if np.isfinite(p) else "")
+    return out
 
 
 def _pick_view(sym: str, day: date, latest) -> tuple:
@@ -464,14 +556,27 @@ def _resolve(names: list, state: str, prefix: str) -> str | None:
     return cur
 
 
-_W = {"Bucket": 150, "Index weight": 95, "Traded value ₹ Cr/day": 120, "Near stance": 95, "Near held for": 160, "Near pressure": 140,
-      "Next stance": 95, "Next held for": 160, "Next pressure": 140,
-      "Near held for | pressure": 280, "Next held for | pressure": 280, "Stocks (near)": 140, "Since the flip": 140,
-      "Near said then": 150, "Near · same 10 sessions later?": 200, "Near · move until it changed": 230,
-      "Near now": 120, "Next said then": 150, "Next · same 10 sessions later?": 200}
+def _fit(rows: pd.DataFrame, c: str) -> int:
+    """Column width that shows the whole header and the longest cell (~6 px a character + padding)."""
+    head = 6.0 * len(c) + 26
+    body = 5.8 * max((len(str(v)) for v in rows[c]), default=0) + 24 if c in rows else 0
+    return int(min(340, max(head, body)))
 
 
-def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, tick: int | None = None):
+_STK_BOX = 900   # px the stock table may take before it scrolls sideways (fits a ~1400 px wide window)
+
+
+def _squeeze(rows: pd.DataFrame, cols: list, budget: int) -> dict:
+    """Each column's fitted width, shrunk in proportion (not under 56 px) when together they pass budget;
+    trimmed text ends in '...' and shows in full when the column is dragged wider."""
+    nat = {c: _fit(rows, c) for c in cols}
+    k = min(1.0, budget / max(1, sum(nat.values())))
+    return {c: max(56, int(n * k)) for c, n in nat.items()}
+
+
+def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, tick: int | None = None,
+          whole: pd.DataFrame | None = None):
+    whole = rows if whole is None else whole           # widths from the whole table, so split pieces line up
     sty = rows.style.map(lambda v: _TINT.get(v, ""), subset=[c for c in rows if c.endswith("stance")])
     h10 = [c for c in rows if "same 10" in c]
     if h10:
@@ -481,11 +586,11 @@ def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, 
         sty = sty.map(lambda v: _TINT.get(str(v).split(" · ")[0], ""), subset=said)
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v == opened else "", subset=[rows.columns[0]])
-    return st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows),
-                        on_select="rerun", selection_mode="single-row", key=key,
-                        selection_default={"selection": {"rows": [tick]}} if tick is not None else None,
+    sel = dict(on_select="rerun", selection_mode="single-row", key=key,
+               selection_default={"selection": {"rows": [tick]}} if tick is not None else None) if key else {}
+    return st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), **sel,
                         column_config={c: (_tag_col(c, h) if c.endswith("futures | options")
-                                           else st.column_config.TextColumn(c, help=h, width=_W.get(c)))
+                                           else st.column_config.TextColumn(c, help=h, width=_fit(whole, c)))
                                        for c, h in helps.items()})
 
 
@@ -498,10 +603,10 @@ def _split(rows: pd.DataFrame, names: list, pick: str | None, prefix: str, helps
         return
     k = names.index(pick) + 1
     (top, _), (bot, _) = _keys(prefix, pick)
-    _draw(rows.iloc[:k], helps, top, opened=rows[col].iloc[k - 1], tick=k - 1)
+    _draw(rows.iloc[:k], helps, top, opened=rows[col].iloc[k - 1], tick=k - 1, whole=rows)
     under(pick)
     if k < len(rows):
-        _draw(rows.iloc[k:], helps, bot)
+        _draw(rows.iloc[k:], helps, bot, whole=rows)
 
 
 def _wide(t: pd.DataFrame) -> pd.DataFrame:
@@ -551,7 +656,13 @@ def _owner_read(sym: str, day: date, t: pd.DataFrame) -> None:
 
 def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> list:
     notes = []
-    if pd.Timestamp(day).date() < xs.BASE_FROM:
+    sec = si.is_sector(sym)
+    if sec:
+        m = xs.basket(day, sym)
+        if m.get("backfilled"):
+            notes.append(f"members and weights = NSE's {pd.Timestamp(m['effective']):%d %b %Y} list applied backwards "
+                         "(sector lists are saved from 22 Dec 2026): on this date the index may have held other names")
+    elif pd.Timestamp(day).date() < xs.BASE_FROM:
         notes.append(f"basket = NSE's Mar-2026 selection applied backwards: on {day:%d %b %Y} the index held other "
                      "names in places, so read this as 'today's leaders then', not the index's own split")
     short = t[(t["slot"] == "near") & (t["n_today"] < t["members"])]
@@ -561,7 +672,10 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> 
         notes.append(f"{r.bucket}: {r.members - r.n_today} of {r.members} had no usable futures return that day "
                      "(not in F&O yet, or an ex-date) — the average is over the rest")
     if (t["stance"] == "no data").any():
-        notes.append(f"no bucket stance yet: the rule needs about {fs.WARMUP} sessions of "
+        nd = ", ".join(dict.fromkeys(t.loc[t["stance"] == "no data", "bucket"]))
+        notes.append(f"no stance for {nd}: the rule needs about {fs.WARMUP} sessions of futures history from at "
+                     f"least {xs.QUORUM:.0%} of the members (several joined F&O later)" if sec else
+                     f"no bucket stance yet: the rule needs about {fs.WARMUP} sessions of "
                      "futures history and the F&O record starts 03 Jan 2022")
     near = t[t["slot"] == "near"]
     if len(near) and int(near["left"].iloc[0]) == 0:
@@ -572,7 +686,7 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> 
     if diff:
         notes.append(f"near and next read differently for {', '.join(diff)} (they agree on "
                      f"{_ST['near_eq_next']:.0%} of days): the thin next month or the calendar spread")
-    if sym != "NIFTY" and split == "size":
+    if sym != "NIFTY" and split == "size" and not sec:
         notes.append("buckets cut on the widest gaps in NSE's published weights; the pressure check was run on "
                      "Nifty's buckets")
     return notes
@@ -586,12 +700,16 @@ def _ids(sym: str, split: str) -> tuple:
 
 
 def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str = "size") -> None:
-    name = _INDICES[sym]
+    name = _name(sym)
     own = split == "owner"
+    sec = si.is_sector(sym)
     t = cached_index_buckets(day, latest, sym, split)
     meta = xs.basket(day, sym, split)
     labels = " · ".join(k for k in (meta.get("buckets") or {}) if not k.startswith("All"))
-    st.markdown(f"#### {name} by owner — {labels}" if own else f"#### What {name} is made of — {labels}")
+    if sec:
+        pass                     # _sector_open draws the header beside its Close button
+    else:
+        st.markdown(f"#### {name} by owner — {labels}" if own else f"#### What {name} is made of — {labels}")
     if t is None or t.empty:
         st.caption("No bucket rows for this session: the newest F&O file is still being read into the table — "
                    "try again in a few minutes." if day > latest else "No stock futures rows for this session.")
@@ -607,7 +725,8 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str =
         fut = f"{slot.capitalize()} stance"
         exp = t.loc[t["slot"] == slot, "expiry"]
         exp = exp.iloc[0] if len(exp) else None
-        words = [_bucket_opt_label(pos, (meta.get("buckets") or {}).get(n, ()), exp) for n in names]
+        words = [_bucket_opt_label(pos, (meta.get("buckets") or {}).get(n, ()), exp, (meta.get("cap") or {}).get(n))
+                 for n in names]
         rows[fut] = [_fo_tags(c, w) for c, w in zip(rows[fut], words)]
         rows = rows.rename(columns={fut: f"{slot.capitalize()} futures | options"})
     if pos.get("_err"):
@@ -618,13 +737,18 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str =
         i = names.index(pick)
         for c in [c for c in rows if c.endswith("futures | options")]:
             rows.at[i, c] = ["SEPH" if x == "SEP" else x for x in rows.at[i, c]]
-    _split(rows, names, pick, f"{stem}_{day:%Y%m%d}", _OWN_HELP if own else _HELP,
+    _split(rows, names, pick, f"{stem}_{day:%Y%m%d}", _OWN_HELP if own else _SEC_BHELP if sec else _HELP,
            lambda b: _members(sym, b, day, latest, state))
     notes = _bucket_notes(t, day, sym, split)
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
     if own:
         _owner_read(sym, day, t)
+        return
+    if sec:                      # no sector future: no early-turn box, its own how-to-read
+        st.caption(f"Basket: {meta.get('source', '')} · its {len(meta.get('weights') or {})} heaviest members with "
+                   f"stock futures that day = {meta.get('coverage', 0):.0f}% of the index. Click a bucket to open its "
+                   "stocks.")
         return
     _early_turn(sym, day, latest, t, back)
     with st.expander("How to read this table", icon=":material/info:"):
@@ -701,7 +825,7 @@ def _bucket_cells(r) -> dict:
     tv = _num(getattr(r, "near_turn_cr", np.nan))
     cnt = (f"▲{int(r.near_n_long)} ▼{int(r.near_n_short)} ■{int(r.near_n_flat)}"
            + (f" —{int(r.near_n_none)}" if _num(r.near_n_none) > 0 else "")) if np.isfinite(_num(r.near_n_long)) else "—"
-    return {"Bucket": f"{r.bucket} · {n} stocks" if not r.bucket.startswith("All") else f"{r.bucket} · equal weight",
+    return {"Bucket": f"{r.bucket} · {n} stocks" if not r.bucket.startswith("All") else f"{r.bucket} · NSE weight" if str(getattr(r, "near_weighted", "")) == "True" else f"{r.bucket} · equal weight",
             "Traded value ₹ Cr/day": f"₹{tv:,.0f} Cr" if np.isfinite(tv) else "—",
             "Near stance": _chip(r.near_stance),
             "Near held for | pressure": _hp(_held(r.near_stance, r.near_sessions, r.near_flip, r.near_censored),
@@ -776,6 +900,11 @@ def _basket_opts(sym: str, day: date, latest: date) -> dict:
         return {"_day": day}
     es = tuple(sorted({pd.Timestamp(x).date() for x in t["expiry"] if pd.notna(x)}))
     allm = sorted({s for v in (xs.basket(day, sym).get("buckets") or {}).values() for s in v})
+    return _positions(day, latest, allm, es)
+
+
+def _positions(day: date, latest: date, allm: list, es: tuple) -> dict:
+    """Positions say for these stocks and expiries, filed under the member's (panel) name."""
     # the options files use the name in force THAT day (TATAMOTORS / ZOMATO before the renames), the panel the
     # latest (TMPV / ETERNAL): ask under the day's name, file the answer back under the member's name
     on = {s: symbol_on(s, day, latest) for s in allm}
@@ -793,7 +922,7 @@ def _basket_opts(sym: str, day: date, latest: date) -> dict:
     return out
 
 
-def _bucket_opt_label(pos: dict, mem: tuple, exp) -> str:
+def _bucket_opt_label(pos: dict, mem: tuple, exp, weights: dict | None = None) -> str:
     """A bucket-month's options in the futures' words, from its members' reads (xs.bucket_options)."""
     if exp is None or pd.isna(exp):
         return "—"
@@ -802,7 +931,7 @@ def _bucket_opt_label(pos: dict, mem: tuple, exp) -> str:
         return "— settles today"
     if pos.get("_err"):
         return "—"
-    return _OPT_AS_FUT.get(xs.bucket_options(pos, tuple(mem), e)["word"], "—")
+    return _OPT_AS_FUT.get(xs.bucket_options(pos, tuple(mem), e, weights)["word"], "—")
 
 
 def _stock_cells(r) -> dict:
@@ -835,13 +964,15 @@ def _stock_table(m: pd.DataFrame, opts: dict | None) -> None:
         rows = rows.rename(columns={fut: f"{slot.capitalize()} futures | options"})
     sty = rows.style.map(lambda v: fa._OI_TINT.get(str(v), ""), subset=["What OI says"]).format(_WFMT)
     cfg = {}
+    w = _squeeze(rows, [c for c in _STK_HELP if c in rows and not c.endswith("futures | options")],
+                 _STK_BOX - 2 * _TAG_W)
     for c, h in _STK_HELP.items():
         if c == "Index weight":
-            cfg[c] = st.column_config.Column(c, help=h)
+            cfg[c] = st.column_config.Column(c, help=h, width=w.get(c))
         elif c.endswith("futures | options"):
             cfg[c] = _tag_col(c, h)
         else:
-            cfg[c] = st.column_config.TextColumn(c, help=h, width=_SW.get(c))
+            cfg[c] = st.column_config.TextColumn(c, help=h, width=w.get(c))
     st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), column_config=cfg)
 
 
@@ -876,12 +1007,13 @@ def _members(sym: str, bucket: str, day: date, latest: date, state: str | None =
 # ── back date: the bucket table as it read then, and what followed ─────────────────────────
 def _buckets_then(sym: str, d0: date, d1: date, latest: date, split: str = "size") -> None:
     panel = cached_stance_panel(latest)
-    s = fs.session_on_or_before(panel, sym, d0) if panel is not None and len(panel) else None
+    cal = "NIFTY" if si.is_sector(sym) else sym          # a sector has no future: Nifty's sessions
+    s = fs.session_on_or_before(panel, cal, d0) if panel is not None and len(panel) else None
     if s is None:
         return
     d0 = s.date()
     t = cached_index_buckets_then(d0, d1, latest, sym, split)
-    what = "by owner" if split == "owner" else "buckets"
+    what = "by owner" if split == "owner" else f"{_name(sym)} buckets" if si.is_sector(sym) else "buckets"
     st.markdown(f"#### Backtest · {what} on {d0:%a %d %b %Y} → {d1:%a %d %b %Y}")
     if t is None or t.empty:
         st.caption(f"No bucket rows on {d0:%d %b %Y}.")
@@ -894,7 +1026,7 @@ def _buckets_then(sym: str, d0: date, d1: date, latest: date, split: str = "size
     prefix = f"ip_bt{tag}_{sym}_{d0:%Y%m%d}_{d1:%Y%m%d}"
     state = f"ip_bt_open_{sym}{tag}"
     pick = _resolve(names, state, prefix)
-    helps = {"Bucket": (_OWN_HELP if tag else _HELP)["Bucket"], **_BT_HELP,
+    helps = {"Bucket": (_OWN_HELP if tag else _SEC_BHELP if si.is_sector(sym) else _HELP)["Bucket"], **_BT_HELP,
              "Stocks (near)": "Members' own near-month stances on the back date."}
     _split(rows, names, pick, prefix, helps, lambda b: _members_then(sym, b, d0, d1, latest, state))
     notes = _bucket_notes(t, d0, sym, split)
@@ -970,7 +1102,134 @@ def _members_then(sym: str, bucket: str, d0: date, d1: date, latest: date, state
             lambda v: _H10_TINT.get(str(v)[:1], ""), subset=["Near · same 10 sessions later?",
                                                             "Next · same 10 sessions later?"]).format(_WFMT)
         st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows),
-                     column_config={**{c: st.column_config.TextColumn(c, help=h) for c, h in _BT_HELP.items()},
+                     column_config={**{c: st.column_config.TextColumn(c, help=h, width=_fit(rows, c)) for c, h in _BT_HELP.items()},
                                     "Index weight": st.column_config.Column("Index weight", help=_STK_HELP["Index weight"])})
         st.caption(src[:1].upper() + src[1:] + ". Each stock's month follows its slot through a roll, close over close, never across two "
                    "contracts. Gross of costs.")
+
+
+# ── fifth tab: F&O sectors ───────────────────────────────────────────────────────────────
+_SEC_OPEN = "ip_sec_open"
+
+
+def _sectors_page(day: date, latest) -> None:
+    view, panel = _pick_view("NIFTY", day, latest)        # a sector has no future: Nifty's sessions
+    if latest is None:
+        st.info("No stock futures panel yet.")
+        return
+    with st.container(border=True):
+        _sector_board(view, latest, back=view != day)
+    code = st.session_state.get(_SEC_OPEN)
+    if view != day and panel is not None and si.is_sector(code or ""):
+        if st.toggle(f"Show what happened after {view:%d %b %Y}, up to {day:%d %b %Y} — {si.name(code)}", value=False,
+                     key="ip_sec_show_next", help="The open sector's buckets replayed session by session: did the "
+                     "label hold 10 sessions, when it changed, the move until then."):
+            with st.container(border=True):
+                _buckets_then(code, view, day, latest)
+
+
+def _sector_board(day: date, latest: date, back: bool = False) -> None:
+    st.markdown("#### F&O sectors — each sector index read through its F&O stocks")
+    t, metas = cached_sector_overview(day, latest)
+    if not any(m.get("effective") is not None for m in metas.values()):
+        st.info("No NSE sector weights saved yet: the nightly update saves them.")
+        if st.button("Fetch them from NSE now", key="ip_sec_fetch", icon=":material/download:"):
+            from src.analytics.index_weights import refresh
+            with st.spinner("Reading NSE's constituents feed…"):
+                got = refresh(tuple(si.SECTORS))
+            cached_sector_overview.clear()
+            st.toast(f"Saved {len(got['fetched'])} of {len(si.SECTORS)} sectors")
+            st.rerun()
+        return
+    if t is None or t.empty:
+        st.caption("No sector rows for this session: the newest F&O file is still being read — try again in a few "
+                   "minutes." if day > latest else "No stock futures rows for this session.")
+        return
+    st.caption(f"After the close of {day:%d %b %Y} · {_expiry_line(t)} · click a sector to open its buckets")
+    w = _wide(t.assign(bucket=t["code"]))
+    codes = list(w["bucket"])
+    mem = {c: tuple((metas[c].get("buckets") or {}).get(si.all_label(metas[c]), ())) for c in codes}
+    rows = pd.DataFrame([_bucket_cells(r) for r in w.itertuples()]).drop(columns="Bucket")
+    rows.insert(0, "Sector", [f"{si.name(c)} · {len(mem[c])} stocks" for c in codes])
+    rows.insert(1, "Weight covered", [f"{metas[c].get('coverage', 0):.0f}%"
+                                      + (" ⚠ thin" if metas[c].get("coverage", 0) < si.THIN_COVER else "")
+                                      for c in codes])
+    allm = sorted({s for v in mem.values() for s in v})
+    es = tuple(sorted({pd.Timestamp(x).date() for x in t["expiry"] if pd.notna(x)}))
+    exp = {(c, s): (lambda e: e.iloc[0] if len(e) else None)(t.loc[(t["code"] == c) & (t["slot"] == s), "expiry"])
+           for c in codes for s in ("near", "next")}
+
+    def cells(pos):
+        out = rows.copy()
+        for slot in ("near", "next"):
+            fut = f"{slot.capitalize()} stance"
+            words = (["…"] * len(codes) if pos is None
+                     else [_bucket_opt_label(pos, mem[c], exp[(c, slot)],
+                                             (metas[c].get("cap") or {}).get(si.all_label(metas[c])))
+                           for c in codes])
+            out[fut] = [_fo_tags(x, y) for x, y in zip(out[fut], words)]
+            out = out.rename(columns={fut: f"{slot.capitalize()} futures | options"})
+        out["No futures (left out)"] = [_left_out(metas[c]) for c in codes]
+        return out
+
+    ph = st.empty()
+    if st.session_state.get(_SEC_OPEN) is None:   # the options read takes seconds the first time: futures at once
+        with ph.container():
+            _draw(cells(None), _SEC_HELP, None)
+    with st.spinner(f"Reading {len(allm)} stocks' options…"):
+        pos = _positions(day, latest, allm, es) if es else {"_day": day}
+    rows = cells(pos)
+    if pos.get("_err"):
+        st.caption(f":orange[⚠ options not read ({pos['_err']}): the futures blocks stand]")
+    prefix = f"ip_sec_{day:%Y%m%d}"
+    pick = _resolve(codes, _SEC_OPEN, prefix)
+    if pick in codes:
+        i = codes.index(pick)
+        for c in [c for c in rows if c.endswith("futures | options")]:
+            rows.at[i, c] = ["SEPH" if x == "SEP" else x for x in rows.at[i, c]]
+    with ph.container():
+        _split(rows, codes, pick, prefix, _SEC_HELP, lambda c: _sector_open(c, day, latest, back))
+    notes = []
+    off = [f"{si.name(c)} ({m['error']})" for c, m in metas.items() if m.get("error")]
+    if off:
+        notes.append("not read: " + "; ".join(off))
+    blank = [si.name(c) for c in dict.fromkeys(t.loc[t["stance"] == "no data", "code"])]
+    if blank:
+        notes.append(f"no stance for {', '.join(blank)}: too few of its stocks had futures long enough by then "
+                     f"(needs {xs.QUORUM:.0%} of them, about {fs.WARMUP} sessions)")
+    if any(m.get("backfilled") for m in metas.values()):
+        notes.append("sector members and weights are saved from 22 Dec 2026: an earlier date uses that list "
+                     "applied backwards (F&O eligibility is that day's own)")
+    if notes:
+        st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
+    with st.expander("How to read this table", icon=":material/info:"):
+        st.caption(
+            "**Description of each sector, not a call.** No NSE sector index has futures of its own, so each is read "
+            "through every member that does (no cap), near and next month, weighted by NSE's own weights, with "
+            "the same rule as the bucket tables (21-session move, z against its own year). In 2023-26 that matched "
+            f"the label of the real sector index on {_SS['same']:.0%} of sessions, the opposite side {_SS['opp']:.1%} "
+            f"(against another sector's index: {_SS['base']:.0%}). Pressure (how long a label lasts) works on these baskets as on Nifty's (AUC "
+            f"{_SS['auc']:.2f}). **Direction: tested, nothing** — LONG sectors did not beat SHORT ones over the next 5 or 10 sessions (t +1.4 / +0.7, bar 3). "
+            "A stock sits in more than one sector (Reliance: Energy, Oil & Gas, Infra, Commodities) — the rows are not "
+            "independent. scripts/study_sector_basket.py.")
+
+
+def _left_out(m: dict) -> str:
+    """'BRIGADE 4.6%, ABREL 2.9%, ANANTRAJ 2.7% +1 more' -- heaviest three, then a count."""
+    miss = m.get("missing_heavy") or []
+    if not miss:
+        return "—"
+    w = m.get("missing_w") or {}
+    head = ", ".join(f"{s} {w[s]:.1f}%" if s in w else s for s in miss[:3])
+    return head + (f" +{len(miss) - 3} more" if len(miss) > 3 else "")
+
+
+def _sector_open(code: str, day: date, latest: date, back: bool) -> None:
+    labels = " · ".join(k for k in (xs.basket(day, code).get("buckets") or {}) if not k.startswith("All"))
+    with st.container(border=True):
+        c1, c2 = st.columns([6, 1], vertical_alignment="center")
+        c1.markdown(f"##### {si.name(code)} — its {len(xs.basket(day, code).get("weights") or {})} F&O stocks: {labels}")
+        if c2.button("Close", key=f"ip_sec_close_{code}", icon=":material/close:", width="stretch"):
+            st.session_state[_SEC_OPEN] = None
+            st.rerun()
+        _buckets(code, day, latest, back=back)

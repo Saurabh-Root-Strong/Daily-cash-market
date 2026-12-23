@@ -12,6 +12,7 @@ All numbers come from src/analytics/futures_board.py; this file only draws.
 """
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 
 import altair as alt
@@ -374,6 +375,19 @@ _ST_HELP = {
 }
 
 
+_JOIN_MONTH = (
+    "**ALL MONTHS** = every listed month together (the roll moves positions between months, so this row never "
+    "mistakes it for closing). **near / next / far** = each contract on its own, with the sessions left to its "
+    "expiry. **next 1–2 days** = the last 5 sessions of the whole book, price × open interest: new longs / new "
+    "shorts (open interest rising) or longs / shorts closing (falling). Tested on NSE 2022-26 it does not call the "
+    "next 1-2 days (47-51% either way): what positions did, not what comes next.")
+_JOIN_HELP = (
+    f"**Left of | :** {_ST_HELP['Stance held for']}\n\n**Right of | :** "
+    + _ST_HELP["Pressure behind it"].split("**On the next 1–2 days row**")[0]
+    + "**On the next 1–2 days row** it is the chance the same side still shows **2 sessions** on (AUC 0.75).\n\n"
+    "No percentage = FLAT, no clear side, or too few readings.")
+
+
 def _st_cells(r, b: dict) -> dict:
     lot = (b.get("lots") or {}).get(pd.Timestamp(r["expiry"])) if r["slot"] != "all" else None
     lot = lot or b.get("lot")
@@ -451,9 +465,26 @@ def _block_color(v: str) -> str:
         "rgba(148,163,184,0.24)" if t[:1] in ("■", "◆") else "rgba(128,128,128,0.10)"
 
 
-def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help: str | None = None) -> None:
+FUT_HP, OPT_HP = "Futures stance held for | pressure", "Options stance held for | pressure"
+OPT_ST = "Options stance"
+# Index Performance: default px, as the user set them by dragging (23 Dec 2026); together under 1,355, so both
+# stances and both held-fors are on screen before the table scrolls
+_IP_W = {"Month": 235, "Traded value ₹ Cr/day": 168, "Futures stance": 187, FUT_HP: 255, OPT_ST: 238, OPT_HP: 265}
+
+
+def _held_press(held: str, press: str) -> str:
+    """'7 sessions · since 14 Dec | 56%' from the two cells: the run and the percentage, nothing else."""
+    h = re.match(r">?\d+ sessions? · since \d+ \w+", str(held))
+    p = re.match(r"\d+%", str(press))
+    return "—" if h is None else h.group() + (f" | {p.group()}" if p else "")
+
+
+def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help: str | None = None,
+            joined: bool = False, opts_held: dict | None = None, opts_held_help: str | None = None) -> None:
     """The month-by-month table. `opts` (Index Performance) adds the options' "Positions say" per row:
-    keys "all" (whole book), "short" (the 1-2 day row) and each expiry as a normalised Timestamp."""
+    keys "all" (whole book), "short" (the 1-2 day row) and each expiry as a normalised Timestamp;
+    `opts_held` = the same keys -> 'held for | pressure' text. `joined` = the futures' held-for and
+    pressure in one column (Index Performance, with or without `opts`)."""
     latest = cached_fno_latest()
     if latest is None:
         return
@@ -477,8 +508,10 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
             d = {}
             for c, v in row.items():
                 d[c] = v
-                if c == "Trend stance":
-                    d["Options say"] = _opt_cell(opts.get(k), v)
+                if c == "Pressure behind it":               # futures' pair first, then the options' pair
+                    d[OPT_ST] = _opt_cell(opts.get(k), row["Trend stance"])
+                    if opts_held is not None:
+                        d[OPT_HP] = opts_held.get(k, "—")
             out.append(d)
         rows = out
     rows = pd.DataFrame(rows)
@@ -490,18 +523,27 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
         rows = rows.rename(columns=ren)
         help_ = {ren.get(c, c): h for c, h in help_.items()}
         stc = ren[stc]
-    cfg = {c: st.column_config.TextColumn(c, help=h) for c, h in help_.items()}
+    if joined:
+        hc = "Stance held for" if opts is None else "Futures stance held for"
+        rows[hc] = [_held_press(h, p) for h, p in zip(rows[hc], rows["Pressure behind it"])]
+        rows = rows.drop(columns="Pressure behind it").rename(columns={hc: FUT_HP})
+        help_.pop(hc)
+        help_.pop("Pressure behind it")
+        rows["Month"] = rows["Month"].str.replace("read on the last 5 sessions", "last 5 sessions")
+        help_ |= {"Month": _JOIN_MONTH, FUT_HP: _JOIN_HELP, OPT_HP: opts_held_help or ""}
+    cfg = {c: st.column_config.TextColumn(c, help=h, width=_IP_W.get(c) if joined else None)
+           for c, h in help_.items() if c in rows}
     if opts is None:
         sty = rows.style.map(lambda v: _ST_TINT.get(str(v).split(" · ")[0], ""), subset=[stc])
     else:
         # Index Performance: stance and options as coloured blocks inside plain cells (a whole-cell fill
         # paints over the grid lines, and stacked red cells merge into one slab)
-        help_["Options say"] = opts_help or ""
-        for c in (stc, "Options say"):
+        help_[OPT_ST] = opts_help or ""
+        for c in (stc, OPT_ST):
             vals = [str(v) for v in rows[c]]
             uniq = list(dict.fromkeys(vals))
             rows[c] = [[v] for v in vals]
-            cfg[c] = st.column_config.MultiselectColumn(c, help=help_.get(c), options=uniq,
+            cfg[c] = st.column_config.MultiselectColumn(c, help=help_.get(c), options=uniq, width=_IP_W.get(c),
                                                         color=[_block_color(v) for v in uniq])
         sty = rows.style
     sty = sty.map(lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])

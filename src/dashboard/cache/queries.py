@@ -538,6 +538,14 @@ def cached_options_stance(trade_date: date, symbol: str, inst: str = "OPTIDX") -
                           et=cached_option_expiry_table(trade_date, symbol, inst))
 
 
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_options_tenure(trade_date: date, symbol: str) -> dict:
+    """How long each index options word has stood, and its chance of standing 2 more sessions."""
+    from src.analytics.options_stance import options_tenure
+    return options_tenure(trade_date, symbol, cached_options_stance(trade_date, symbol, "OPTIDX"),
+                          get_board=lambda d, s, e: cached_options_board(d, s, e, None))
+
+
 @st.cache_data(ttl=_TTL, max_entries=2)
 def cached_options_lean_frame(inst: str) -> pd.DataFrame:
     """Past 'next 1-2 days' reads with outcomes (built by scripts/study_options_stance.py lean)."""
@@ -1156,6 +1164,26 @@ def cached_stock_search(trade_date: date, latest: date) -> pd.DataFrame:
     return out.sort_index()
 
 
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_stock_close(trade_date: date) -> pd.Series:
+    """Each stock's last EQ close on or before `trade_date` (within 40 days), keyed by today's ticker
+    (a renamed stock's old-name prints count) -- the Sector Performance 'Price up to' filter."""
+    from src.analytics import sector_stance as sst
+    from src.data.repository import query_dataframe
+    d = pd.Timestamp(trade_date)
+    px = query_dataframe(
+        """SELECT symbol, trade_date, close_price c FROM daily_data
+           WHERE series = 'EQ' AND trade_date BETWEEN ? AND ?""",
+        [(d - pd.Timedelta(days=40)).date(), d.date()])
+    if px.empty:
+        return pd.Series(dtype="float64")
+    names = sst._names()
+    px["symbol"] = px["symbol"].astype(str).map(lambda s: names.get(s, s))
+    px["c"] = pd.to_numeric(px["c"], errors="coerce")
+    px = px.dropna(subset=["c"]).sort_values(["symbol", "trade_date"])
+    return px.groupby("symbol")["c"].last().astype("float64")
+
+
 @st.cache_data(ttl=_TTL, max_entries=40)
 def cached_sub_stance_replay(d0: date, d1: date, sector: str, latest: date) -> pd.DataFrame:
     """Back date: what each subsector of `sector`, as the board read it on d0, did up to d1."""
@@ -1189,6 +1217,27 @@ def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY", 
         return pd.DataFrame()
     model, _ = cached_stance_model(trade_date, latest)
     return xs.bucket_board(p, trade_date, model, symbol, split)
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_sector_overview(trade_date: date, latest: date) -> tuple:
+    """F&O sectors: (one row per sector x month for its equal-weight 'All k' basket, with `code`;
+    {code: sector_index.meta}). A sector that cannot be read has a meta with 'error' and no rows."""
+    from src.analytics import index_stance as xs
+    from src.analytics import sector_index as si
+    metas = {c: si.meta(c, trade_date) for c in si.SECTORS}
+    p = cached_stance_panel(latest)
+    if p is None or p.empty:
+        return pd.DataFrame(), metas
+    model, _ = cached_stance_model(trade_date, latest)
+    out = []
+    for c, m in metas.items():
+        if not m.get("buckets"):
+            continue
+        b = xs.bucket_board(p, trade_date, model, c, only_all=True)
+        if len(b):
+            out.append(b.assign(code=c))
+    return (pd.concat(out, ignore_index=True) if out else pd.DataFrame()), metas
 
 
 @st.cache_data(ttl=_TTL, max_entries=40)

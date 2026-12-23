@@ -33,6 +33,9 @@ SNAP_DIR = _ROOT / "data" / "index_weights"
 EQBTST_DIR = _ROOT.parent / "Equity_Intra_BTST" / "data" / "index_mgmt"
 NSE_NAME = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY FIN SERVICE",
             "MIDCPNIFTY": "NIFTY MID SELECT"}
+# the sector indices (Index Performance -> F&O sectors): nobody else saves these, DCM fetches them nightly
+from src.analytics.sector_index import SECTORS as _SECTORS  # noqa: E402
+NSE_NAME.update({k: v[0] for k, v in _SECTORS.items()})
 EXACT_DAYS = 7          # sessions of drift still called "NSE weight"; beyond, "≈ drifted"
 
 
@@ -71,8 +74,12 @@ def fetch_live(code: str, timeout: float = 10.0) -> Optional[Path]:
         u = ("https://www.nseindia.com/api/NextApi/apiClient/indexTrackerApi?functionName=getConstituents"
              f"&&index={quote(name, safe='')}&&noofrecords=0")
         rows = s.get(u, timeout=timeout).json().get("data") or []
-        w = {str(r.get("symbol") or r.get("Symbol")): float(r.get("weightage") or r.get("Weightage"))
-             for r in rows if (r.get("weightage") or r.get("Weightage")) is not None}
+        # the feed names the stock `cmSymbol` (22 Dec 2026); older shapes used symbol / Symbol
+        w = {}
+        for r in rows:
+            s, v = r.get("cmSymbol") or r.get("symbol") or r.get("Symbol"), r.get("weightage", r.get("Weightage"))
+            if s and v is not None:
+                w[str(s)] = float(v)
     except Exception:                                                  # noqa: BLE001
         return None
     if not w or abs(sum(w.values()) - 100) > 2:

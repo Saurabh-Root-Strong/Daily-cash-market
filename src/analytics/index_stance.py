@@ -36,6 +36,7 @@ from src.analytics import options_board as ob
 
 SLOTS = ("near", "next")
 QUORUM = 0.6            # share of a bucket's members that must have a month return that day
+W_QUORUM = 0.6          # weighted bucket: share of its weight that must have a return that day
 OI_VOTE = 0.3           # net share of members whose OI word is long / short build-up before the bucket gets one
 
 ALL = "All 50"          # every member, equal weight (the index itself is cap-weighted: its row is above)
@@ -133,19 +134,24 @@ OWNER_STUDY = {"auc": 0.705, "rows": 3098, "pvt_same": 0.786, "pvt_opp": 0.016, 
 OPT_QUORUM = 0.6
 
 
-def bucket_options(pos: dict, members: tuple, expiry) -> dict:
-    """{word, flow, n_read, n} for one bucket-month from positions_batch output {(sym, expiry): read}."""
+def bucket_options(pos: dict, members: tuple, expiry, weights: Optional[dict] = None) -> dict:
+    """{word, flow, n_read, n} for one bucket-month from positions_batch output {(sym, expiry): read}.
+    weights: the members' flows averaged by these (a sector's NSE-weighted All row), else equally."""
     from src.analytics.options_stance import FLOW_CUT
     n = len(members)
     if not n or expiry is None or pd.isna(expiry):
         return dict(word="no data", flow=np.nan, n_read=0, n=n)
     e = pd.Timestamp(expiry).date()
-    fl = [r["flow5"] for s in members if (r := pos.get((s, e))) and r.get("stance") not in ("quiet", "no data")
-          and np.isfinite(r.get("flow5", np.nan))]
+    got = [(s, r["flow5"]) for s in members if (r := pos.get((s, e))) and r.get("stance") not in ("quiet", "no data")
+           and np.isfinite(r.get("flow5", np.nan))]
+    fl = [f for _, f in got]
     if len(fl) < max(2, int(np.ceil(OPT_QUORUM * n))):
         return dict(word="quiet" if any((s, e) in pos for s in members) else "no data", flow=np.nan,
                     n_read=len(fl), n=n)
-    f = float(np.mean(fl))
+    ww = [float(weights.get(s, 0.0)) for s, _ in got] if weights else None
+    if ww and sum(ww) < W_QUORUM * sum(float(weights.get(s, 0.0)) for s in members):
+        return dict(word="quiet", flow=np.nan, n_read=len(fl), n=n)       # the heavyweights did not read
+    f = float(np.average(fl, weights=ww)) if ww and sum(ww) > 0 else float(np.mean(fl))
     return dict(word="bullish" if f >= FLOW_CUT else "bearish" if f <= -FLOW_CUT else "balanced", flow=f,
                 n_read=len(fl), n=n)
 
@@ -154,7 +160,13 @@ def basket(day, fno_symbol: str = "NIFTY", split: str = "size") -> dict:
     """The basket in force on `day`: index_meta plus an equal-weight 'All 50' of every member.
 
     split="owner" (Bank Nifty): the same members as Private banks / PSU banks, no 'All' row (the size
-    table above it carries that one)."""
+    table above it carries that one).
+
+    A sector code (sector_index.SECTORS, 'S_IT' ...): its top F&O members by NSE weight that day, cut on
+    the widest weight gaps, with its own 'All k' row (sector_index.meta)."""
+    from src.analytics import sector_index as si
+    if si.is_sector(fno_symbol):
+        return si.meta(fno_symbol, day) if split == "size" else {}
     m = il.index_meta(fno_symbol, pd.Timestamp(day).date())
     if not m:
         return {}
@@ -188,23 +200,35 @@ def members(day, bucket: str, fno_symbol: str = "NIFTY") -> tuple:
     return ()
 
 
-def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "bucket") -> pd.DataFrame:
+def bucket_series(panel: pd.DataFrame, members: tuple, slot: str, name: str = "bucket",
+                  weights: Optional[dict] = None) -> pd.DataFrame:
     """The bucket's synthetic month series and its stance, every session on record.
 
-    Columns: trade_date, ret1 (equal-weight mean of members' month returns), n (members with one),
-    oi_dir (net OI word of the members, ±1 or 0), mom, z, stance, plus symbol/slot for fs helpers."""
+    Columns: trade_date, ret1 (mean of members' month returns: equal weight, or `weights` {symbol: w}
+    renormalised over the members that have a return that day), n (members with one), oi_dir (net OI
+    word of the members, ±1 or 0), mom, z, stance, plus symbol/slot for fs helpers.
+    Weighted: also needs W_QUORUM of the total weight present that day (a missing heavyweight is not
+    papered over by the small names)."""
     p = panel[(panel["slot"] == slot) & panel["symbol"].isin(members)]
     if p.empty:
         return pd.DataFrame()
     r = p["ret1"].astype("float64")
-    g = pd.DataFrame({"trade_date": p["trade_date"].to_numpy(), "ret1": r.to_numpy(),
-                      "has": r.notna().to_numpy(),
+    has = r.notna().to_numpy()
+    w = (p["symbol"].astype(str).map(weights).astype("float64").fillna(0.0).to_numpy() if weights
+         else np.ones(len(p)))
+    g = pd.DataFrame({"trade_date": p["trade_date"].to_numpy(), "wr": np.where(has, r.to_numpy() * w, 0.0),
+                      "wh": np.where(has, w, 0.0), "has": has,
                       "od": p["oi_dir"].astype("float64").fillna(0).to_numpy(),
                       "turn": p["turn"].astype("float64").to_numpy()})
-    a = g.groupby("trade_date").agg(ret1=("ret1", "mean"), n=("has", "sum"), od=("od", "sum"),
+    a = g.groupby("trade_date").agg(wr=("wr", "sum"), wh=("wh", "sum"), n=("has", "sum"), od=("od", "sum"),
                                     rows=("od", "size"), turn=("turn", "sum")).reset_index()
+    a["ret1"] = a["wr"] / a["wh"].replace(0, np.nan)
     need = max(2, int(np.ceil(QUORUM * len(members))))
     a.loc[a["n"] < need, "ret1"] = np.nan
+    if weights:
+        tot = float(sum(weights.get(s, 0.0) for s in members))
+        a.loc[a["wh"] < W_QUORUM * tot, "ret1"] = np.nan
+    a = a.drop(columns=["wr", "wh"])
     a["oi_dir"] = np.where(a["od"] >= OI_VOTE * a["rows"], 1, np.where(a["od"] <= -OI_VOTE * a["rows"], -1, 0))
     a = a.sort_values("trade_date").reset_index(drop=True)
     a["mom"] = a["ret1"].rolling(fs.MOM_N, min_periods=fs.MOM_MIN).sum()
@@ -236,15 +260,22 @@ def _member_slot(panel: pd.DataFrame, members: tuple, slot: str, day) -> pd.Data
 
 
 def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY",
-                 split: str = "size") -> pd.DataFrame:
-    """One row per bucket x month (near, next) on `day`."""
+                 split: str = "size", only_all: bool = False) -> pd.DataFrame:
+    """One row per bucket x month (near, next) on `day`. only_all: just the equal-weight 'All' bucket
+    (the F&O sectors overview reads one row per sector)."""
     day = pd.Timestamp(ob._day(day))
     meta = basket(day, fno_symbol, split)
+    if only_all:
+        meta = {**meta, "buckets": {k: v for k, v in (meta.get("buckets") or {}).items() if k.startswith("All")}}
+    allm = {s for v in (meta.get("buckets") or {}).values() for s in v}
+    if allm:                     # every step below filters by members: cut the 1M-row panel once
+        panel = panel[panel["symbol"].isin(allm) & (panel["trade_date"] <= day)]
     rows = []
     for bname, mem in (meta.get("buckets") or {}).items():
         mem = tuple(mem)
+        wts = (meta.get("cap") or {}).get(bname)
         for slot in SLOTS:
-            s = bucket_series(panel, mem, slot, bname)
+            s = bucket_series(panel, mem, slot, bname, wts)
             s = s[s["trade_date"] <= day] if len(s) else s
             if s.empty or s["trade_date"].iloc[-1] != day:
                 continue
@@ -269,6 +300,7 @@ def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY"
                 "n_flat": int(cnt.get("flat", 0)), "n_none": int(len(mem) - cnt.get("long", 0)
                                                                - cnt.get("short", 0) - cnt.get("flat", 0)),
                 "effective": meta.get("effective"), "source": meta.get("source"),
+                "weighted": bool(wts),
             })
     return pd.DataFrame(rows)
 
@@ -328,7 +360,7 @@ def bucket_replay(panel: pd.DataFrame, said: pd.DataFrame, d0, d1, fno_symbol: s
         mem = members(d0, r.bucket, fno_symbol)
         if not mem:
             continue
-        s = bucket_series(panel, mem, r.slot, r.bucket)
+        s = bucket_series(panel, mem, r.slot, r.bucket, (basket(d0, fno_symbol).get("cap") or {}).get(r.bucket))
         g = s[(s["trade_date"] > d0) & (s["trade_date"] <= d1)]
         lab = g["stance"].to_numpy()
         ret = np.nan_to_num(g["ret1"].to_numpy(dtype="float64"))

@@ -855,6 +855,152 @@ def index_table(day, symbol: str, get_board=None, et: Optional[pd.DataFrame] = N
     return contract_table(day, symbol, "OPTIDX", get_board, et, closes)
 
 
+# ── how long the options word has stood, and how long it tends to last (index options) ──────────
+# scripts/study_options_pressure.py, 23 Dec 2026: Nifty, Bank, Fin, Midcap Select 2022-26. Chance the
+# word is the SAME OPT_PRESS_H sessions later. 5 and 10 sessions out were a coin flip (AUC 0.50 /
+# 0.49: the word sums 5 sessions, so by then none of today's window is left) -- hence 2.
+# One logistic fit per calendar year, on outcomes known before that 1 January: a back date is scored
+# with what was known then. [constant, past the line, side of the sessions that stay, their share]
+OPT_PRESS_H = 2
+OPT_PRESS_COEF = {2023: (0.364, -0.040, 1.926, -0.778), 2024: (0.159, 0.459, 1.805, -0.785),
+                  2025: (0.132, 0.258, 1.933, -0.752), 2026: (-0.186, 0.338, 2.162, -0.480),
+                  2027: (-0.247, 0.487, 2.218, -0.473)}
+OPT_PRESS_STUDY = dict(auc=0.73, auc_5=0.50, auc_10=0.49, rows=10184, days=982, base=0.63,
+                       years=(0.69, 0.69, 0.77, 0.76),        # 2023 / 24 / 25 / 26
+                       bands=(("80% +", 88), ("65–80%", 74), ("50–65%", 56), ("under 50%", 35)))
+
+
+def opt_pressure(year: int, word: str, bull5: float, bear5: float, bull_keep: float, bear_keep: float) -> float:
+    """Chance a BULLISH / BEARISH word is the same OPT_PRESS_H sessions on. `keep` = contracts of the
+    newest FLOW_N - OPT_PRESS_H sessions, the ones still inside the window by then."""
+    side, tot = LEAN_SIDE.get(word), bull5 + bear5
+    if not side or year < min(OPT_PRESS_COEF) or not tot > 0 or not np.isfinite(bull_keep + bear_keep):
+        return np.nan
+    kt = bull_keep + bear_keep
+    a, head, keep, part = OPT_PRESS_COEF[min(year, max(OPT_PRESS_COEF))]
+    z = (a + head * (side * (bull5 - bear5) / tot - FLOW_CUT)
+         + keep * (side * (bull_keep - bear_keep) / kt if kt > 0 else 0.0) + part * min(kt / tot, 1.0))
+    return float(1 / (1 + np.exp(-z)))
+
+
+class _Replay:
+    """One index's contracts read on past sessions, each contract's board loaded once."""
+
+    def __init__(self, day, symbol: str, inst: str, get_board, sessions: list):
+        self.day, self.symbol, self.inst, self.gb = pd.Timestamp(day), symbol, inst, get_board
+        self.sessions, self._b, self._r = sessions, {}, {}
+
+    def _board(self, e):
+        if e not in self._b:
+            # a contract settled since: its board as of its last evening with something left to trade
+            last = max((d for d in self.sessions if d < pd.Timestamp(e)), default=None)
+            b = self.gb(ob._as_date(last), self.symbol, e) if last is not None else None
+            self._b[e] = None if not b else (ob.apply_states(b["chain"]), b["summary"].set_index("trade_date"))
+        return self._b[e]
+
+    def first(self, e):
+        b = self._board(e)
+        return None if b is None else b[0]["trade_date"].min()
+
+    def read(self, e, d) -> dict | None:
+        """expiry_read's position fields for contract e after the close of d (that day's own ladder)."""
+        if (e, d) not in self._r:
+            b, out = self._board(e), None
+            if b is not None and d in b[1].index and np.isfinite(b[1].at[d, "spot"]):
+                stt, sm = b
+                live = stt[stt["trade_date"] == d]
+                _, lad = ladder_for(live, float(sm.at[d, "spot"]), float(sm.at[d, "straddle"]), self.symbol, self.inst)
+                _, today, days, (f5, b5, r5), active = _flow(stt, lad, d)
+                _, b1, r1 = _share(today)
+                out = dict(stance=stance_of(f5, active, b5 + r5), bull5=b5, bear5=r5, bull1=b1, bear1=r1,
+                           n_flow=len(days), active=active)
+            self._r[(e, d)] = out
+        return self._r[(e, d)]
+
+
+def _tenure(read, days: list, floor) -> dict:
+    """{word, n, since, cut, p} from read(session) -> {stance, bull5, bear5, bull1, bear1} | None; `days` =
+    sessions newest first. cut = the run reaches `floor` or a session with no read: older than shown."""
+    now = read(days[0])
+    if not now or now["stance"] == "no data":
+        return {}
+    n, cut = 1, False
+    for d in days[1:]:
+        if floor is not None and d < floor:
+            cut = True
+            break
+        r = read(d)
+        if not r or r["stance"] == "no data":
+            cut = floor is not None    # born inside the window: its first read, not a cut
+            break
+        if r["stance"] != now["stance"]:
+            break
+        n += 1
+    else:
+        cut = True
+    k = FLOW_N - OPT_PRESS_H
+    last = [read(d) for d in days[:k]]
+    keep = [sum(r[c] for r in last) if len(last) == k and all(last) else np.nan for c in ("bull1", "bear1")]
+    return dict(word=now["stance"], n=n, since=days[n - 1], cut=cut,
+                p=opt_pressure(days[0].year, now["stance"], now["bull5"], now["bear5"], *keep))
+
+
+def options_tenure(day, symbol: str, t: pd.DataFrame, get_board=None, inst: str = "OPTIDX") -> dict:
+    """How long each 'Positions say' word has stood and its chance of standing OPT_PRESS_H more sessions:
+    {expiry Timestamp: {word, n, since, cut, p}, "all": the whole book}. `t` = contract_table of `day`.
+
+    A contract is followed by its expiry; the book is every contract that was a row on each past evening
+    (daily_slots), so months settled since count on the days they were read. No p for a contract that
+    settles within OPT_PRESS_H sessions."""
+    from src.data.repository import query_dataframe
+    if t is None or t.empty or "bull5" not in t:
+        return {}
+    day = ob._as_date(day)
+    d0 = pd.Timestamp(day)
+    start = (d0 - pd.Timedelta(days=ob.LOOKBACK_DAYS)).date()
+    oi = query_dataframe(
+        """SELECT trade_date, expiry_date, option_type, SUM(open_interest) AS open_interest FROM fno_bhavcopy
+           WHERE symbol = ? AND instrument = ? AND trade_date BETWEEN ? AND ?
+           GROUP BY trade_date, expiry_date, option_type""", [symbol, inst, start, day])
+    if oi.empty:
+        return {}
+    oi["trade_date"] = pd.to_datetime(oi["trade_date"]).astype("datetime64[ns]")
+    ses = sorted(oi["trade_date"].unique())
+    ses = [pd.Timestamp(d) for d in ses]
+    if ses[-1] != d0:
+        return {}
+    rp = _Replay(day, symbol, inst, get_board or (lambda d, s, e: ob.get_board(d, s, e, None)), ses)
+    back = ses[::-1]
+    # a window that starts mid-life has fewer than FLOW_N sessions to sum on its first days
+    edge = ses[FLOW_N - 1] if len(ses) >= FLOW_N else ses[0]
+    out = {}
+    for r in t.dropna(subset=["bull5"]).itertuples():
+        e = ob._as_date(r.expiry)
+        f = rp.first(e)
+        if f is None:
+            continue
+        floor = edge if f <= ses[1] else None               # listed before the window, or born inside it
+        q = _tenure(lambda d, e=e: rp.read(e, d), back, floor)
+        if q:
+            if r.left <= OPT_PRESS_H:
+                q["p"] = np.nan
+            out[pd.Timestamp(e).normalize()] = q
+    slots = daily_slots(oi, ses)
+    by = {pd.Timestamp(d): list(dict.fromkeys(g["expiry"])) for d, g in slots.groupby("trade_date")}
+    seen = {}
+
+    def book(d):
+        if d not in seen:
+            rows = pd.DataFrame([x for x in (rp.read(ob._as_date(e), d) for e in by.get(d, [])) if x])
+            seen[d] = None if rows.empty else dict(
+                stance=book_read(rows)["word"], **{c: float(rows[c].sum()) for c in ("bull5", "bear5", "bull1", "bear1")})
+        return seen[d]
+    q = _tenure(book, back, edge)
+    if q:
+        out["all"] = q
+    return out
+
+
 # ── 'Positions say' for many stocks at once (Index Performance's member tables) ───────────────
 POS_WIN = 30           # sessions of rows read: covers contract_lot's 20-session pool and the 5-session flow
 
