@@ -515,6 +515,8 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
                         d[OPT_HP] = opts_held.get(k, "—")
             out.append(d)
         rows = out
+    if joined:                      # Index Performance: next 1-2 days, near, next, far, then the whole book
+        rows = sorted(rows, key=lambda x: x["Month"] == "ALL MONTHS")
     rows = pd.DataFrame(rows)
     help_ = dict(_ST_HELP)
     stc = "Trend stance"

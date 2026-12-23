@@ -417,6 +417,7 @@ def _page(selected_date: date) -> None:
                 st.markdown(f"#### After {view:%a %d %b %Y} → {day:%a %d %b %Y}")
                 said = cached_stance_board(view, sym, latest)
                 if said is not None and len(said):
+                    said = said.sort_values("slot", key=lambda s: s == "all", kind="stable")   # as the table above
                     fa._next_tables(sym, pd.Timestamp(view), day, said, panel)
                 _buckets_then(sym, view, day, latest)
                 if sym in xs.OWNER_SPLIT:

@@ -1206,6 +1206,55 @@ def cached_stock_stance_then(d0: date, d1: date, sector: str, sub: str, latest: 
     return sst.stock_board_then(s, p, d0, d1, model, sector, sub)
 
 
+# End-of-day reads of one past or present session: they do not change unless a file is loaded again, and the
+# options one takes ~30 s. `stamp` (both files' identity, itself re-read every 5 minutes) is in the key.
+_TTL_EOD = 6 * 3600
+
+
+@st.cache_data(ttl=_TTL, max_entries=4, show_spinner=False)
+def cached_sector_fno_stamp(latest: date, fno_latest: date) -> str:
+    from src.analytics import futures_stance as fs, sector_stance as sst
+    return f"{sst.file_stamp(latest)}|{fs.file_stamp(fno_latest)}"
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=8, show_spinner=False)
+def cached_sector_fno(trade_date: date, latest: date, fno_latest: date, stamp: str) -> dict:
+    """Sector Performance's futures blocks on `trade_date`: {"sector": {name: read}, "sub": {(sector, sub):
+    read}, "stock": {(symbol, slot): (stance, expiry)}, "exp": {slot: expiry}, "fut": {symbol: name in the
+    futures panel}, "lost": F&O stocks the sector file does not hold}. {} = no F&O rows that day."""
+    from src.analytics import sector_fno as sf
+    from src.analytics.sector_stance import _names
+    p, (_, s, _) = cached_stance_panel(fno_latest), cached_sector_stance_panel(latest)
+    if p is None or p.empty or s is None or s.empty:
+        return {}
+    names = _names()
+    rows = sf.month_rows(p[p["inst"].astype(str) == "FUTSTK"], trade_date, names)
+    if rows.empty:
+        return {}
+    held = set(s.loc[s["trade_date"] == pd.Timestamp(trade_date), "symbol"].astype(str))
+    lost = sorted(set(rows["fut"][~rows["symbol"].isin(held)]))
+    rows = rows[rows["symbol"].isin(held)]
+    if rows.empty:
+        return {}
+    return {**{lv: sf.board(p, trade_date, sf.groups(s, trade_date, lv), s, names) for lv in ("sector", "sub")},
+            "stock": {(r.symbol, r.slot): (r.stance, r.expiry) for r in rows.itertuples()},
+            "exp": {k: g["expiry"].mode().iloc[0] for k, g in rows.groupby("slot")},
+            "fut": dict(zip(rows["symbol"], rows["fut"])), "lost": lost}
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=8, show_spinner=False)
+def cached_sector_fno_options(trade_date: date, fno_latest: date, symbols: tuple, expiries: tuple, stamp: str) -> dict:
+    """'Positions say' of these stocks and months, under the panel's (latest) names. The files use the name in
+    force that day (TATAMOTORS before TMPV), so it is asked under that one. Nothing at all read for a month
+    still open is a failed read: raised, so it is not kept for six hours."""
+    from src.analytics.options_stance import positions_batch
+    was = {symbol_on(s, trade_date, fno_latest): s for s in symbols}
+    got = positions_batch(trade_date, {o: list(expiries) for o in was}, "OPTSTK")
+    if not got and any(e > trade_date for e in expiries):
+        raise LookupError("no stock option read")
+    return {(was[o], e): v for (o, e), v in got.items()}
+
+
 # ── Index Performance: the index's buckets on the futures stance rule ─────────────────────
 @st.cache_data(ttl=_TTL, max_entries=30)
 def cached_index_buckets(trade_date: date, latest: date, symbol: str = "NIFTY", split: str = "size") -> pd.DataFrame:

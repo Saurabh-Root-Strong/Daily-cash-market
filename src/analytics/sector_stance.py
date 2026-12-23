@@ -24,8 +24,9 @@ price is BUILT from its stocks. Traps that walks into, each handled here:
 5. A STOCK BACK AFTER A GAP (suspension, a spell in BE / trade-for-trade). Its first return books
    the whole gap in one session; that return is dropped.
 6. RENAMES. The cash file keeps the name of the day (ZOMATO -> ETERNAL, LTI -> LTIM -> LTM), the
-   sector master holds today's name: NSE's symbol-change list chains old to new, or the old name
-   falls out of its sector for the years before the rename.
+   sector master holds today's name: NSE's symbol-change list plus the renames the cash file itself
+   shows (`_printed_changes`) chain old to new, or the old name falls out of its sector for the years
+   before the rename.
 7. MEMBERSHIP IS TODAY'S. The canonical taxonomy is a current map applied to the past: a company
    that delisted or merged before it was mapped is not in its sector's history (HDFC Ltd. is not in
    Financial Services before July 2023). That is a survivor tilt in the history; the study measures
@@ -62,27 +63,92 @@ STANCE_CHIP = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT", "no
 REL_CHIP = {"long": "leading", "short": "lagging", "flat": "in line", "no data": "—"}
 
 
-# ── stock-level file ─────────────────────────────────────────────────────────────────────────
-def _names() -> dict:
-    """{old ticker: current ticker} from NSE's symbol-change list, chains followed."""
+_CHANGES_FILE = Path(__file__).resolve().parents[2] / "config" / "symbol_changes.csv"
+
+
+def _file_crc(f: Path) -> int:
+    import zlib
     try:
-        from src.core.config import PROJECT_ROOT
-        from pathlib import Path
-        sc = pd.read_csv(Path(PROJECT_ROOT) / "config" / "symbol_changes.csv")
+        return zlib.crc32(f.read_bytes()) % 1000000
+    except OSError:
+        return 0
+
+
+# ── stock-level file ─────────────────────────────────────────────────────────────────────────
+def _listed_changes() -> list:
+    """[(old, new)] of NSE's symbol-change list, oldest first."""
+    try:
+        sc = pd.read_csv(_CHANGES_FILE)
     except Exception:                                                  # noqa: BLE001
-        return {}
+        return []
     sc = sc.sort_values("changed_on") if "changed_on" in sc else sc
+    return list(zip(sc["old_symbol"].astype(str), sc["new_symbol"].astype(str)))
+
+
+def _printed_changes() -> list:
+    """[(old, new)] the cash file itself shows: the new ticker's first session is the one right after the
+    old ticker's last, and its printed PREVIOUS close is the old one's last close to the paisa. The list
+    in config is a dated copy (ICICIPRULI -> ICICILIFE, 23 Oct 2026, is not in it). Over 2018-2026 this
+    finds 301 pairs; every one is a rename, 39 of them missing from the list."""
+    x = query_dataframe(
+        """WITH e AS (SELECT symbol, trade_date d, close_price c, prev_close p FROM daily_data WHERE series = 'EQ'),
+                cal AS (SELECT d, LEAD(d) OVER (ORDER BY d) nx FROM (SELECT DISTINCT d FROM e)),
+                z AS (SELECT symbol, MIN(d) a, MAX(d) b FROM e GROUP BY 1)
+           SELECT o.symbol AS old_symbol, n.symbol AS new_symbol
+           FROM z o JOIN cal ON cal.d = o.b JOIN z n ON n.a = cal.nx
+                JOIN e eo ON eo.symbol = o.symbol AND eo.d = o.b
+                JOIN e en ON en.symbol = n.symbol AND en.d = n.a
+           WHERE eo.c > 0 AND en.p = eo.c""", [])
+    if x.empty:
+        return []
+    # two candidates for one name on one day (equal prices): not evidence of either
+    x = x[~x["old_symbol"].duplicated(keep=False) & ~x["new_symbol"].duplicated(keep=False)]
+    return list(zip(x["old_symbol"].astype(str), x["new_symbol"].astype(str)))
+
+
+def _chain(listed: list, printed: list, known) -> dict:
+    """{ticker: the name its company is filed under}, chains followed. That is today's ticker, unless the
+    sector master (`known`) still holds only an older one: then the whole company stays under that name
+    (MAHSCOOTER -> BAJAJNIV) instead of leaving its sector on the day it is renamed."""
     names = {}
-    for o, n in zip(sc["old_symbol"].astype(str), sc["new_symbol"].astype(str)):
+    for o, n in listed:
         if o != n:
             names[o] = n
-    for o in list(names):
-        seen, n = {o}, names[o]
-        while n in names and names[n] not in seen and n not in seen:
+    for o, n in printed:
+        if o != n and o not in names:
+            names[o] = n
+    step = dict(names)
+    for o in step:
+        seen, n = {o}, step[o]
+        while n in step and step[n] not in seen and n not in seen:
             seen.add(n)
-            n = names[n]
+            n = step[n]
         names[o] = n
+    olds: dict = {}
+    for o, n in names.items():
+        olds.setdefault(n, []).append(o)
+    for n, os_ in olds.items():
+        home = next((o for o in reversed(os_) if o in known), None)
+        if n not in known and home is not None:
+            names.update({o: home for o in os_ if o != home})
+            names.pop(home, None)
+            names[n] = home
     return names
+
+
+_NAMES_MEM: dict = {}
+
+
+def _names() -> dict:
+    """{ticker: name its company is filed under} from NSE's list and the cash file (`_chain`)."""
+    q = query_dataframe("SELECT COUNT(*) n, MAX(trade_date) d FROM daily_data WHERE series = 'EQ'", [])
+    smap = _sector_map()
+    key = (tuple(str(x) for x in q.iloc[0]) if len(q) else (), _file_crc(_CHANGES_FILE), hash(frozenset(smap)))
+    if key not in _NAMES_MEM:
+        got = _chain(_listed_changes(), _printed_changes(), set(smap))
+        _NAMES_MEM.clear()
+        _NAMES_MEM[key] = got
+    return _NAMES_MEM[key]
 
 
 def _sector_map() -> dict:
@@ -864,7 +930,7 @@ def replay(panel: pd.DataFrame, d0, d1, said: pd.DataFrame) -> pd.DataFrame:
 
 
 # ── cache: built once per cash file and kept on disk ─────────────────────────────────────────
-SCHEMA = 5      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
+SCHEMA = 6      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
                 # 4: duplicate subsector names merged, config/subsector_merge.csv, 5: every stock row
                 # kept with turnover / delivery / liquidity -- the stock drill-down)
 _KEEP_S = ["symbol", "sector", "sub", "trade_date", "i", "r", "w", "w_sub", "vote",
@@ -903,11 +969,7 @@ def file_stamp(day) -> str:
         v.append(int(g["h"].iloc[0] or 0))
     except Exception:                                                  # noqa: BLE001
         v.append(0)
-    try:
-        import zlib
-        v.append(zlib.crc32(_MERGE_FILE.read_bytes()) % 1000000)
-    except OSError:
-        v.append(0)
+    v += [_file_crc(_MERGE_FILE), _file_crc(_CHANGES_FILE)]
     return f"v{SCHEMA}_{pd.Timestamp(day):%Y%m%d}_" + "_".join(str(x) for x in v)
 
 

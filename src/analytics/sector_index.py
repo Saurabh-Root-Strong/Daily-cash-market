@@ -103,11 +103,12 @@ def _files(code: str) -> list:
 
 @lru_cache(maxsize=1)
 def _renames() -> dict:
-    """{old ticker: current ticker} (NSE's symbol-change list): an older file's names in today's spelling,
+    """{old ticker: current ticker} (NSE's symbol-change list and the cash file): an older file's names in today's spelling,
     which is the spelling the stance panel files every series under."""
     try:
-        from src.analytics.sector_stance import _names
-        return dict(_names())
+        from src.analytics.sector_stance import _chain, _listed_changes, _printed_changes
+        a, b = _listed_changes(), _printed_changes()
+        return _chain(a, b, {n for _, n in a + b})          # always today's ticker, sector master or not
     except Exception:                                                  # noqa: BLE001 - names as given
         return {}
 
