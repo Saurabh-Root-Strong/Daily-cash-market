@@ -14,9 +14,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.analytics import cash_lean as cl
 from src.analytics import sector_fno as sf
 from src.analytics import sector_stance as sst
 from src.dashboard.cache.queries import (
+    cached_cash_next,
     cached_fno_latest,
     cached_sector_fno,
     cached_sector_fno_options,
@@ -205,6 +207,30 @@ for _h, _x in ((_HELP, _FNO_HELP), (_SUB_HELP, _FNO_HELP + "\n\nA single-stock s
     _h[NEAR], _h[NEXT] = _x, "As for near, on the next month's contracts."
 
 
+def _nd_help(level: str, own: str, direction: str) -> str:
+    return (
+        f"**The Trend stance rule on the last 5 sessions instead of 21**: {own} 5-session cash-market move against the "
+        "usual size of its 5-session moves over the past year. Beyond ±0.25σ up = ▲ LONG, down = ▼ SHORT; inside = "
+        "■ FLAT. Futures and options are not in it: they have their own two columns.\n\n"
+        "**Right of | :** the chance the SAME side still shows 2 sessions from now.\n\n"
+        "| Shown | Still the same side 2 sessions later |\n|---|---|\n"
+        + "".join(f"| {a} | {b} in 100 |\n" for a, b in zip(cl.STUDY["edges"], cl.STUDY["bands"][level]))
+        + f"\n**Not a price forecast.** {direction}\n\n"
+        "Opposite to Trend stance = the last week went against the month. — = under about 6 months of history.")
+
+
+_HELP[ip.ND] = _nd_help(
+    "sector", "the sector's", "Tested 2018-26: LONG sectors beat SHORT ones by 0.07% over the next 2 sessions (t +1.4, "
+    "nothing). Where Trend stance agrees, by 0.15% the next session (t +3.9), but two thirds of that is gone at the "
+    "next open and the rest is under trading costs.")
+_SUB_HELP[ip.ND] = _nd_help(
+    "sub", "the subsector's", "Tested 2018-26 against its own sector: LONG minus SHORT +0.03% over the next 2 sessions "
+    "(t +1.2, nothing).")
+_STK_HELP[ip.ND] = _nd_help(
+    "stock", "the stock's own", "Tested 2018-26, single stocks tend to give a little back: LONG ones did 0.09% WORSE than "
+    "SHORT ones over the next 2 sessions (t −3.3). Under costs, but LONG here is not a buy.")
+
+
 def _fno(day: date) -> dict:
     """The F&O blocks' futures read for `day`; {} (columns left out) when there is none. Never breaks the page."""
     fl, latest = cached_fno_latest(), cached_sector_stance_latest()
@@ -227,6 +253,18 @@ def _fno_pos(day: date, f: dict) -> dict:
         return {**{(page[n], e): v for (n, e), v in got.items()}, "_day": day}
     except Exception as e:                                              # noqa: BLE001 - the futures blocks stand
         return {"_day": day, "_err": type(e).__name__}
+
+
+def _with_next(t: pd.DataFrame, level: str, day: date, sector: str = "", sub: str = "") -> pd.DataFrame:
+    """`t` with the 5-session cash read of each row. Never breaks the page: unread = '—', the caller's note says why."""
+    if t is None or t.empty:
+        return t
+    try:
+        got = cached_cash_next(day, cached_sector_stance_latest(), level, sector, sub)
+    except Exception as e:                                              # noqa: BLE001 - the other columns stand
+        st.caption(f":orange[⚠ Next 1–2 days not read ({type(e).__name__}): the other columns stand]")
+        got = {}
+    return t.assign(_nd=[ip._next_cell(got.get(k)) for k in t["sector"].astype(str)])
 
 
 def _with_fno(t: pd.DataFrame, level: str, day: date, sector: str | None = None, wait: bool = True) -> pd.DataFrame:
@@ -398,7 +436,7 @@ def _cap() -> float | None:
 def _cap_col() -> str:
     return f"≤ ₹{_cap():,.0f}"
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
-_W = {"Sector": 190, "Traded value ₹ Cr/day": 125, "Trend stance": 95, HP: 205,
+_W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 115, "Trend stance": 95, HP: 205,
       "Since the flip": 140, "What changed today": 270, "vs market": 215,
       "Breadth": 135, "Driven by": 210, "21-session move": 110, "Signal strength": 105, "Stocks": 70,
       "Subsector": 330, "vs sector": 215,
@@ -420,6 +458,9 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
         rows = pd.DataFrame([_cells(r, level) for r in t.itertuples()])
     if "_under" in t and _cap():
         rows.insert(1, _cap_col(), t["_under"].to_numpy())
+    if "_nd" in t:
+        rows.insert(list(rows.columns).index("Trend stance"), ip.ND, list(t["_nd"]))
+    rows = rows[[c for c in rows if c != ip.TV] + [ip.TV]]
     if "_fnear" in t:
         at = rows.columns.get_loc(HP) + 1
         rows.insert(at, NEAR, list(t["_fnear"]))
@@ -445,7 +486,7 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
         helps.pop("Price now", None)
     if "_next" in t:                         # back date: the outcome sits beside what was said, no scrolling
         first = [c for c in rows.columns[:1]] + [c for c in rows.columns if c.startswith("Price on") and
-                                                 c not in nx.columns] + ["Trend stance", HP] + [c for c in (NEAR, NEXT) if c in rows]
+                                                 c not in nx.columns] + [c for c in (ip.ND,) if c in rows] + ["Trend stance", HP] + [c for c in (NEAR, NEXT) if c in rows]
         first += [c for c in nx.columns if c not in first]
         rows = rows[first + [c for c in rows.columns if c not in first]]
     kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
@@ -457,6 +498,8 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
                 if c in rows:
                     rows.at[hit[0], c] = ["SEPH" if x == "SEP" else x for x in rows.at[hit[0], c]]
     sty = _style(rows, {"sub": "vs sector", "stock": "vs peers"}.get(level, "vs market"))
+    if ip.ND in rows:
+        sty = sty.map(ip._next_tint, subset=[ip.ND])
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v in opened else "", subset=[col])
     if _H10 in rows:
@@ -575,7 +618,7 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
         if cap and len(sb) < all_n:
             bits.insert(0, f"**{len(sb)} of {all_n}** at or under ₹{cap:,.0f}")
         st.caption(" · ".join(bits))
-        sb = _with_fno(sb, "stock", day)
+        sb = _with_fno(_with_next(sb, "stock", day, sector, sub), "stock", day)
         _table(sb, "stock", open_name=hl, then=day if mode == "bt" else None)
         st.caption(
             f"**A record of each stock, not a call.** Pressure carries down to single stocks (AUC {_K['auc']:.2f}, "
@@ -630,7 +673,7 @@ def _subsectors(sector: str, row, day: date, latest: date, mode: str = "sp", hl:
             rp = cached_sub_stance_replay(day, end, sector, latest)
             m = {r.sector: r for r in rp.itertuples()} if rp is not None and len(rp) else {}
             sb = sb.assign(_next=[_next_cells(m[k_], end) if k_ in m else {} for k_ in sb["sector"]])
-        sb = _with_fno(sb, "sub", day, sector)
+        sb = _with_fno(_with_next(sb, "sub", day), "sub", day, sector)
         names = list(sb["name"].astype(str))
         state = _BT_SUB if mode == "bt" else _SUB
         pick = _resolve(names, day, state, f"{mode}_sub_{sector}", ctx=sector)
@@ -706,6 +749,7 @@ def render_board(selected_date: date) -> None:
                    "try again in a few minutes.")
         return
     d0 = pd.Timestamp(t["trade_date"].iloc[0])
+    t = _with_next(t, "sector", d0.date())
     n = t["stance"].value_counts()
     p = cached_sector_stance_panel(latest)[0]
     mk = p[p["trade_date"] <= d0].groupby("sector", observed=True).tail(sst.MOM_N)
@@ -880,7 +924,7 @@ def _backtest(day: date, latest: date, c1, c2) -> None:
                     f"as they read on {d0:%d %b}, with what each did up to {day:%d %b}**]")
         bpick = _resolve(list(said["sector"].astype(str)), d0.date(), _BT_SEL, "bt_tbl")
         with st.spinner("Reading the stocks' options for that date (about half a minute the first time)…"):
-            said = _with_fno(said, "sector", d0.date())
+            said = _with_fno(_with_next(said, "sector", d0.date()), "sector", d0.date())
         _split(said, said["sector"], bpick, "bt_tbl", d0.date(), "sector",
                lambda r: _subsectors(bpick, r, d0.date(), latest, mode="bt", end=day))
         fno = _fno_note(d0.date(), said)

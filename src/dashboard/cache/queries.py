@@ -458,6 +458,14 @@ def cached_lean_frame(latest: date):
     return fs.lean_frame(p) if p is not None and not p.empty else None
 
 
+@st.cache_resource(max_entries=1)
+def cached_lean_wide(latest: date):
+    """(session x stock tables, their 5-session frame the percentage is fitted on) for the F&O sectors' next 1-2 days."""
+    from src.analytics import basket_lean as bl, cash_lean as cl
+    wd = bl.wide(cached_lean_frame(latest), _futures_cash(latest))
+    return wd, cl.frame(wd["ret"]) if wd else None
+
+
 @st.cache_data(ttl=_TTL, max_entries=60)
 def cached_lean_row(trade_date: date, symbol: str, latest: date) -> dict | None:
     """The symbol's last-5-sessions read on `trade_date`, and what followed the same pattern before."""
@@ -1206,6 +1214,37 @@ def cached_stock_stance_then(d0: date, d1: date, sector: str, sub: str, latest: 
     return sst.stock_board_then(s, p, d0, d1, model, sector, sub)
 
 
+@st.cache_resource(max_entries=1, show_spinner=False)
+def cached_cash_lean(latest: date) -> dict:
+    """{"sector" / "sub": (5-session tables, baskets the percentage may learn from)} per newest cash file."""
+    from src.analytics import cash_lean as cl, sector_stance as sst
+    p, _, sp = cached_sector_stance_panel(latest)
+    out = {}
+    for lv, a, m in (("sector", p, sst.MIN_NAMES), ("sub", sp, sst.SUB_MIN_FIT_NAMES)):
+        a = a[["trade_date", "sector", "ret1", "n"]].assign(sector=a["sector"].astype(str))
+        w = a.pivot(index="trade_date", columns="sector", values=["ret1", "n"])
+        out[lv] = (cl.frame(w["ret1"]), w["n"] >= m)
+    return out
+
+
+@st.cache_data(ttl=_TTL, max_entries=120, show_spinner=False)
+def cached_cash_next(trade_date: date, latest: date, level: str, sector: str = "", sub: str = "") -> dict:
+    """Sector Performance's 'Next 1-2 days': {row key: cash_lean read}. Subsectors and stocks take the subsector
+    fit, as Pressure does; stocks are one subsector's (`sector`, `sub`), on their own adjusted returns."""
+    from src.analytics import cash_lean as cl
+    f, ok = cached_cash_lean(latest)["sector" if level == "sector" else "sub"]
+    c = cl.model(f, trade_date, ok)
+    if level == "stock":
+        s = cached_sector_stance_panel(latest)[1]
+        s = s.loc[(s["sector"] == sector) & (s["sub"] == sub), ["symbol", "trade_date", "r"]]
+        if s.empty:
+            return {}
+        # on the market's sessions, so a suspended stock's old returns do not count as its last five
+        f = cl.frame(s.assign(symbol=s["symbol"].astype(str)).pivot(index="trade_date", columns="symbol", values="r")
+                     .reindex(f["side"].index))
+    return cl.reads(f, trade_date, c)
+
+
 # End-of-day reads of one past or present session: they do not change unless a file is loaded again, and the
 # options one takes ~30 s. `stamp` (both files' identity, itself re-read every 5 minutes) is in the key.
 _TTL_EOD = 6 * 3600
@@ -1293,6 +1332,23 @@ def cached_sector_overview(trade_date: date, latest: date) -> tuple:
         if len(b):
             out.append(b.assign(code=c))
     return (pd.concat(out, ignore_index=True) if out else pd.DataFrame()), metas
+
+
+@st.cache_data(ttl=_TTL, max_entries=20)
+def cached_sector_next(trade_date: date, latest: date) -> dict:
+    """F&O sectors: {code: next 1-2 days read} on the same 'All k' basket and weights as cached_sector_overview."""
+    from src.analytics import basket_lean as bl, cash_lean as cl
+    from src.analytics import sector_index as si
+    (wd, f), baskets = cached_lean_wide(latest), {}
+    if wd is None:
+        return {}
+    for c in si.SECTORS:
+        m = si.meta(c, trade_date)
+        a = si.all_label(m) if m.get("buckets") else None
+        mem = (m.get("buckets") or {}).get(a, ())
+        if mem:
+            baskets[c] = (m.get("cap") or {}).get(a) or dict.fromkeys(mem, 1.0)
+    return bl.reads(wd, baskets, trade_date, cl.model(f, trade_date))
 
 
 @st.cache_data(ttl=_TTL, max_entries=40)

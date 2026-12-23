@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.analytics import basket_lean as bl
 from src.analytics import futures_stance as fs
 from src.analytics import index_stance as xs
 from src.analytics import options_stance as osn
@@ -26,7 +27,8 @@ from src.analytics import sector_index as si
 from src.dashboard.cache.queries import (
     cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
     cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
-    cached_options_stance, cached_options_tenure, cached_positions, cached_sector_overview, cached_stance_board, cached_stance_panel,
+    cached_options_stance, cached_options_tenure, cached_positions, cached_sector_next, cached_sector_overview,
+    cached_stance_board, cached_stance_panel,
     symbol_on,
 )
 from src.dashboard.views import futures_analysis as fa
@@ -199,6 +201,22 @@ _SEC_TRACK = (f"**Does the basket stand for the sector?** The same rule run on t
               f"against ANOTHER sector's index: {_SS['base']:.0%}; equal weight instead of NSE's: {_SS['same_eq']:.0%}). "
               f"Weakest where little of the index has futures: {_SS['worst'][0]} {_SS['worst'][1]:.0%} (⚠ thin = under "
               f"{si.THIN_COVER:.0f}% covered). Measured with today's members applied backwards, so an upper bound.")
+ND = "Next 1–2 days"
+TV = "Traded value ₹ Cr/day"
+_BL = bl.STUDY
+_ND_HELP = (
+    "**The last 5 sessions of the sector's stock futures**, weighted by NSE's own weights.\n\n"
+    "**Side** = the futures price move against the usual size of the sector's 5-session moves over the past year: beyond "
+    "±0.25σ up ▲ LONG, down ▼ SHORT; inside ■ FLAT.\n\n"
+    "**Who is behind it** = open interest against its usual path in the expiry cycle: new longs / new shorts (positions "
+    "opened), shorts closing / longs closing, or positions steady.\n\n"
+    "**Right of | :** the chance the SAME side still shows 2 sessions from now.\n\n"
+    "| Shown | Still the same side 2 sessions later |\n|---|---|\n"
+    + "".join(f"| {b} | {n} in 100 |\n" for b, n in _BL["bands"])
+    + f"\n**Not a price forecast.** On {_BL['rows']:,} sector readings (2023-26) price went the way shown over the next "
+    f"2 sessions {_BL['hit2']:.1%} of the time, a coin flip, whoever was behind the move.\n\n"
+    "Sector Performance's column of the same name reads CASH prices of all the sector's stocks. — = too few stocks "
+    "with enough history. scripts/study_basket_lean.py.")
 _SEC_BHELP = {
     **_HELP,
     "Bucket": "Every member of the sector index that has STOCK futures that day (NSE's own weights), cut "
@@ -222,8 +240,7 @@ _SEC_HELP = {
     "Weight covered": "Those F&O stocks' share of the sector index (their NSE weights summed). The rest is members "
                       "with no stock futures. ⚠ thin = under 80%: there the basket tracked its index visibly "
                       "worse (Chemicals 67% covered: 72% same label, Defence 78%: 76%; sectors above 85%: 88% or more).",
-    "Traded value ₹ Cr/day": "The basket's stock futures in that month, all members together: median of the last "
-                             "21 sessions.",
+    ND: _ND_HELP,
     "Near futures | options": _HELP["Near futures | options"],
     "Near held for | pressure": _SEC_BHELP["Near held for | pressure"],
     "Next futures | options": _HELP["Next futures | options"],
@@ -232,6 +249,8 @@ _SEC_HELP = {
     "Since the flip": _HELP["Since the flip"],
     "No futures (left out)": "Index members with no stock futures that day, heaviest first (weight in brackets): the "
                              "basket cannot read them, so they are skipped. Their total = 100% minus Weight covered.",
+    "Traded value ₹ Cr/day": "The basket's stock futures in the near month, all members together: median of the last "
+                             "21 sessions.",
 }
 
 
@@ -252,6 +271,23 @@ def _held(stance, sessions, flip, censored) -> str:
         return "—"
     n = int(sessions)
     return f"{'>' if bool(censored) else ''}{n} session{'s' if n != 1 else ''} · since {pd.Timestamp(flip):%d %b}"
+
+
+_ND_WORD = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT"}
+
+
+def _next_cell(r: dict | None) -> str:
+    """'▼ SHORT · new shorts | 63%' (basket_lean) or '▼ SHORT | 63%' (cash_lean: no positions in it)."""
+    w = _ND_WORD.get((r or {}).get("word"))
+    if w and r.get("kind"):
+        w += f" · {r['kind']}"
+    p = _num((r or {}).get("press"))
+    return "—" if w is None else f"{w} | {p:.0%}" if np.isfinite(p) else w
+
+
+def _next_tint(v) -> str:
+    """Muted on purpose: a description with no tested edge must not look like the stance beside it."""
+    return {"▲": fa._ST_TINT["▲ up"], "▼": fa._ST_TINT["▼ down"], "■": fa.FLAT_BG}.get(str(v)[:1], "")
 
 
 def _hp(held: str, press: str) -> str:
@@ -588,6 +624,8 @@ def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, 
     said = [c for c in rows if c.endswith("said then")]
     if said:
         sty = sty.map(lambda v: _TINT.get(str(v).split(" · ")[0], ""), subset=said)
+    if ND in rows:
+        sty = sty.map(_next_tint, subset=[ND])
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v == opened else "", subset=[rows.columns[0]])
     sel = dict(on_select="rerun", selection_mode="single-row", key=key,
@@ -1170,6 +1208,12 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     rows.insert(1, "Weight covered", [f"{metas[c].get('coverage', 0):.0f}%"
                                       + (" ⚠ thin" if metas[c].get("coverage", 0) < si.THIN_COVER else "")
                                       for c in codes])
+    try:
+        lean, lean_err = cached_sector_next(day, latest), None
+    except Exception as e:                                              # noqa: BLE001 - the other columns stand
+        lean, lean_err = {}, type(e).__name__
+    rows.insert(2, ND, [_next_cell(lean.get(c)) for c in codes])
+    unread = [si.name(c) for c in codes if rows[ND].iloc[codes.index(c)] == "—"]
     allm = sorted({s for v in mem.values() for s in v})
     es = tuple(sorted({pd.Timestamp(x).date() for x in t["expiry"] if pd.notna(x)}))
     exp = {(c, s): (lambda e: e.iloc[0] if len(e) else None)(t.loc[(t["code"] == c) & (t["slot"] == s), "expiry"])
@@ -1186,7 +1230,7 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
             out[fut] = [_fo_tags(x, y) for x, y in zip(out[fut], words)]
             out = out.rename(columns={fut: f"{slot.capitalize()} futures | options"})
         out["No futures (left out)"] = [_left_out(metas[c]) for c in codes]
-        return out
+        return out[[c for c in out if c != TV] + [TV]]
 
     press = list(w["near_pressure"]) if "near_pressure" in w else [np.nan] * len(codes)
     ph = st.empty()
@@ -1218,6 +1262,10 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     if blank:
         notes.append(f"no stance for {', '.join(blank)}: too few of its stocks had futures long enough by then "
                      f"(needs {xs.QUORUM:.0%} of them, about {fs.WARMUP} sessions)")
+    if lean_err:
+        notes.append(f"next 1–2 days not read ({lean_err}): the other columns stand")
+    elif unread:
+        notes.append(f"next 1–2 days not read for {', '.join(unread)}: too few of its stocks have enough history")
     if any(m.get("backfilled") for m in metas.values()):
         notes.append("sector members and weights are saved from 22 Dec 2026: an earlier date uses that list "
                      "applied backwards (F&O eligibility is that day's own)")
