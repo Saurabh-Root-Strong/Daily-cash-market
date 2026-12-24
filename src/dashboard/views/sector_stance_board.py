@@ -17,6 +17,7 @@ import streamlit as st
 from src.analytics import cash_lean as cl
 from src.analytics import sector_fno as sf
 from src.analytics import sector_stance as sst
+from src.analytics import stock_lists as sl
 from src.dashboard.cache.queries import (
     cached_cash_next,
     cached_fno_latest,
@@ -28,6 +29,7 @@ from src.dashboard.cache.queries import (
     cached_sector_stance_panel,
     cached_sector_stance_replay,
     cached_stock_close,
+    cached_stock_list,
     cached_stock_search,
     cached_stock_stance_then,
     cached_sub_stance_replay,
@@ -435,6 +437,23 @@ def _cap() -> float | None:
 
 def _cap_col() -> str:
     return f"≤ ₹{_cap():,.0f}"
+
+
+_LIST = "sp_stock_list"           # 'Stocks shown' choice
+_ALL = "All"
+
+
+def _stock_list(day: date) -> tuple:
+    """(choice, its names or None = show every stock, note) on `day`. Never breaks the page."""
+    kind = st.session_state.get(_LIST) or _ALL
+    if kind == _ALL:
+        return _ALL, None, ""
+    try:
+        return (kind, *cached_stock_list(kind, day))
+    except Exception as e:                                              # noqa: BLE001 - the full list stands
+        return kind, None, f"the {kind} list could not be read ({type(e).__name__})"
+
+
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
 _W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 150, "Trend stance": 95, HP: 205,
       "Since the flip": 140, "What changed today": 270, "vs market": 215,
@@ -474,7 +493,8 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
     if _cap_col_in(rows):
         helps = {list(helps)[0]: helps[list(helps)[0]],
                  _cap_col(): "How many of this row's stocks closed at or under the 'Price up to' amount on this "
-                             "session (stocks that printed in the last 21 sessions).",
+                             "session (stocks that printed in the last 21 sessions; only those 'Stocks shown' lets "
+                             "through).",
                  **{k: v for k, v in list(helps.items())[1:]}}
     if "_next" in t:                         # back date: what each row did afterwards
         nx = pd.DataFrame(list(t["_next"]))
@@ -597,11 +617,25 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
             st.caption("No stock of this subsector printed on this session.")
             return
         cap, all_n = _cap(), len(sb)
+        kind, only, why = _stock_list(day)
+        if why:
+            st.caption(f":orange[⚠ {why}" + ("; every stock is shown]" if only is None else "]"))
+        if only is not None:
+            on = sb["sector"].astype(str).isin(only)
+            idle = [x for x in idle if x in only]
+            if hl and not on[sb["sector"].astype(str) == hl].all():
+                st.caption(f":orange[{hl} is not in {kind}: listed because you searched for it]")
+            sb = sb[on | (sb["sector"].astype(str) == (hl or ""))]
+            if sb.empty:
+                st.caption(f"None of its {all_n} stocks is in {kind} on {day:%d %b %Y}. Choose 'All' above to see them.")
+                return
+        listed = len(sb)
         if cap:
             px = pd.to_numeric(sb["px_now"], errors="coerce")
             sb = sb[(px <= cap) | (sb["sector"].astype(str) == (hl or ""))]
             if sb.empty:
-                st.caption(f"None of its {all_n} stocks closed at or under ₹{cap:,.0f} on this session.")
+                st.caption(f"None of its {listed} {kind + ' ' if only is not None else ''}stocks closed at or under "
+                           f"₹{cap:,.0f} on this session.")
                 return
         n = sb["stance"].value_counts()
         liq = sb[sb["liquid"] & (sb["rstance"] != "no data")]
@@ -616,8 +650,9 @@ def _stocks(sector: str, sub: str, row, day: date, latest: date, mode: str = "sp
             bits.append(f"{ill} illiquid (under ₹1 Cr/day) listed after the others")
         if idle:
             bits.append("no trade this session: " + ", ".join(idle))
-        if cap and len(sb) < all_n:
-            bits.insert(0, f"**{len(sb)} of {all_n}** at or under ₹{cap:,.0f}")
+        if len(sb) < all_n:
+            bits.insert(0, f"showing **{len(sb)} of {all_n}**: " + ", ".join(
+                ([kind] if only is not None else []) + ([f"at or under ₹{cap:,.0f}"] if cap else [])))
         st.caption(" · ".join(bits))
         sb = _with_fno(_with_next(sb, "stock", day, sector, sub), "stock", day)
         _table(sb, "stock", open_name=hl, then=day if mode == "bt" else None)
@@ -775,7 +810,15 @@ def render_board(selected_date: date) -> None:
     st.session_state["_sp_find_idx"] = idx
     if st.session_state.get(_FIND) is not None and (idx.empty or st.session_state[_FIND] not in idx.index):
         st.session_state[_FIND] = None                    # a stock with no print near this date
-    c1, c2, c3, c4 = st.columns([1, 1.45, 1.35, 0.65], vertical_alignment="bottom")
+    c1, c2, c3, c4, c5 = st.columns([0.85, 1.0, 1.15, 0.6, 1.0], vertical_alignment="bottom")
+    with c5:
+        st.segmented_control(
+            "Stocks shown", [_ALL, sl.FNO, sl.N500], default=_ALL, key=_LIST, width="stretch",
+            help="Which stocks an opened subsector lists. Every sector, subsector and stock keeps the same stance, "
+                 "pressure and weights: they are always read on all the stocks.\n\n"
+                 "**All** = no filter. **F&O** = stocks with stock futures on the board's session (a back date uses "
+                 "that day's own list). **Nifty 500** = NSE's list, saved daily from 24 Dec 2026; earlier dates use "
+                 "that first list.\n\nWorks together with 'Price up to'. A stock you search for is always shown.")
     with c4:
         st.number_input("Price up to ₹", min_value=0.0, value=None, step=50.0, format="%.0f", key=_CAP,
                         placeholder="any",
@@ -786,6 +829,9 @@ def render_board(selected_date: date) -> None:
     if cap and not idx.empty:
         px = cached_stock_close(d0.date()).reindex(idx.index)
         ok = idx[px <= cap]
+        kind, only, _ = _stock_list(d0.date())
+        if only is not None:
+            ok = ok[ok.index.isin(only)]
         st.session_state[_UNDER] = ok
         t = t.assign(_under=t["sector"].astype(str).map(ok["sector"].value_counts()).fillna(0).astype(int).to_numpy())
     else:
@@ -800,7 +846,7 @@ def render_board(selected_date: date) -> None:
             help="Opens the stock's sector, then its subsector, then its stocks with it highlighted — right "
                  "here, no scrolling. Every stock mapped to a sector that traded in the last 21 sessions.")
     if ok is not None:
-        st.caption(f"**{len(ok)} stocks** closed at or under ₹{cap:,.0f} on {d0:%d %b %Y} · the "
+        st.caption(f"**{len(ok)} {kind + ' ' if only is not None else ''}stocks** closed at or under ₹{cap:,.0f} on {d0:%d %b %Y} · the "
                    f"'{_cap_col()}' column counts them per sector · open a sector, then a subsector, to see them")
     found = st.container()
     bt = st.container()

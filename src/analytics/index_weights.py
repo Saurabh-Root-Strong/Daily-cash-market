@@ -36,6 +36,7 @@ NSE_NAME = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK", "FINNIFTY": "NIFTY F
 # the sector indices (Index Performance -> F&O sectors): nobody else saves these, DCM fetches them nightly
 from src.analytics.sector_index import SECTORS as _SECTORS  # noqa: E402
 NSE_NAME.update({k: v[0] for k, v in _SECTORS.items()})
+NSE_NAME["N500"] = "NIFTY 500"        # members only: the stock list filter on Sector Performance (stock_lists)
 EXACT_DAYS = 7          # sessions of drift still called "NSE weight"; beyond, "≈ drifted"
 
 

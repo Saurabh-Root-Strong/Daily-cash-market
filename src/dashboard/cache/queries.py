@@ -1206,6 +1206,13 @@ def cached_stock_close(trade_date: date) -> pd.Series:
     return px.groupby("symbol")["c"].last().astype("float64")
 
 
+@st.cache_data(ttl=_TTL, max_entries=20, show_spinner=False)
+def cached_stock_list(kind: str, trade_date: date) -> tuple:
+    """(names on the 'F&O' / 'Nifty 500' list on `trade_date` or None, note) -- Sector Performance 'Stocks shown'."""
+    from src.analytics.stock_lists import members
+    return members(kind, trade_date)
+
+
 @st.cache_data(ttl=_TTL, max_entries=40)
 def cached_sub_stance_replay(d0: date, d1: date, sector: str, latest: date) -> pd.DataFrame:
     """Back date: what each subsector of `sector`, as the board read it on d0, did up to d1."""
