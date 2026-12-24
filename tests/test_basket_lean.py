@@ -78,7 +78,11 @@ def test_a_past_date_never_sees_later_sessions():
 
 
 def test_cells():
-    assert ip._next_cell({"word": "short", "kind": "new shorts", "press": .634}) == "▼ SHORT · new shorts | 63%"
-    assert ip._next_cell({"word": "short", "press": .634}) == "▼ SHORT | 63%"
-    assert ip._next_cell({"word": "flat", "kind": "", "press": np.nan}) == "■ FLAT"
-    assert ip._next_cell({"word": "no data"}) == ip._next_cell(None) == "—"
+    assert ip._next_cell({"word": "short", "kind": "new shorts", "press": .634}) == [
+        "F▼ SHORT", "P63% · new shorts"]
+    assert ip._next_cell({"word": "short", "press": .634}) == ["F▼ SHORT", "P63%"]
+    assert ip._next_cell({"word": "flat", "kind": "", "press": np.nan}) == ["F■ FLAT"]
+    assert ip._next_cell({"word": "no data"}) == ip._next_cell(None) == ["F—"]
+    assert ip._ticked(["F▼ SHORT", "SEP", "P63%"]) == ["F▼ SHORT", "SEPH", "H63%"]
+    col = ip._next_col("x", "", [["F▼ SHORT", "P63%"]], 100)["type_config"]["options"]
+    assert [o["label"] for o in col if o["value"] in ("P63%", "H63%")] == ["| 63%", "| 63%"]

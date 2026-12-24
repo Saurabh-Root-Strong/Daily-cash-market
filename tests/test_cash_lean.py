@@ -75,8 +75,8 @@ def test_table_column_comes_from_cash_and_survives_a_failure(monkeypatch):
     seen = {}
     monkeypatch.setattr(sb, "cached_sector_stance_latest", lambda: date(2026, 12, 23))
     monkeypatch.setattr(sb, "cached_cash_next", lambda *a: seen.update(a=a) or {"IT": {"word": "short", "press": .4}})
-    assert list(sb._with_next(t, "stock", date(2026, 12, 22), "S", "x")["_nd"]) == ["▼ SHORT | 40%", "—"]
+    assert list(sb._with_next(t, "stock", date(2026, 12, 22), "S", "x")["_nd"]) == [["F▼ SHORT", "P40%"], ["F—"]]
     assert seen["a"][2:] == ("stock", "S", "x")
     monkeypatch.setattr(sb, "cached_cash_next", lambda *a: 1 / 0)
-    assert list(sb._with_next(t, "sector", date(2026, 12, 22))["_nd"]) == ["—", "—"]
+    assert list(sb._with_next(t, "sector", date(2026, 12, 22))["_nd"]) == [["F—"], ["F—"]]
     assert ip.ND in sb._HELP and "Futures and options are not in it" in sb._STK_HELP[ip.ND]

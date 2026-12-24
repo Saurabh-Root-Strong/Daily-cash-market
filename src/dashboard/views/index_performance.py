@@ -201,7 +201,7 @@ _SEC_TRACK = (f"**Does the basket stand for the sector?** The same rule run on t
               f"against ANOTHER sector's index: {_SS['base']:.0%}; equal weight instead of NSE's: {_SS['same_eq']:.0%}). "
               f"Weakest where little of the index has futures: {_SS['worst'][0]} {_SS['worst'][1]:.0%} (⚠ thin = under "
               f"{si.THIN_COVER:.0f}% covered). Measured with today's members applied backwards, so an upper bound.")
-ND = "Next 1–2 days"
+ND = "Next 1–2 days | pressure"
 TV = "Traded value ₹ Cr/day"
 _BL = bl.STUDY
 _ND_HELP = (
@@ -210,7 +210,7 @@ _ND_HELP = (
     "±0.25σ up ▲ LONG, down ▼ SHORT; inside ■ FLAT.\n\n"
     "**Who is behind it** = open interest against its usual path in the expiry cycle: new longs / new shorts (positions "
     "opened), shorts closing / longs closing, or positions steady.\n\n"
-    "**Right of | :** the chance the SAME side still shows 2 sessions from now.\n\n"
+    "**Right of | :** pressure, over 2 sessions: the chance the SAME side still shows 2 sessions from now.\n\n"
     "| Shown | Still the same side 2 sessions later |\n|---|---|\n"
     + "".join(f"| {b} | {n} in 100 |\n" for b, n in _BL["bands"])
     + f"\n**Not a price forecast.** On {_BL['rows']:,} sector readings (2023-26) price went the way shown over the next "
@@ -276,18 +276,27 @@ def _held(stance, sessions, flip, censored) -> str:
 _ND_WORD = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT"}
 
 
-def _next_cell(r: dict | None) -> str:
-    """'▼ SHORT · new shorts | 63%' (basket_lean) or '▼ SHORT | 63%' (cash_lean: no positions in it)."""
-    w = _ND_WORD.get((r or {}).get("word"))
-    if w and r.get("kind"):
-        w += f" · {r['kind']}"
-    p = _num((r or {}).get("press"))
-    return "—" if w is None else f"{w} | {p:.0%}" if np.isfinite(p) else w
+def _next_cell(r: dict | None) -> list:
+    """Tags of one 'next 1-2 days' cell: the side as the futures | options tags show it, then pressure and, for futures
+    (basket_lean), who is behind the move: [▼ SHORT] | 63% · new shorts. FLAT or unread = the side tag alone."""
+    r = r or {}
+    side, p = _ND_WORD.get(r.get("word"), "—"), _num(r.get("press"))
+    more = [x for x in (f"{p:.0%}" if np.isfinite(p) else "", r.get("kind") or "") if x]
+    return [f"F{side}"] + (["P" + " · ".join(more)] if more else [])
 
 
-def _next_tint(v) -> str:
-    """Muted on purpose: a description with no tested edge must not look like the stance beside it."""
-    return {"▲": fa._ST_TINT["▲ up"], "▼": fa._ST_TINT["▼ down"], "■": fa.FLAT_BG}.get(str(v)[:1], "")
+def _ticked(cell: list) -> list:
+    """The same tags for a ticked row: the clear ones (bar, plain text) are painted in the row's own tint."""
+    return ["SEPH" if x == "SEP" else f"H{x[1:]}" if x[:1] == "P" else x for x in cell]
+
+
+def _next_col(label: str, help_: str, cells, width: int):
+    text = sorted({x[1:] for c in cells for x in c if x[:1] in "PH"})
+    opts = _TAGS + [k + x for x in text for k in "PH"]
+    return st.column_config.MultiselectColumn(
+        label, help=help_, width=width, options=opts, format_func=_tag_label,
+        color=[_TAG_COLOR["SEP" if t[0] == "P" else "SEPH"] if t[0] in "PH" else
+               _TAG_COLOR.get(t if t in ("SEP", "SEPH") else t[1:], _TAG_GREY) for t in opts])
 
 
 def _hp(held: str, press: str) -> str:
@@ -323,6 +332,8 @@ _PAD = {"▲ LONG": "\u2009\u2009\u200a\u200a", "■ FLAT": "\u2002", "· QUIET"
 def _tag_label(t: str) -> str:
     if t in ("SEP", "SEPH"):
         return "|"
+    if t[0] in "PH":            # bar and text in one tag: two tags would leave a wide gap after the bar
+        return f"| {t[1:]}"
     w = t[1:]
     p = _PAD.get(w, "")
     return f"{p}{w}{p}"
@@ -331,9 +342,9 @@ def _tag_label(t: str) -> str:
 _TAG_W = 175   # fits "▲ LONG | ▼ SHORT"
 
 
-def _tag_col(label: str, help_: str):
+def _tag_col(label: str, help_: str, width: int = _TAG_W):
     return st.column_config.MultiselectColumn(
-        label, help=help_, width=_TAG_W, options=_TAGS,
+        label, help=help_, width=width, options=_TAGS,
         color=[_TAG_COLOR.get(t if t in ("SEP", "SEPH") else t[1:], _TAG_GREY) for t in _TAGS],
         format_func=_tag_label)
 
@@ -624,14 +635,13 @@ def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, 
     said = [c for c in rows if c.endswith("said then")]
     if said:
         sty = sty.map(lambda v: _TINT.get(str(v).split(" · ")[0], ""), subset=said)
-    if ND in rows:
-        sty = sty.map(_next_tint, subset=[ND])
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v == opened else "", subset=[rows.columns[0]])
     sel = dict(on_select="rerun", selection_mode="single-row", key=key,
                selection_default={"selection": {"rows": [tick]}} if tick is not None else None) if key else {}
     return st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), **sel,
-                        column_config={c: (_tag_col(c, h) if c.endswith("futures | options")
+                        column_config={c: (_tag_col(c, h) if c.endswith("futures | options") else
+                                           _next_col(c, h, whole[c], 232) if c == ND and c in whole
                                            else st.column_config.TextColumn(c, help=h, width=_fit(whole, c)))
                                        for c, h in helps.items()})
 
@@ -775,8 +785,8 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str =
     pick = _resolve(names, state, f"{stem}_{day:%Y%m%d}")
     if pick in names:                                   # the ticked row: its bar on the row's own tint
         i = names.index(pick)
-        for c in [c for c in rows if c.endswith("futures | options")]:
-            rows.at[i, c] = ["SEPH" if x == "SEP" else x for x in rows.at[i, c]]
+        for c in [c for c in rows if c == ND or c.endswith("futures | options")]:
+            rows.at[i, c] = _ticked(rows.at[i, c])
     _split(rows, names, pick, f"{stem}_{day:%Y%m%d}", _OWN_HELP if own else _SEC_BHELP if sec else _HELP,
            lambda b: _members(sym, b, day, latest, state))
     notes = _bucket_notes(t, day, sym, split)
@@ -1213,7 +1223,7 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     except Exception as e:                                              # noqa: BLE001 - the other columns stand
         lean, lean_err = {}, type(e).__name__
     rows.insert(2, ND, [_next_cell(lean.get(c)) for c in codes])
-    unread = [si.name(c) for c in codes if rows[ND].iloc[codes.index(c)] == "—"]
+    unread = [si.name(c) for c in codes if rows[ND].iloc[codes.index(c)] == ["F—"]]
     allm = sorted({s for v in mem.values() for s in v})
     es = tuple(sorted({pd.Timestamp(x).date() for x in t["expiry"] if pd.notna(x)}))
     exp = {(c, s): (lambda e: e.iloc[0] if len(e) else None)(t.loc[(t["code"] == c) & (t["slot"] == s), "expiry"])
@@ -1250,8 +1260,8 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     pick = _resolve(codes, _SEC_OPEN, prefix)
     if pick in codes:
         i = codes.index(pick)
-        for c in [c for c in rows if c.endswith("futures | options")]:
-            rows.at[i, c] = ["SEPH" if x == "SEP" else x for x in rows.at[i, c]]
+        for c in [c for c in rows if c == ND or c.endswith("futures | options")]:
+            rows.at[i, c] = _ticked(rows.at[i, c])
     with ph.container():
         _split(rows, codes, pick, prefix, _SEC_HELP, lambda c: _sector_open(c, day, latest, back))
     notes = []

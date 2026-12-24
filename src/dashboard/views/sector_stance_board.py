@@ -212,7 +212,7 @@ def _nd_help(level: str, own: str, direction: str) -> str:
         f"**The Trend stance rule on the last 5 sessions instead of 21**: {own} 5-session cash-market move against the "
         "usual size of its 5-session moves over the past year. Beyond ±0.25σ up = ▲ LONG, down = ▼ SHORT; inside = "
         "■ FLAT. Futures and options are not in it: they have their own two columns.\n\n"
-        "**Right of | :** the chance the SAME side still shows 2 sessions from now.\n\n"
+        "**Right of | :** pressure, over 2 sessions: the chance the SAME side still shows 2 sessions from now.\n\n"
         "| Shown | Still the same side 2 sessions later |\n|---|---|\n"
         + "".join(f"| {a} | {b} in 100 |\n" for a, b in zip(cl.STUDY["edges"], cl.STUDY["bands"][level]))
         + f"\n**Not a price forecast.** {direction}\n\n"
@@ -418,7 +418,7 @@ def _cells(r, level: str = "sector") -> dict:
 
 
 def _style(rows: pd.DataFrame, rel_col: str = "vs market"):
-    return rows.style.map(lambda v: _TINT.get(v, ""), subset=["Trend stance"]).map(
+    return rows.style.map(
         lambda v: _REL_TINT.get(str(v).split(" · ")[0], ""), subset=[rel_col]).map(
         lambda v: "color:#facc15" if _HI in str(v) else "", subset=["What changed today"])
 
@@ -436,7 +436,7 @@ def _cap() -> float | None:
 def _cap_col() -> str:
     return f"≤ ₹{_cap():,.0f}"
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
-_W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 115, "Trend stance": 95, HP: 205,
+_W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 150, "Trend stance": 95, HP: 205,
       "Since the flip": 140, "What changed today": 270, "vs market": 215,
       "Breadth": 135, "Driven by": 210, "21-session move": 110, "Signal strength": 105, "Stocks": 70,
       "Subsector": 330, "vs sector": 215,
@@ -489,17 +489,16 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
                                                  c not in nx.columns] + [c for c in (ip.ND,) if c in rows] + ["Trend stance", HP] + [c for c in (NEAR, NEXT) if c in rows]
         first += [c for c in nx.columns if c not in first]
         rows = rows[first + [c for c in rows.columns if c not in first]]
+    rows["Trend stance"] = [[f"F{v}"] for v in rows["Trend stance"]]       # the tag the futures columns use
     kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
     if key and open_name is not None and level in ("sector", "sub"):
         hit = [i for i, x in enumerate(ids) if x == open_name]
         if hit:                               # the open row keeps its tick in the new layout
             kw["selection_default"] = {"selection": {"rows": [hit[0]]}}
-            for c in (NEAR, NEXT):            # the ticked row: its bar on the row's own tint
+            for c in (ip.ND, NEAR, NEXT):     # the ticked row: its bar on the row's own tint
                 if c in rows:
-                    rows.at[hit[0], c] = ["SEPH" if x == "SEP" else x for x in rows.at[hit[0], c]]
+                    rows.at[hit[0], c] = ip._ticked(rows.at[hit[0], c])
     sty = _style(rows, {"sub": "vs sector", "stock": "vs peers"}.get(level, "vs market"))
-    if ip.ND in rows:
-        sty = sty.map(ip._next_tint, subset=[ip.ND])
     if opened:
         sty = sty.map(lambda v: _OPEN_BG if v in opened else "", subset=[col])
     if _H10 in rows:
@@ -508,6 +507,8 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
     return st.dataframe(sty, hide_index=True,
                         width="stretch", height=38 + 35 * len(rows),
                         column_config={c: ip._tag_col(c, h) if c in (NEAR, NEXT) else
+                                       ip._next_col(c, h, rows[c], _W[c]) if c == ip.ND else
+                                       ip._tag_col(c, h, _W[c]) if c == "Trend stance" else
                                        st.column_config.TextColumn(c, help=h, width=_W.get(c) if key or level == "stock" else None)
                                        for c, h in helps.items() if c in rows}, **kw)
 
