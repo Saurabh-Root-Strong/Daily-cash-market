@@ -59,10 +59,11 @@ def _render_data_health_widget() -> None:
         return
 
     if h.has_errors:
-        overall = "❌ Data Gaps Detected"
+        overall = ("❌ Data Gaps Detected" if any(s.critical_missing for s in h.error_sources)
+                   else "❌ Date Index Broken")
         color   = "#FF4444"
     elif h.warn_sources:
-        overall = "⚠️ Minor Lag (Expected)"
+        overall = "⚠️ Minor Lag (Expected)" if not any(s.error for s in h.warn_sources) else "⚠️ Not Fully Checked"
         color   = "#FF9800"
     else:
         overall = "✅ All Data Current"
@@ -74,14 +75,14 @@ def _render_data_health_widget() -> None:
             if s.level == "ok":
                 st.caption(f"✅ {s.label}: {latest_str}")
             elif s.level == "warn":
-                st.caption(f"⚠️ {s.label}: {latest_str} *(NSDL lag — normal)*")
+                st.caption(f"⚠️ {s.label}: {s.problem}")
             else:
-                missing_str = ", ".join(d.strftime("%d %b") for d in s.critical_missing)
                 st.markdown(
-                    f"<span style='color:#FF4444'>❌ **{s.label}**: missing {missing_str}</span>",
+                    f"<span style='color:#FF4444'>❌ **{s.label}**: {s.problem}</span>",
                     unsafe_allow_html=True,
                 )
-                st.caption("Run: `python -m src.cli fill-gaps 10`")
+                if s.fix:
+                    st.caption(("Close the dashboard, then run: " if s.hidden_dates else "Run: ") + f"`{s.fix}`")
 
 
 def _inject_streamlit_secrets() -> None:

@@ -353,18 +353,15 @@ def cmd_data_health(_args) -> int:
         if s.level == "ok":
             status = "OK — fully current"
         elif s.level == "warn":
-            status = f"OK — {len(s.missing_dates)}d NSDL lag (expected)"
+            status = s.problem
         else:
-            missing = ", ".join(str(d) for d in s.critical_missing)
-            status = f"MISSING: {missing}"
+            status = s.problem.upper() if s.hidden_dates else "MISSING: " + ", ".join(map(str, s.critical_missing))
         icon = {"ok": "OK", "warn": "~~", "error": "!!"  }[s.level]
         print(f"  {icon} {s.label:<21} {latest_str:>10}  {status}")
     print()
-    auto_fixable = [s for s in h.error_sources if s.table != "fno_bhavcopy"]
-    fno_errors   = [s for s in h.error_sources if s.table == "fno_bhavcopy"]
-
-    if auto_fixable:
-        print("ACTION: Run `python -m src.cli fill-gaps 10` to auto-fix the gaps above.")
+    fno_errors   = [s for s in h.error_sources if s.table == "fno_bhavcopy" and s.critical_missing]
+    for cmd in dict.fromkeys(s.fix for s in h.error_sources if s.fix and s not in fno_errors):
+        print(f"ACTION: Run `{cmd}`" + ("  (close the dashboard first)" if "rebuild_indexes" in cmd else ""))
     if fno_errors:
         missing = sorted(d for s in fno_errors for d in s.critical_missing)
         span = (date.today() - min(missing)).days if missing else 0

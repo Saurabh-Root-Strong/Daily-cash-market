@@ -10,10 +10,9 @@ Key concepts:
     0%   = neutral / mixed
     <0%  = net selling equity while buying debt (risk-off flight)
 
-  15-20 Day Outlook = composite of:
-    1. Cumulative equity net flow over last 15 dates
-    2. Risk appetite score trend
-    3. Capital flight signal (simultaneous equity + debt outflows)
+  Last-15-sessions summary = what they bought and sold, and how this equity total ranks against every
+  other 15-session stretch on record. No bullish / bearish verdict: the old score sat at its maximum in
+  83% of stretches (audit 23 Dec 2026) and the record (from May 2026) is too short to test a forecast.
 """
 from __future__ import annotations
 
@@ -42,7 +41,9 @@ def get_fpi_available_dates() -> list[date]:
     df = query_dataframe(
         "SELECT DISTINCT trade_date FROM fpi_nsdl_flows ORDER BY trade_date DESC"
     )
-    return list(df["trade_date"]) if not df.empty else []
+    # Plain dates: a pandas Timestamp never equals a datetime.date, so callers
+    # testing "is the chosen day in this list" would always get False.
+    return [pd.Timestamp(d).date() for d in df["trade_date"]] if not df.empty else []
 
 
 def get_fpi_date_range() -> tuple[date | None, date | None]:
@@ -55,13 +56,27 @@ def get_fpi_date_range() -> tuple[date | None, date | None]:
     min_d = df["min_d"].iloc[0]
     max_d = df["max_d"].iloc[0]
     # DuckDB returns NaT/NaN when table is empty
-    try:
-        import pandas as pd
-        if pd.isna(min_d) or pd.isna(max_d):
-            return None, None
-    except (TypeError, ValueError):
-        pass
-    return min_d, max_d
+    if pd.isna(min_d) or pd.isna(max_d):
+        return None, None
+    return pd.Timestamp(min_d).date(), pd.Timestamp(max_d).date()
+
+
+def pick_fpi_date(selected: date, available: list[date]) -> tuple[date, str]:
+    """
+    The day the FPI page should show for a chosen date, and a note when it is
+    not that day. Falls back to the last day on or before the choice, never to
+    a later one, unless the record had not started yet.
+    """
+    if not available or selected in available:
+        return selected, ""
+    earlier = [d for d in available if d <= selected]
+    if earlier:
+        day = max(earlier)
+        return day, (f"No FPI data for {selected:%d %b %Y}. "
+                     f"Showing the last day before it: {day:%d %b %Y}.")
+    day = max(available)
+    return day, (f"FPI data starts on {min(available):%d %b %Y}, after the chosen "
+                 f"{selected:%d %b %Y}. Showing the latest day instead: {day:%d %b %Y}.")
 
 
 def get_fpi_summary(as_of_date: date, lookback_days: int = 180) -> pd.DataFrame:
@@ -80,10 +95,10 @@ def get_fpi_summary(as_of_date: date, lookback_days: int = 180) -> pd.DataFrame:
 
 def get_fpi_category_breakdown(as_of_date: date, lookback_days: int = 15) -> pd.DataFrame:
     """
-    Cumulative flow per category over last N calendar days.
+    Cumulative flow per category over last N calendar days: the same window as get_fpi_summary.
     Returns: category, gross_purchase_cr, gross_sales_cr, net_investment_cr, net_pct
     """
-    start = as_of_date - timedelta(days=lookback_days * 2)  # buffer for weekends
+    start = as_of_date - timedelta(days=lookback_days)
     df = query_dataframe("""
         SELECT category,
                SUM(gross_purchase_cr) AS gross_purchase_cr,
@@ -144,117 +159,63 @@ def get_fpi_risk_appetite(as_of_date: date, lookback_days: int = 90) -> pd.DataF
     return pivot[[c for c in cols if c in pivot.columns]].sort_values("trade_date")
 
 
+RANK_SESSIONS = 740      # about 3 years
+# Measured 23 Dec 2026, scripts/study_fpi_forward.py: 5/15/30-session equity flow against Nifty from the next
+# open over 1/2/5/15 sessions, 3,255 sessions. Rank correlations -0.05 to +0.01, none beats shifted dates.
+
+
 def get_fpi_15d_outlook(as_of_date: date) -> dict:
     """
-    Compute 15-20 day market outlook from FPI flow patterns.
+    What FPIs did over the last 15 sessions on record. Description only, no market call.
 
     Returns dict with:
-      signal       — "STRONGLY BULLISH" / "BULLISH" / "NEUTRAL" / "BEARISH" / "STRONGLY BEARISH"
-      score        — integer −5 to +5
-      equity_15d   — cumulative equity net flow over last 15 data dates (Cr)
-      risk_score   — avg risk appetite score (%) over last 15 data dates
-      capital_flight — bool: simultaneous equity + debt outflows
-      days_of_data — number of trading dates available for the calculation
-      rationale    — plain-English explanation
+      equity_15d / debt_15d — cumulative net flow over the last 15 data dates (Cr)
+      risk_score     — avg risk appetite score (%) over those dates
+      capital_flight — bool: net sellers of BOTH equity and debt, each by more than 2,000 Cr
+      days_of_data   — sessions actually summed (fewer than 15 early in the record)
+      first / last   — the dates summed
+      rank_pct       — % of the earlier 15-session stretches of the last 3 years with a smaller equity total (None: too few)
+      stretches      — how many stretches that rank rests on
+      rationale      — the same in plain words
     """
-    appetite = get_fpi_risk_appetite(as_of_date, lookback_days=60)
+    appetite = get_fpi_risk_appetite(as_of_date, lookback_days=3650)
     if appetite.empty:
         return _empty_outlook("No FPI data available")
-
-    # Use last 15 actual data dates (not calendar days)
+    eq = appetite["equity_net"].astype(float)
     last15 = appetite.tail(15)
     n = len(last15)
-
-    equity_15d   = float(last15["equity_net"].sum())
-    debt_15d     = float(last15["debt_net"].sum())
-    hybrid_15d   = float(last15.get("hybrid_net", pd.Series([0])).sum())
-    avg_risk     = float(last15["risk_score"].mean())
-    capital_flight = (equity_15d < -2000) and (debt_15d < -2000)
-
-    # Score components
-    # 1. Equity momentum (−3 to +3)
-    if equity_15d > 12_000:
-        eq_score = 3
-    elif equity_15d > 5_000:
-        eq_score = 2
-    elif equity_15d > 1_500:
-        eq_score = 1
-    elif equity_15d < -12_000:
-        eq_score = -3
-    elif equity_15d < -5_000:
-        eq_score = -2
-    elif equity_15d < -1_500:
-        eq_score = -1
-    else:
-        eq_score = 0
-
-    # 2. Risk appetite tilt (−2 to +2)
-    if avg_risk > 60:
-        ra_score = 2
-    elif avg_risk > 40:
-        ra_score = 1
-    elif avg_risk < -20:
-        ra_score = -2
-    elif avg_risk < 10:
-        ra_score = -1
-    else:
-        ra_score = 0
-
-    # 3. Capital flight penalty
-    cf_score = -2 if capital_flight else 0
-
-    total = eq_score + ra_score + cf_score
-
-    if total >= 4:
-        signal = "STRONGLY BULLISH"
-    elif total >= 2:
-        signal = "BULLISH"
-    elif total >= 1:
-        signal = "MILDLY BULLISH"
-    elif total <= -4:
-        signal = "STRONGLY BEARISH"
-    elif total <= -2:
-        signal = "BEARISH"
-    elif total <= -1:
-        signal = "MILDLY BEARISH"
-    else:
-        signal = "NEUTRAL"
-
-    rationale = _build_rationale(signal, equity_15d, avg_risk, capital_flight, debt_15d, n)
-
-    return {
-        "signal":        signal,
-        "score":         total,
-        "equity_15d":    round(equity_15d, 1),
-        "debt_15d":      round(debt_15d, 1),
-        "risk_score":    round(avg_risk, 1),
-        "capital_flight": capital_flight,
-        "days_of_data":  n,
-        "rationale":     rationale,
+    equity, debt = float(last15["equity_net"].sum()), float(last15["debt_net"].sum())
+    # flows grew several-fold since 2013, so a stretch is ranked against the last 3 years only
+    past = eq.rolling(15).sum().dropna().iloc[:-1].tail(RANK_SESSIONS)
+    rank = float(100 * (past < equity).mean()) if n == 15 and len(past) >= 60 else None
+    out = {
+        "equity_15d": round(equity, 1), "debt_15d": round(debt, 1),
+        "risk_score": round(float(last15["risk_score"].mean()), 1),
+        "capital_flight": equity < -2000 and debt < -2000, "days_of_data": n,
+        "first": pd.Timestamp(last15["trade_date"].iloc[0]).date(),
+        "last": pd.Timestamp(last15["trade_date"].iloc[-1]).date(),
+        "rank_pct": rank, "stretches": int(len(past)),
     }
+    out["rationale"] = _build_rationale(out)
+    return out
 
 
 def _empty_outlook(reason: str) -> dict:
-    return {
-        "signal": "N/A", "score": 0,
-        "equity_15d": 0.0, "debt_15d": 0.0, "risk_score": 0.0,
-        "capital_flight": False, "days_of_data": 0, "rationale": reason,
-    }
+    return {"equity_15d": 0.0, "debt_15d": 0.0, "risk_score": 0.0, "capital_flight": False, "days_of_data": 0,
+            "first": None, "last": None, "rank_pct": None, "stretches": 0, "rationale": reason}
 
 
-def _build_rationale(
-    signal: str, equity_15d: float, risk_score: float,
-    capital_flight: bool, debt_15d: float, n: int,
-) -> str:
-    dir_word = "bought" if equity_15d >= 0 else "sold"
-    eq_abs   = abs(equity_15d)
-    parts = [
-        f"FPIs {dir_word} ₹{eq_abs:,.0f} Cr of equity over last {n} sessions.",
-        f"Risk appetite: {risk_score:+.1f}% ({'risk-on' if risk_score > 40 else 'risk-off' if risk_score < 10 else 'mixed'}).",
-    ]
-    if capital_flight:
-        parts.append("Capital flight alert: selling both equity AND debt simultaneously.")
-    elif debt_15d > 3_000:
-        parts.append(f"Debt also seeing inflows (₹{debt_15d:,.0f} Cr) — mixed risk appetite.")
-    parts.append(f"15-20 day outlook: {signal}.")
+def _build_rationale(o: dict) -> str:
+    def did(x):
+        return f"{'bought' if x >= 0 else 'sold'} ₹{abs(x):,.0f} Cr"
+    parts = [f"FPIs {did(o['equity_15d'])} of equity and {did(o['debt_15d'])} of debt, net, over "
+             f"{o['days_of_data']} sessions ({o['first']:%d %b} to {o['last']:%d %b %Y})."]
+    if o["rank_pct"] is not None:
+        parts.append(f"That equity figure is higher than {o['rank_pct']:.0f}% of the {o['stretches']} earlier "
+                     f"15-session stretches {'of the last 3 years' if o['stretches'] >= RANK_SESSIONS else 'on record'} "
+                     "(they overlap).")
+    if o["capital_flight"]:
+        parts.append("They were net sellers of both equity and debt.")
+    parts.append("This is what they did, not a forecast: from 2013 to 2026 such buying or selling said nothing "
+                 "reliable about Nifty over the next 1 to 15 sessions.")
     return " ".join(parts)

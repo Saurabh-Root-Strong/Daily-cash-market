@@ -463,8 +463,7 @@ def run_daily_job(
         h = run_health_check(lookback_days=10)
         if h.has_errors:
             for s in h.error_sources:
-                log.warning("DATA GAP: %s missing %s", s.label,
-                            [str(x) for x in s.critical_missing])
+                log.warning("DATA PROBLEM: %s: %s. Fix: %s", s.label, s.problem, s.fix)
         else:
             log.info("Data health OK — all tables current through %s",
                      max((s.latest_date for s in h.sources.values() if s.latest_date), default="?"))

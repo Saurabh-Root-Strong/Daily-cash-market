@@ -3,13 +3,13 @@ FPI Capital Flow Radar — NSDL FPI investment tracking dashboard page.
 
 Shows where Foreign Portfolio Investors are deploying capital:
   Equity vs Debt vs Hybrid allocation, risk appetite score,
-  and a 15-20 day forward market outlook signal.
+  and what they did over the last 15 sessions (a description, not a market call).
 
 Data source: NSDL FPI archive (manual drop-folder — data/fpi_imports/).
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import streamlit as st
 from src.dashboard.column_help import nc as _hnc, tc as _htc, dc as _hdc, cc as _hcc, pc as _hpc
@@ -17,30 +17,7 @@ from src.dashboard.column_help import nc as _hnc, tc as _htc, dc as _hdc, cc as 
 __all__ = ["render"]
 
 
-# ── Signal styling helpers ────────────────────────────────────────────────────
-
-_SIGNAL_COLORS = {
-    "STRONGLY BULLISH": ("#0a4f0a", "#d4edda"),
-    "BULLISH":          ("#155724", "#d4edda"),
-    "MILDLY BULLISH":   ("#1a5c1a", "#e8f5e9"),
-    "NEUTRAL":          ("#383d41", "#e2e3e5"),
-    "MILDLY BEARISH":   ("#7d2c00", "#ffecd2"),
-    "BEARISH":          ("#721c24", "#f8d7da"),
-    "STRONGLY BEARISH": ("#4a0000", "#f8d7da"),
-    "N/A":              ("#383d41", "#e2e3e5"),
-}
-
-_SIGNAL_EMOJI = {
-    "STRONGLY BULLISH": "🚀",
-    "BULLISH":          "📈",
-    "MILDLY BULLISH":   "↗️",
-    "NEUTRAL":          "➡️",
-    "MILDLY BEARISH":   "↘️",
-    "BEARISH":          "📉",
-    "STRONGLY BEARISH": "⚠️",
-    "N/A":              "❓",
-}
-
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _fmt_cr(val: float) -> str:
     """Format value in Crores with sign and scale."""
@@ -109,27 +86,20 @@ def render(selected_date: date) -> None:
         unsafe_allow_html=True,
     )
 
-    # Use latest available date if selected_date has no FPI data
-    effective_date = selected_date if selected_date in available_dates else (max_d or selected_date)
-    if effective_date != selected_date:
-        st.caption(
-            f"No FPI data for {selected_date.strftime('%d %b %Y')} — showing latest: "
-            f"{effective_date.strftime('%d %b %Y')}"
-        )
+    from src.analytics.fpi_flows import pick_fpi_date
+    effective_date, date_note = pick_fpi_date(selected_date, available_dates)
+    if date_note:
+        st.caption(date_note)
 
-    # ── 15-day outlook ────────────────────────────────────────────────────────
+    # ── Last 15 sessions: what they did, no market call ───────────────────────
     outlook = cached_fpi_15d_outlook(effective_date)
-    signal  = outlook.get("signal", "N/A")
-    fg, bg  = _SIGNAL_COLORS.get(signal, ("#383d41", "#e2e3e5"))
-    emoji   = _SIGNAL_EMOJI.get(signal, "")
-
     st.markdown(
-        f"<div style='background:{bg};border-left:5px solid {fg};border-radius:6px;"
-        f"padding:10px 16px;margin-bottom:12px'>"
-        f"<span style='font-size:1.1em;font-weight:700;color:{fg}'>"
-        f"{emoji} 15-20 Day Market Outlook: {signal}</span><br>"
-        f"<span style='color:{fg};font-size:0.88em'>{outlook.get('rationale','')}</span>"
-        f"</div>",
+        "<div style='background:#e2e3e5;border-left:5px solid #383d41;border-radius:6px;"
+        "padding:10px 16px;margin-bottom:12px'>"
+        "<span style='font-size:1.1em;font-weight:700;color:#383d41'>What FPIs did — last "
+        f"{outlook.get('days_of_data', 0)} sessions</span><br>"
+        f"<span style='color:#383d41;font-size:0.88em'>{outlook.get('rationale', '')}</span>"
+        "</div>",
         unsafe_allow_html=True,
     )
 
@@ -182,10 +152,10 @@ def render(selected_date: date) -> None:
         cf_color = "#721c24" if cf else "#155724"
         cf_text  = "YES ⚠️" if cf else "NO ✓"
         st.markdown(
-            f"<div title='Capital Flight = FPIs selling BOTH equity AND debt simultaneously. "
-            f"Signals a broad risk-off exit from Indian markets — historically precedes sharp corrections.' "
+            f"<div title='YES = over these sessions FPIs were net sellers of BOTH equity and debt, each by more than "
+            f"₹2,000 Cr. It says what they did, not what Nifty does next.' "
             f"style='cursor:help;background:#f8f9fa;border-radius:8px;padding:12px;text-align:center'>"
-            f"<div style='font-size:0.75em;color:#666'>Capital Flight Risk</div>"
+            f"<div style='font-size:0.75em;color:#666'>Selling Both Equity &amp; Debt</div>"
             f"<div style='font-size:1.4em;font-weight:700;color:{cf_color}'>{cf_text}</div>"
             f"</div>",
             unsafe_allow_html=True,
@@ -272,8 +242,8 @@ def _render_trend(as_of_date: date, cached_fpi_summary) -> None:
         height=380, margin=dict(l=0, r=0, t=10, b=0),
         xaxis_title=None, yaxis_title="Net Investment (₹ Cr)",
         legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1),
-        plot_bgcolor="#fafafa", paper_bgcolor="white",
-        yaxis=dict(gridcolor="#eee"),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        yaxis=dict(gridcolor="rgba(128,128,128,0.25)"),
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -293,6 +263,7 @@ def _render_allocation(as_of_date: date, cached_fpi_category_breakdown) -> None:
         format_func=lambda d: f"{d} cal days",
         horizontal=True, key="fpi_alloc_window",
     )
+    st.caption(f"Net flow from {as_of_date - timedelta(days=window):%d %b %Y} to {as_of_date:%d %b %Y}.")
 
     df = cached_fpi_category_breakdown(as_of_date, window)
     if df.empty:
@@ -323,8 +294,8 @@ def _render_allocation(as_of_date: date, cached_fpi_category_breakdown) -> None:
         fig_bar.update_layout(
             height=280, margin=dict(l=0, r=0, t=10, b=0),
             xaxis_title="Net Investment (₹ Cr)",
-            plot_bgcolor="#fafafa", paper_bgcolor="white",
-            yaxis=dict(gridcolor="#eee"),
+            plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+            yaxis=dict(gridcolor="rgba(128,128,128,0.25)"),
         )
         st.plotly_chart(fig_bar, use_container_width=True)
 
@@ -413,8 +384,8 @@ def _render_risk_appetite(as_of_date: date, cached_fpi_risk_appetite) -> None:
         height=360, margin=dict(l=0, r=0, t=10, b=0),
         yaxis_title="Risk Appetite Score (%)",
         xaxis_title=None,
-        plot_bgcolor="#fafafa", paper_bgcolor="white",
-        yaxis=dict(gridcolor="#eee"),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        yaxis=dict(gridcolor="rgba(128,128,128,0.25)"),
     )
     st.plotly_chart(fig, use_container_width=True)
 
@@ -439,8 +410,8 @@ def _render_risk_appetite(as_of_date: date, cached_fpi_risk_appetite) -> None:
             fig2.update_layout(
                 height=240, margin=dict(l=0, r=0, t=20, b=0),
                 title="Equity Net Flow", title_font_size=12,
-                plot_bgcolor="#fafafa", paper_bgcolor="white",
-                yaxis=dict(gridcolor="#eee"), showlegend=False,
+                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                yaxis=dict(gridcolor="rgba(128,128,128,0.25)"), showlegend=False,
             )
             st.plotly_chart(fig2, use_container_width=True)
 
@@ -463,8 +434,8 @@ def _render_risk_appetite(as_of_date: date, cached_fpi_risk_appetite) -> None:
             fig3.update_layout(
                 height=240, margin=dict(l=0, r=0, t=20, b=0),
                 title="Debt Net Flow (Debt + VRR)", title_font_size=12,
-                plot_bgcolor="#fafafa", paper_bgcolor="white",
-                yaxis=dict(gridcolor="#eee"), showlegend=False,
+                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                yaxis=dict(gridcolor="rgba(128,128,128,0.25)"), showlegend=False,
             )
             st.plotly_chart(fig3, use_container_width=True)
 

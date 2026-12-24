@@ -41,3 +41,9 @@ data/classification_raw/
 data/backup/repair_progress.json
 *.tmp
 prof_*.out
+
+# NSDL archive pages kept by scripts/backfill_fpi_history.py
+data/fpi_archive/
+
+# table copies and undo files written by the index scripts
+data/index_backups/

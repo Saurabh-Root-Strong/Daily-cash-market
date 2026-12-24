@@ -19,6 +19,7 @@ Category mapping to DB schema:
 """
 from __future__ import annotations
 
+import calendar
 import io
 import re
 import time
@@ -43,6 +44,7 @@ log = get_logger(__name__)
 _BASE_URL    = "https://www.fpi.nsdl.co.in"
 _LATEST_URL  = f"{_BASE_URL}/web/Reports/Latest.aspx"
 _MONTHLY_URL = f"{_BASE_URL}/web/Reports/Monthly.aspx"
+_ARCHIVE_URL = f"{_BASE_URL}/web/Reports/Archive.aspx"
 
 _HEADERS = {
     "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -56,6 +58,7 @@ _HEADERS = {
 # Substring matching causes false positives: "Primary market & others" → "Others".
 _CATEGORY_MAP = {
     "equity":              "Equity",
+    "debt":                "Debt",       # the only debt line before NSDL split it up
     "debt-general limit":  "Debt",
     "debt-general":        "Debt",
     "debt-far":            "Debt",
@@ -119,6 +122,21 @@ class FPINSDLFetcher:
             return pd.DataFrame()
 
 
+    def fetch_archive(self, year: int, month: int) -> str:
+        """HTML of a past month from Archive.aspx: every reporting day of that month."""
+        s = self._get_session()
+        page = s.get(_ARCHIVE_URL, timeout=30)
+        page.raise_for_status()
+        form = {k: (m.group(1) if (m := re.search(rf'id="{k}" value="([^"]*)"', page.text)) else "")
+                for k in ("__VIEWSTATE", "__VIEWSTATEGENERATOR", "__EVENTVALIDATION")}
+        last = date(year, month, calendar.monthrange(year, month)[1]).strftime("%d-%b-%Y")
+        r = s.post(_ARCHIVE_URL, timeout=60, headers={"Referer": _ARCHIVE_URL}, data={
+            **form, "__EVENTTARGET": "btnSubmit1", "__EVENTARGUMENT": "",
+            "txtDate": last, "hdnDate": last, "HdnValexceldata": "", "hdnFlag": ""})
+        r.raise_for_status()
+        return r.text
+
+
 def fetch_fpi_latest() -> dict:
     """Fetch latest day, upsert to DB. Returns summary dict."""
     fetcher = FPINSDLFetcher()
@@ -169,6 +187,7 @@ def _parse_nsdl_html(html: str) -> pd.DataFrame:
     records: list[dict] = []
     current_date: date | None = None
     current_cat:  str | None  = None
+    bad_days: dict[date, float] = {}
 
     for row_html in rows:
         cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row_html, re.DOTALL | re.IGNORECASE)
@@ -206,10 +225,21 @@ def _parse_nsdl_html(html: str) -> pd.DataFrame:
                     "gross_sales_cr":    gs,
                     "net_investment_cr": ni,
                 })
+            # The next block must name its own category. Carrying this one over would add
+            # a block with an unknown name into it (old "Debt" rows went into Equity).
+            current_cat = None
             continue
 
-        # Skip rows that look like pure totals
+        # NSDL's own total for the day: the categories read above must add up to it
         if first.lower() in ("total",):
+            if current_date and len(cells) >= 4:
+                day = [x for x in records if x["trade_date"] == current_date]
+                gap = _paren_float(cells[3]) - sum(x["net_investment_cr"] for x in day)
+                if abs(gap) > 0.05 * max(1, len(day)):
+                    bad_days[current_date] = round(gap, 2)
+            # The day is complete. After the last day the archive page lists month and year
+            # totals by category: without this they were added to that day.
+            current_date = None
             continue
 
         # Check if first cell is a known category name
@@ -236,8 +266,12 @@ def _parse_nsdl_html(html: str) -> pd.DataFrame:
     df["gross_purchase_cr"] = df["gross_purchase_cr"].astype("float64")
     df["gross_sales_cr"]    = df["gross_sales_cr"].astype("float64")
     df["net_investment_cr"] = df["net_investment_cr"].astype("float64")
+    if bad_days:
+        log.warning("NSDL HTML: categories do not add up to NSDL's day total (Rs Cr short): %s", bad_days)
 
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    df.attrs["bad_days"] = bad_days
+    return df
 
 
 def _match_category(text: str) -> str | None:

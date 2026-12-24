@@ -41,6 +41,8 @@ class SourceStatus:
     latest_date:   date | None
     missing_dates: List[date]   # trading days with bhavcopy but missing here
     grace_days:    int
+    hidden_dates:  List[date] = field(default_factory=list)   # rows are there, but a lookup by date misses them
+    error:         str | None = None                          # the check itself failed: nothing is known
 
     @property
     def critical_missing(self) -> List[date]:
@@ -52,6 +54,10 @@ class SourceStatus:
     @property
     def level(self) -> str:
         """'ok' | 'warn' | 'error'"""
+        if self.hidden_dates:
+            return "error"
+        if self.error:
+            return "warn"
         if not self.critical_missing:
             if self.missing_dates:
                 return "warn"   # within grace period
@@ -61,6 +67,38 @@ class SourceStatus:
     @property
     def status_icon(self) -> str:
         return {"ok": "✅", "warn": "⚠️", "error": "❌"}[self.level]
+
+    @property
+    def problem(self) -> str:
+        """One line in plain words; '' when all is well."""
+        def days(xs):
+            return ", ".join(f"{d:%d %b}" for d in xs)
+        if self.hidden_dates:
+            out = (f"the figures for {days(self.hidden_dates)} are stored, but searches by date miss them "
+                   "(broken date index)")
+            return out + (f"; missing {days(self.critical_missing)}" if self.critical_missing else "")
+        if self.error:
+            return f"could not be checked ({self.error})"
+        if self.critical_missing:
+            return f"missing {days(self.critical_missing)}"
+        return f"not in yet: {days(self.missing_dates)} (this source is usually late)" if self.missing_dates else ""
+
+    @property
+    def fix(self) -> str:
+        """The command that repairs THIS problem; '' when there is nothing to run."""
+        if self.hidden_dates:
+            return f"python scripts/rebuild_indexes.py --table {self.table} --apply"
+        if self.error or not self.critical_missing:
+            return ""
+        if self.table == "fpi_nsdl_flows":          # NSDL's monthly page serves the current month only
+            first = date.today().replace(day=1)
+            return ("python -m src.cli fetch-fpi-monthly" if min(self.critical_missing) >= first else
+                    "python -m src.cli import-fpi (after saving NSDL's Excel for that month in data/fpi_imports)")
+        if self.table == "daily_data":
+            return "python -m src.cli backfill 15"
+        if self.table == "bulk_block_deals":
+            return "python -m src.cli daily"
+        return "python -m src.cli fill-gaps 10"
 
 
 @dataclass
@@ -84,6 +122,17 @@ class DataHealth:
     @property
     def warn_sources(self) -> List[SourceStatus]:
         return [s for s in self.sources.values() if s.level == "warn"]
+
+
+def _hidden(table: str, stored: dict) -> List[date]:
+    """Dates whose rows an ordinary search (WHERE trade_date = ...) does not all return."""
+    days = sorted(stored)
+    if not days:
+        return []
+    got = query_dataframe(" UNION ALL ".join(
+        f"SELECT {i} AS i, COUNT(*) AS n FROM {table} WHERE trade_date = DATE '{d}'" for i, d in enumerate(days)))
+    seen = dict(zip(got["i"], got["n"]))
+    return [d for i, d in enumerate(days) if int(seen.get(i, 0)) != stored[d]]
 
 
 # ── Core function ─────────────────────────────────────────────────────────────
@@ -138,25 +187,30 @@ def run_health_check(lookback_days: int = 10) -> DataHealth:
                 )
                 continue
 
+            # Read the table itself: arithmetic on the column keeps DuckDB off the date index. A broken index
+            # returns no rows and no error, which used to be reported here as "missing" (Dec 2026, FPI flows).
             cutoff_str = str(min(all_trading))
             raw = query_dataframe(
-                f"SELECT DISTINCT trade_date FROM {table} "
-                f"WHERE trade_date >= '{cutoff_str}'"
-            )["trade_date"].tolist()
-            present = {(d.date() if hasattr(d, "date") else d) for d in raw}
+                f"SELECT trade_date, COUNT(*) AS n FROM {table} "
+                f"WHERE (trade_date + INTERVAL 0 DAY) >= TIMESTAMP '{str(cutoff_str)[:10]}' GROUP BY 1")
+            stored = {(d.date() if hasattr(d, "date") else d): int(n) for d, n in zip(raw["trade_date"], raw["n"])}
+            present = set(stored)
             trading_norm = {(d.date() if hasattr(d, "date") else d) for d in trading_set}
             latest = max(present) if present else None
             missing = sorted(d for d in trading_norm if d not in present)
 
             health.sources[table] = SourceStatus(
                 table=table, label=label, latest_date=latest,
-                missing_dates=missing, grace_days=grace
+                missing_dates=missing, grace_days=grace, hidden_dates=_hidden(table, stored)
             )
-        except Exception as exc:
-            # Table might not exist yet
+        except Exception as exc:                                    # noqa: BLE001
+            # A table that does not exist has nothing in it. Any other failure (a locked file, low memory) says
+            # nothing about the data, so it must not be shown as ten missing sessions.
+            gone = "does not exist" in str(exc)
             health.sources[table] = SourceStatus(
-                table=table, label=label, latest_date=None,
-                missing_dates=list(all_trading), grace_days=grace
+                table=table, label=label, latest_date=None, grace_days=grace,
+                missing_dates=sorted((d.date() if hasattr(d, "date") else d) for d in all_trading) if gone else [],
+                error=None if gone else type(exc).__name__,
             )
 
     return health

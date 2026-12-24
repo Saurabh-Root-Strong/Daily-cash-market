@@ -106,15 +106,9 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, client_type, data_type)
         )
         """,
-        # Indexes
-        "CREATE INDEX IF NOT EXISTS idx_dd_date        ON daily_data(trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_dd_symbol      ON daily_data(symbol)",
-        "CREATE INDEX IF NOT EXISTS idx_dd_date_symbol ON daily_data(trade_date, symbol)",
-        "CREATE INDEX IF NOT EXISTS idx_sm_sector      ON sector_master(sector)",
-        "CREATE INDEX IF NOT EXISTS idx_id_date        ON index_data(trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_id_name        ON index_data(index_name)",
-        "CREATE INDEX IF NOT EXISTS idx_fao_date       ON fao_participant(trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_fao_type       ON fao_participant(client_type)",
+        # No CREATE INDEX here, on purpose. DuckDB skips to the right rows by itself (one F&O day: 1 ms by scan,
+        # 25 ms by index), and a damaged index hides rows with no error: fno_bhavcopy on 1 Dec 2026 and
+        # fpi_nsdl_flows on 23 Dec 2026. scripts/drop_secondary_indexes.py removes them from an older file.
         # FII Derivatives Statistics
         """
         CREATE TABLE IF NOT EXISTS fii_derivatives_stats (
@@ -129,7 +123,6 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, category)
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_fiis_date ON fii_derivatives_stats(trade_date)",
         # F&O Bhavcopy
         """
         CREATE TABLE IF NOT EXISTS fno_bhavcopy (
@@ -151,10 +144,6 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, instrument, symbol, expiry_date, strike_price, option_type)
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_fnob_date       ON fno_bhavcopy(trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_fnob_symbol     ON fno_bhavcopy(symbol)",
-        "CREATE INDEX IF NOT EXISTS idx_fnob_expiry     ON fno_bhavcopy(expiry_date)",
-        "CREATE INDEX IF NOT EXISTS idx_fnob_instrument ON fno_bhavcopy(instrument)",
         # FPI NSDL Capital Flows
         """
         CREATE TABLE IF NOT EXISTS fpi_nsdl_flows (
@@ -166,7 +155,6 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, category)
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_fpi_date ON fpi_nsdl_flows(trade_date)",
         # ── Prediction Memory Log ─────────────────────────────────────────────
         # Stores every prediction made + actual outcome filled next trading day.
         # Feature vector enables similarity search: find past days that looked
@@ -206,9 +194,6 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, fno_symbol)
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_plog_date    ON prediction_log(trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_plog_symbol  ON prediction_log(fno_symbol)",
-        "CREATE INDEX IF NOT EXISTS idx_plog_outcome ON prediction_log(outcome_filled)",
         # FII/DII daily CASH-market provisional figures (₹ Cr). NSE = going-forward,
         # Groww/CSV = backfill. net = buy − sell.
         """
@@ -246,8 +231,6 @@ def initialize_schema() -> None:
             loaded_at      TIMESTAMP DEFAULT now()
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_deals_date   ON bulk_block_deals (trade_date)",
-        "CREATE INDEX IF NOT EXISTS idx_deals_symbol ON bulk_block_deals (symbol)",
         """
         CREATE TABLE IF NOT EXISTS short_selling (
             trade_date     DATE    NOT NULL,
@@ -257,7 +240,6 @@ def initialize_schema() -> None:
             loaded_at      TIMESTAMP DEFAULT now()
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_shortsell_date ON short_selling (trade_date)",
 
         # ── Securities Lending & Borrowing (SLBS) ─────────────────────────────
         # Fees are RUPEES PER SHARE FOR THE WHOLE REMAINING TENURE, not a price:
@@ -294,7 +276,6 @@ def initialize_schema() -> None:
             PRIMARY KEY (trade_date, symbol, series)
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_slb_open_symbol ON slb_open_positions (symbol)",
         # NSE corporate actions. daily_data.prev_close is NOT adjusted for dividends,
         # splits or bonuses, so this is the only record of when a quantity or price
         # series jumps for a mechanical reason. share_factor = new shares per old share.
@@ -310,7 +291,6 @@ def initialize_schema() -> None:
             share_factor  DOUBLE
         )
         """,
-        "CREATE INDEX IF NOT EXISTS idx_ca_symbol_ex ON corp_actions (symbol, ex_date)",
         # A foreclosure closes every SLB position in the name on a corporate action
         # (bonus, merger, buyback, demerger...): outstanding collapses mechanically.
         """
