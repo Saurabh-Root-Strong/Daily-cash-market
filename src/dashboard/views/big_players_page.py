@@ -24,11 +24,12 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.analytics.big_players import FLOW_STATES, PLAYER_ORDER
+from src.dashboard.views.player_stance_table import tile_words
 
 # ── palette / labels ────────────────────────────────────────────────────────
 PCOL = {"FII": "#2196f3", "Pro": "#9c27b0", "Client": "#ff9800", "DII": "#4caf50"}
 ROLE = {
-    "FII": "Foreign institutions — biggest directional book",
+    "FII": "Foreign institutions — move with Nifty, not before it",
     "Pro": "Broker prop desks — mostly hedging option books",
     "Client": "Retail + HNI — opposite side of FII by arithmetic",
     "DII": "Mutual funds, insurers — hedge their cash holdings",
@@ -46,8 +47,12 @@ LEG_MEANING = {
     "FII buying the dip": "Nifty fell while FII's book turned more long — FII bought the fall.",
     "Fall, FII on sidelines": "Nifty fell but FII's long share barely moved (under 1 point).",
 }
-ZONE_LABEL = {"xs": "EXTREME SHORT", "s": "SHORT", "m": "MIDDLE", "l": "LONG", "xl": "EXTREME LONG"}
-ZONE_COL = {"xs": "#ef5350", "s": "#ff9800", "m": "#9e9e9e", "l": "#66bb6a", "xl": "#26a69a"}
+# A percentile ranks a player against its OWN year; it is not the side held. "LONG" here once sat on a
+# book 23% long and "EXTREME SHORT" on one 56% long, so the words compare and the colour is neutral.
+ZONE_LABEL = {"xs": "FAR LESS LONG THAN USUAL", "s": "LESS LONG THAN USUAL", "m": "ABOUT USUAL",
+              "l": "MORE LONG THAN USUAL", "xl": "FAR MORE LONG THAN USUAL"}
+RANK_COL = "#90caf9"
+SIDECOL = {"up": "#26a69a", "down": "#ef5350", "flat": "#9e9e9e"}
 MUTED = "rgba(255,255,255,0.55)"
 
 
@@ -109,7 +114,28 @@ def _flow_sentence(p: dict, five: bool = False) -> str:
     return " and ".join(parts) if parts else "left futures unchanged"
 
 
-def render_today(a: dict, pb: dict | None) -> None:
+def _swing_note(a: dict, pb: dict | None, scen: dict | None) -> str:
+    """Why the 5-session scenario and the swing map below can carry different names on one day."""
+    cur = (pb or {}).get("current_leg")
+    if not scen or not cur or cur["scenario"] == scen["name"] or pb.get("data_date") != a["data_date"]:
+        return ""
+    up = cur["dir"] > 0
+    end = cur["extreme_close"] * (1 + (-1 if up else 1) * pb["leg_pct"] / 100)
+    against = scen["name"] in (("FII-backed fall", "FII buying the dip") if up
+                               else ("FII-backed rally", "Rally against FII"))
+    return (f"<div style='margin-top:6px;color:{MUTED}'>Longer picture: the swing since {cur['start']:%d %b} "
+            f"({_p(cur['move_pct'], 1)}) is still <b style='color:{SCENCOL[cur['scenario']]}'>{cur['scenario']}</b>. "
+            + (f"Both are true: the last 5 sessions are a {'dip' if up else 'bounce'} inside it. " if against else
+               "Both are true: one covers 5 sessions, the other the whole swing. ")
+            + f"The swing ends on a close {'below' if up else 'above'} about {end:,.0f}.</div>")
+
+
+def render_today(a: dict, pb: dict | None, stance: dict | None = None) -> None:
+    """`stance` = the player table's data; its words fill the tiles. Ignored if it is for another
+    session (the two are cached separately and can straddle the evening update)."""
+    if not stance or stance.get("error") or stance.get("data_date") != a["data_date"]:
+        stance = {}
+    srow = {r["name"]: r for r in stance.get("rows", [])}
     section_title("1", "Today at a glance",
                   f"Participant-wise open interest (NSE file) for {a['data_date']:%A %d %b %Y}, "
                   "index futures and index options, all four categories.")
@@ -145,10 +171,15 @@ def render_today(a: dict, pb: dict | None) -> None:
         f"FII <b style='color:{FLOWCOL[st1]}'>{st1}</b> today: {_flow_sentence(fii)} "
         f"(net {_n(fii['net_change'])} contracts). "
         + (f"The other side was taken by {ab_txt}." if absorb else "")
-        + scen_html + "</div>",
+        + scen_html + _swing_note(a, pb, scen) + "</div>",
         unsafe_allow_html=True,
     )
     st.markdown("")
+
+    if stance.get("opt_expiry"):
+        st.caption(f"⚠ Index options expired today: the market's open option contracts fell "
+                   f"{abs(stance['opt_oi_chg']):.0f}%. Most of the one-day option changes below are contracts that "
+                   "expired, not decisions — read the bold Options line, which is not affected.")
 
     cols = st.columns([1.25, 1, 1, 1])
     for col, name in zip(cols, PLAYER_ORDER):
@@ -158,7 +189,15 @@ def render_today(a: dict, pb: dict | None) -> None:
             continue
         c = PCOL[name]
         s1, s5 = FLOW_STATES[p["state1"]][0], FLOW_STATES[p["state5"]][0]
-        zc = ZONE_COL.get(p["zone"], "#777")
+        c5 = FLOWCOL[s5]
+        words = tile_words(srow[name]) if name in srow else {}
+        if words.get("five"):
+            s5, c5 = words["five"], SIDECOL[words["five_side"]]
+        net = p["net"]
+        side = ("" if net is None else
+                f"<div style='font-size:12px;font-weight:700;color:{SIDECOL['up' if net > 0 else 'down' if net < 0 else 'flat']}'>"
+                f"NET {'LONG' if net > 0 else 'SHORT' if net < 0 else 'ZERO'} {abs(net):,.0f} contracts</div>")
+        zc = RANK_COL
         pct = p["pct"]
         bar = (f"<div style='height:6px;background:rgba(255,255,255,0.08);border-radius:3px;margin:5px 0 2px'>"
                f"<div style='height:6px;width:{pct:.0f}%;background:{zc};border-radius:3px'></div></div>"
@@ -166,25 +205,25 @@ def render_today(a: dict, pb: dict | None) -> None:
         opt = p["opt"]
         col.markdown(
             f"<div style='border:1px solid rgba(255,255,255,0.1);border-top:3px solid {c};border-radius:10px;"
-            "padding:10px 12px;background:rgba(255,255,255,0.02);min-height:270px'>"
+            "padding:10px 12px;background:rgba(255,255,255,0.02);min-height:300px'>"
             f"<div style='font-weight:800;font-size:16px;color:{c}'>{name}"
-            + (" <span style='font-size:10px;color:#90caf9'>★ market's biggest book</span>" if name == "FII" else "")
+            + (" <span style='font-size:10px;color:#90caf9'>★ biggest net position today</span>" if name == stance.get("biggest_net") else "")
             + f"</div><div style='font-size:10.5px;color:{MUTED};min-height:28px'>{ROLE[name]}</div>"
             f"<div style='margin:6px 0 4px'>{_badge('TODAY · ' + s1, FLOWCOL[s1])} "
-            f"{_badge('5 DAYS · ' + s5, FLOWCOL[s5])}</div>"
+            f"{_badge('5 DAYS · ' + s5, c5)}</div>"
             f"<div style='font-size:12px'>Longs <b>{_n(p['d_long'])}</b> · Shorts <b>{_n(p['d_short'])}</b> "
             f"· Net <b>{_n(p['net_change'])}</b></div>"
             f"<div style='font-size:11px;color:{MUTED}'>5 days: net {_n(p['net_change5'])}</div>"
             f"<div style='font-size:22px;font-weight:700;margin-top:6px'>{_p(p['long_share'],1,False)}"
-            f"<span style='font-size:11px;font-weight:400;color:{MUTED}'> of futures book is long</span></div>"
+            f"<span style='font-size:11px;font-weight:400;color:{MUTED}'> of futures book is long</span></div>{side}"
             f"{bar}<div style='font-size:11px;color:{zc};font-weight:700'>"
-            f"{ZONE_LABEL.get(p['zone'],'NOT RANKED')} · {_ord(pct)} percentile of last year</div>"
+            f"{ZONE_LABEL[p['zone']] + ' · ' + _ord(pct) + ' percentile of last year' if p['zone'] in ZONE_LABEL else 'NOT RANKED · too little history'}</div>"
             f"<div style='font-size:11px;color:{MUTED};margin-top:6px'>Options today: calls "
             f"{_n(opt['opt_idx_call_long'])} bought / {_n(opt['opt_idx_call_short'])} sold · puts "
             f"{_n(opt['opt_idx_put_long'])} bought / {_n(opt['opt_idx_put_short'])} sold</div>"
-            f"<div style='font-size:11px;font-weight:700;color:"
-            f"{'#26a69a' if p['opt_sign'] > 0 else '#ef5350' if p['opt_sign'] < 0 else MUTED}'>"
-            f"→ {p['opt_read']}</div></div>",
+            + (f"<div style='font-size:11px;font-weight:700;color:{SIDECOL.get(words['opt_side'], MUTED)}'>"
+               f"{words['opt']}</div>" if words.get("opt") else "")
+            + "</div>",
             unsafe_allow_html=True,
         )
 
@@ -382,7 +421,7 @@ def _render_book_graph(pb: dict, number: str) -> None:
         f"A swing ends when Nifty reverses {pb['leg_pct']:.0f}% from its high or low (▲ ▼ marks). Each band is one "
         f"swing. The label shows Nifty's move and how much {bk['metric']} changed across it (under "
         f"{bk['thresholds']['flat']:g} pt = FII on the sidelines). Second panel: FII's actual positions — "
-        + ("longs and shorts in contracts (before 30 Dec 2025 converted to today's lot size); "
+        + ("longs and shorts in contracts (counts before a lot-size change converted to the last day's lot size); "
            if bk.get("key") != "opt" else
            "the bullish side and the bearish side in contracts. In options both sides swell and shrink together "
            "with every monthly expiry, so which side grows FASTER (the bottom panel) matters more than the levels; ")
@@ -1165,8 +1204,8 @@ def render_deep_dive(selected_date: date) -> None:
                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                      legend=dict(orientation="h", y=-0.2), yaxis=dict(gridcolor="rgba(255,255,255,0.06)"))
     c2.plotly_chart(f3, width="stretch", key=f"bp_dd3_{who}")
-    st.caption("Contract counts cover the last year only and are shown in today's lot size: NSE cut the "
-               "Nifty lot from 75 to 65 on 30 Dec 2025, so earlier counts are scaled by 75/65. Older years "
+    st.caption("Contract counts cover the last year only and are shown in the lot size of the last day: when NSE "
+               "changes the lot size, earlier counts are converted (approximate). Older years "
                "had other lot sizes, which is why the long SHARE, not the counts, is used to compare across years.")
 
     st.markdown(f"**Last 20 sessions — what {who} did each day**")
@@ -1198,7 +1237,7 @@ acted on at the next morning's open at the earliest.
 ### The four groups
 | Group | What they are | How to read them |
 |---|---|---|
-| **FII** | Foreign funds, the largest directional book | Their position moves *with* Nifty: they add shorts while it falls and cover while it rises. |
+| **FII** | Foreign funds, usually the largest net position | Their position moves *with* Nifty: they add shorts while it falls and cover while it rises. |
 | **Client** | Retail and HNI traders | Every contract has two sides, and the four groups sum to zero. Client is almost always the side opposite FII (daily correlation −0.67). Clients are most long near bottoms. |
 | **Pro** | Prop desks | Usually hedging option books. Pro taking the other side of FII is less common. |
 | **DII** | Mutual funds, insurers | Index futures mostly hedge their stock holdings. They are rarely active. |

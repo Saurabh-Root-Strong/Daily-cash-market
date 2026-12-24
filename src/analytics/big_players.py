@@ -109,14 +109,6 @@ def _load(as_of: date):
 
 
 # ───────────────────────────────────────────────────────────────────── actions
-def _option_read(d: dict) -> tuple[str, int]:
-    """Plain read of the four option-leg changes. Bullish legs: bought calls, wrote puts."""
-    bull = (d["opt_idx_call_long"] - d["opt_idx_call_short"]) + (d["opt_idx_put_short"] - d["opt_idx_put_long"])
-    if not np.isfinite(bull) or bull == 0:
-        return "options flat", 0
-    return ("options tilted bullish" if bull > 0 else "options tilted bearish"), int(np.sign(bull))
-
-
 def get_player_actions(as_of: date) -> dict:
     try:
         got = _load(as_of)
@@ -140,12 +132,13 @@ def get_player_actions(as_of: date) -> dict:
         if d0 not in w.index or w.loc[d0].isna().all():
             players.append({"name": ct, "missing": True})
             continue
+        w = w.loc[:d0].assign(**{c: _lot_adjust(w.loc[:d0, c], LOT_STEPS if c.startswith("fut") else OPT_LOT_STEPS)
+                                 for c in _LEGS})
         now, prev, prev5 = w.loc[d0], w.loc[d1], w.loc[d5]
         dd = (now - prev).to_dict()
         dd5 = (now - prev5).to_dict()
         st1 = _flow_state(dd["fut_idx_long"], dd["fut_idx_short"])
         st5 = _flow_state(dd5["fut_idx_long"], dd5["fut_idx_short"])
-        opt_txt, opt_sign = _option_read(dd)
         ls = now["fut_idx_long"] / (now["fut_idx_long"] + now["fut_idx_short"])
         ls_prev = prev["fut_idx_long"] / (prev["fut_idx_long"] + prev["fut_idx_short"])
         share_series = w["fut_idx_long"] / (w["fut_idx_long"] + w["fut_idx_short"])
@@ -163,7 +156,6 @@ def get_player_actions(as_of: date) -> dict:
             "pct": _f(pct), "zone": _zone_of(_f(pct)),
             "opt": {k: _f(dd[k]) for k in _LEGS[2:]},
             "opt_now": {k: _f(now[k]) for k in _LEGS[2:]},
-            "opt_read": opt_txt, "opt_sign": opt_sign,
             "pcr": _f(now["opt_idx_put_long"] / now["opt_idx_call_long"])
             if now["opt_idx_call_long"] else None,
         })
@@ -179,7 +171,7 @@ def get_player_actions(as_of: date) -> dict:
         absorb = {p["name"]: (abs(p["net_change"]) / tot_opp * 100 if tot_opp else 0.0) for p in opp}
     expiry_today = d0 in exp
     expiry_in5 = bool(((exp > d5) & (exp <= d0)).any())
-    lot_in5 = [d for d, _ in LOT_STEPS if d5 < d <= d0]
+    lot_in5 = lot_change(d5, d0)
     warnings = []
     gap = int(((px.index > d1) & (px.index < d0)).sum())
     if gap:
@@ -194,8 +186,11 @@ def get_player_actions(as_of: date) -> dict:
         warnings.append("The last 5 sessions include a monthly expiry, so the 5-session changes include "
                         "contracts that simply expired.")
     if lot_in5:
-        warnings.append(f"NSE cut index lot sizes on {lot_in5[0]:%d %b %Y}, inside this 5-session window: the same "
-                        "exposure now shows ~15% more contracts, so the 5-session contract changes are overstated.")
+        warnings.append(
+            "NSE changed index lot sizes inside this 5-session window. " +
+            ("Futures changes below are converted to the new lot size and are approximate."
+             if lot_in5 == "approx" else "Its effect on these counts is not known, so do not lean on the contract "
+                                         "changes; the long share is not affected."))
     if ok and len(ok) == 4 and total_net is not None and abs(total_net) > 0.01 * max(
             1.0, sum(abs(p["net_change"]) for p in ok)):
         warnings.append(f"The four categories' futures changes do not sum to zero ({total_net:+,.0f}) — "
@@ -258,8 +253,8 @@ def get_scenario_playbook(as_of: date) -> dict:
     base = {h: float(np.nanmean(fwd[h])) for h in SCEN_HORIZONS}
     base_up = {h: float(100 * np.nanmean(fwd[h][np.isfinite(fwd[h])] > 0)) for h in SCEN_HORIZONS}
 
-    dl5 = fii["fut_idx_long"].diff(5).values
-    ds5 = fii["fut_idx_short"].diff(5).values
+    dl5 = _lot_adjust(fii["fut_idx_long"]).diff(5).values
+    ds5 = _lot_adjust(fii["fut_idx_short"]).diff(5).values
     flow = np.array([_flow_state(a, b) for a, b in zip(dl5, ds5)])
     pdir = np.sign((c / c.shift(5) - 1).values)
     # 5-session windows containing a monthly expiry are excluded from the statistics
@@ -276,7 +271,7 @@ def get_scenario_playbook(as_of: date) -> dict:
                     np.where(zone == None, "none", "mid")))  # noqa: E711
 
     # who absorbed FII's 5-session flow
-    netchg = {ct: (wide[ct]["fut_idx_long"] - wide[ct]["fut_idx_short"]).reindex(idx).diff(5).values
+    netchg = {ct: _lot_adjust((wide[ct]["fut_idx_long"] - wide[ct]["fut_idx_short"]).reindex(idx)).diff(5).values
               for ct in PLAYER_ORDER}
     fsign = np.sign(netchg["FII"])
     absorber = np.full(len(idx), "", dtype=object)
@@ -428,7 +423,7 @@ def get_player_history(as_of: date, player: str, sessions: int = 250) -> dict:
     # 30-Dec-2025 lot cut, which drew a fake ~15% jump in every count)
     w = w.copy()
     for col in _LEGS:
-        w[col] = _lot_adjust(w[col])
+        w[col] = _lot_adjust(w[col], LOT_STEPS if col.startswith("fut") else OPT_LOT_STEPS)
     share = w["fut_idx_long"] / (w["fut_idx_long"] + w["fut_idx_short"])
     pct = _pct_rank(share) if len(share) >= 120 else pd.Series(np.nan, index=share.index)
     dl, ds = w["fut_idx_long"].diff(), w["fut_idx_short"].diff()
@@ -448,7 +443,8 @@ def get_player_history(as_of: date, player: str, sessions: int = 250) -> dict:
     df["nifty_chg"] = pd.Series(df["nifty"]).pct_change().values * 100
     df = df.tail(sessions).reset_index(drop=True)
     return {"player": player, "data_date": w.index[-1].date(), "df": df,
-            "lot_note": "Counts before 30 Dec 2025 are converted to today's lot size (Nifty 75 -> 65)."}
+            "lot_note": "Counts before a lot-size change are converted to the lot size of the last day shown "
+                        "(approximate)."}
 
 
 # ───────────────────────────────────────────────────────────────────── swing legs
@@ -729,23 +725,78 @@ def _turn_actions(close: np.ndarray, states: np.ndarray) -> dict:
 
 
 # ───────────────────────────────────────────────────────────────────── positions
-# Index-derivative lot sizes were cut on 30-Dec-2025 (Nifty 75 -> 65; verified from
-# fii_derivatives_stats oi_value / (oi_contracts x spot)). The same FII exposure shows
-# ~15% MORE contracts after that date, so a raw line fakes a buildup. Counts before a
-# step are multiplied by its factor to express them in today's lot size. (The Nov-2024
-# change was phased over months and lies outside the one-year chart; not adjusted.)
-LOT_STEPS = [(pd.Timestamp("2025-12-30"), 75 / 65)]
+# NSE changes index lot sizes now and then, and the same exposure then shows more or fewer contracts, which
+# looks like buying or selling. Below: the average futures / options lot held in the market, in Nifty units
+# (exchange open interest x price / participant contracts / Nifty; contracts expiring that day left out),
+# for the days on which each change rolled in. Measured 23 Dec 2026 from the exchange F&O files; FII's own
+# rupee values in fii_derivatives_stats give the same steps (June 2021: 0.77 both ways).
+# 2018 Bank Nifty 40->20 | 2020 Bank Nifty 20->25 | 2021 Nifty 75->50 | 2023 Bank Nifty 25->15 |
+# 2024 Nifty 50->25 | Jan 2025 Nifty 25->75, Bank Nifty 15->30 | Dec 2025 Nifty 75->65.
+# A player's own index mix is not published, so a converted count is approximate.
+_FUT_LOT_PATHS = [
+    [("2018-10-25", 77.3), ("2018-10-26", 68.9)],
+    [("2020-06-19", 62.2), ("2020-06-22", 63.2), ("2020-06-23", 65.0), ("2020-06-24", 66.6),
+     ("2020-06-25", 69.2)],
+    [("2021-06-15", 67.1), ("2021-06-16", 66.5), ("2021-06-17", 65.3), ("2021-06-18", 64.1),
+     ("2021-06-21", 62.8), ("2021-06-22", 59.6), ("2021-06-23", 57.0), ("2021-06-24", 51.4)],
+    [("2023-06-14", 51.5), ("2023-06-15", 51.2), ("2023-06-16", 51.0), ("2023-06-19", 50.8),
+     ("2023-06-20", 50.7), ("2023-06-21", 50.4), ("2023-06-22", 50.1), ("2023-06-23", 49.9),
+     ("2023-06-26", 48.8), ("2023-06-27", 47.1), ("2023-06-28", 43.3)],
+    [("2024-04-25", 43.2), ("2024-04-26", 27.3)],
+    [("2025-01-01", 28.2), ("2025-01-02", 28.1), ("2025-01-03", 28.8), ("2025-01-06", 29.2),
+     ("2025-01-07", 28.7), ("2025-01-08", 29.0), ("2025-01-09", 29.3), ("2025-01-10", 29.8),
+     ("2025-01-13", 30.3), ("2025-01-14", 30.1), ("2025-01-15", 30.5), ("2025-01-16", 30.6),
+     ("2025-01-17", 31.1), ("2025-01-20", 30.8), ("2025-01-21", 32.2), ("2025-01-22", 32.3),
+     ("2025-01-23", 32.9), ("2025-01-24", 33.9), ("2025-01-27", 36.5), ("2025-01-28", 41.2),
+     ("2025-01-29", 47.0), ("2025-01-30", 70.7)],
+    [("2025-12-18", 74.6), ("2025-12-19", 74.0), ("2025-12-22", 73.6), ("2025-12-23", 73.7),
+     ("2025-12-24", 73.2), ("2025-12-26", 71.6), ("2025-12-29", 69.5), ("2025-12-30", 65.4)],
+]
+_OPT_LOT_PATHS = [
+    [("2018-10-25", 78.7), ("2018-10-26", 65.7)],
+    [("2021-06-23", 63.5), ("2021-06-24", 60.4), ("2021-06-25", 59.4)],
+    [("2021-07-20", 57.8), ("2021-07-22", 51.5)],
+    [("2023-07-19", 49.9), ("2023-07-20", 42.8)],
+    [("2024-04-25", 40.7), ("2024-04-26", 28.6)],
+    [("2024-12-24", 27.8), ("2024-12-26", 37.8), ("2024-12-27", 43.0), ("2024-12-30", 44.9),
+     ("2024-12-31", 50.5), ("2025-01-01", 50.9), ("2025-01-02", 40.6), ("2025-01-03", 45.9),
+     ("2025-01-06", 47.0), ("2025-01-07", 47.2), ("2025-01-08", 48.1), ("2025-01-09", 39.4),
+     ("2025-01-10", 42.1), ("2025-01-13", 45.2), ("2025-01-14", 45.8), ("2025-01-15", 46.5),
+     ("2025-01-16", 37.9), ("2025-01-17", 40.6), ("2025-01-20", 41.3), ("2025-01-21", 42.5),
+     ("2025-01-22", 41.4), ("2025-01-23", 31.5), ("2025-01-24", 31.5), ("2025-01-27", 31.8),
+     ("2025-01-28", 31.7), ("2025-01-29", 32.2), ("2025-01-30", 72.1)],
+    [("2025-12-18", 74.9), ("2025-12-19", 74.3), ("2025-12-22", 73.9), ("2025-12-23", 73.6),
+     ("2025-12-24", 73.6), ("2025-12-26", 73.5), ("2025-12-29", 72.8), ("2025-12-30", 66.3),
+     ("2025-12-31", 65.3)],
+]
+
+
+def _lot_steps(paths: list) -> list[tuple[pd.Timestamp, float]]:
+    """[(day, factor for the counts before it)], newest first."""
+    return sorted(((pd.Timestamp(d), before / size) for p in paths for (_, before), (d, size) in zip(p, p[1:])),
+                  reverse=True)
+
+
+LOT_STEPS, OPT_LOT_STEPS = _lot_steps(_FUT_LOT_PATHS), _lot_steps(_OPT_LOT_PATHS)
 POS_TURN_PCT = 0.30      # a position peak/trough = a 30% reversal of the 5-session median
 # (calibrated 2026-11-16: 12% on raw counts caught every monthly-expiry settlement, ~40 turns a
 # year; 30% on the 5-session median gives ~8-12 a year per side. About 4 in 10 futures turns and
 # 1 in 3 options turns fall within 5 sessions of a Nifty 3% turn, vs ~1 in 4 by chance.)
 
 
-def _lot_adjust(x: pd.Series) -> pd.Series:
-    out = x.astype(float).copy()
-    for d, f in LOT_STEPS:
-        out[out.index < d] *= f
-    return out
+def _lot_adjust(x: pd.Series, steps: list | None = None) -> pd.Series:
+    """Contract counts in the lot size of the series' LAST day (so that day's own count is unchanged)."""
+    if x.empty:
+        return x.astype(float)
+    k = pd.Series(1.0, index=x.index)
+    for d, f in LOT_STEPS if steps is None else steps:
+        k[k.index < d] *= f
+    return x.astype(float) * (k / k.iloc[-1])
+
+
+def lot_change(a, b) -> str:
+    """'approx' when a futures lot-size step lies in (a, b], else ''."""
+    return "approx" if any(a < d <= b for d, _ in LOT_STEPS) else ""
 
 
 def _position_turns(idx, L: np.ndarray, S: np.ndarray) -> tuple[list[dict], dict]:

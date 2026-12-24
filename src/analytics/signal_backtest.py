@@ -5,7 +5,9 @@ Methodology (no look-ahead bias):
   For each historical trading date D:
     1. Compute what the 9-signal engine would have said at CLOSE of day D
        using ONLY data available up to and including day D.
-    2. Get actual Nifty 50 % change on the NEXT trading day D+1.
+    2. Take Nifty 50 from the NEXT session's OPEN to its close. NSE publishes the participant file in the
+       evening of D, so D's close cannot be traded on it. (Until 23 Dec 2026 this used close to close: over
+       239 signals that showed +5.0%, while from the next open the same signals made -5.9%.)
     3. Score: CORRECT if verdict direction matches actual market direction.
 
 Thresholds (configurable):
@@ -14,14 +16,14 @@ Thresholds (configurable):
   Otherwise                    → market "was SIDEWAYS"
 
 Simulated P&L (1-unit trading model):
-  UP verdict     → go long  1 unit → P&L = actual next-day Nifty %
-  DOWN verdict   → go short 1 unit → P&L = -(actual next-day Nifty %)
+  UP verdict     → go long  1 unit at the next open → P&L = Nifty % open to close
+  DOWN verdict   → go short 1 unit at the next open → P&L = -(Nifty % open to close)
   SIDEWAYS       → stay flat       → P&L = 0
 
-This is the most honest evaluation of the signal system:
+What it does and does not cover:
   - No data leakage (signal only uses history ≤ D)
   - Fair threshold (±0.25% excludes noise while capturing real moves)
-  - P&L simulation shows real trading value, not just hit-rate vanity
+  - Index moves, before costs and slippage: a futures trade does a little worse
 """
 from __future__ import annotations
 
@@ -55,8 +57,9 @@ class BacktestRecord:
     market_view: str         # "BEARISH" | "CAUTIOUSLY BEARISH" etc.
     squeeze_risk: bool
     short_covering: bool
-    next_day_pct: float      # actual Nifty 50 % change on next_date
-    actual_direction: str    # "UP" | "DOWN" | "SIDEWAYS" (classified from pct)
+    next_day_pct: float      # Nifty 50 % change on next_date, close to close (what a chart shows)
+    tradable_pct: float      # next_date's open to its close: what someone acting on the signal could get
+    actual_direction: str    # "UP" | "DOWN" | "SIDEWAYS" (classified from tradable_pct)
     outcome: str             # "CORRECT" | "WRONG"
     pnl_sim: float           # simulated 1-unit P&L from following the signal
     # Key signals that drove the verdict
@@ -110,6 +113,8 @@ class BacktestSummary:
     # Full records (sorted chronologically)
     records: list[BacktestRecord] = field(default_factory=list)
     threshold_pct: float = _DEFAULT_THRESHOLD
+    t_stat: float = 0.0           # mean P&L of the UP / DOWN calls against its own noise; under 2 = could be luck
+    base_rate: float = 0.0        # hit rate of always calling the window's commoner direction (UP or DOWN)
 
 
 # ── Main backtest function ────────────────────────────────────────────────────
@@ -150,7 +155,7 @@ def run_signal_backtest(
 
     # ── Load Nifty 50 returns for outcome lookup ──────────────────────────────
     nifty_df = query_dataframe("""
-        SELECT trade_date, pct_chg, close_val
+        SELECT trade_date, pct_chg, open_val, close_val
         FROM index_data
         WHERE index_name = 'Nifty 50'
           AND trade_date >= ?
@@ -167,6 +172,8 @@ def run_signal_backtest(
     nifty_df["trade_date"] = pd.to_datetime(nifty_df["trade_date"]).dt.date
     nifty_pct   = nifty_df.set_index("trade_date")["pct_chg"].to_dict()
     nifty_dates = sorted(nifty_pct.keys())
+    o, c = nifty_df["open_val"].astype(float), nifty_df["close_val"].astype(float)
+    nifty_oc = dict(zip(nifty_df["trade_date"], 100 * (c / o.where(o > 0) - 1)))
 
     # Keep only the most recent backtest_days signal dates
     all_sig_dates = sorted(pd.to_datetime(sig_dates_df["trade_date"]).dt.date.tolist())
@@ -183,12 +190,16 @@ def run_signal_backtest(
         if not future:
             continue
         next_date = future[0]
-        next_pct  = float(nifty_pct.get(next_date, 0.0))
+        next_pct  = nifty_pct[next_date]
+        trade_pct = float(nifty_oc[next_date])
+        if pd.isna(trade_pct) or pd.isna(next_pct):       # no usable price: not a 0% day
+            continue
+        next_pct = float(next_pct)
 
         # Classify actual direction
-        if next_pct > threshold_pct:
+        if trade_pct > threshold_pct:
             actual_dir = "UP"
-        elif next_pct < -threshold_pct:
+        elif trade_pct < -threshold_pct:
             actual_dir = "DOWN"
         else:
             actual_dir = "SIDEWAYS"
@@ -213,9 +224,9 @@ def run_signal_backtest(
 
         # Simulated P&L (1-unit leveraged trade)
         if verdict == "UP":
-            pnl = next_pct
+            pnl = trade_pct
         elif verdict == "DOWN":
-            pnl = -next_pct
+            pnl = -trade_pct
         else:
             pnl = 0.0
 
@@ -229,6 +240,7 @@ def run_signal_backtest(
             squeeze_risk=verd.squeeze_risk,
             short_covering=verd.short_covering_active,
             next_day_pct=next_pct,
+            tradable_pct=trade_pct,
             actual_direction=actual_dir,
             outcome="CORRECT" if correct else "WRONG",
             pnl_sim=pnl,
@@ -272,9 +284,14 @@ def _compute_summary(records: list[BacktestRecord], threshold_pct: float) -> Bac
     pnl_std = float(pnl_series.std())
     sharpe = (avg_pnl / pnl_std * (252 ** 0.5)) if pnl_std > 1e-9 else 0.0
 
+    called = pd.Series([r.pnl_sim for r in dir_r], dtype=float)
+    sd = float(called.std()) if len(called) > 1 else 0.0
+    t_stat = float(called.mean() / sd * len(called) ** 0.5) if sd > 1e-9 else 0.0
+    base_rate = max(sum(r.actual_direction == k for r in records) for k in ("UP", "DOWN")) / total
+
     # Max drawdown on cumulative P&L curve
     cum_curve = pnl_series.cumsum()
-    running_max = cum_curve.cummax()
+    running_max = cum_curve.cummax().clip(lower=0)       # the curve starts at 0: a losing start is a drawdown too
     drawdowns = cum_curve - running_max
     max_dd = float(drawdowns.min())
 
@@ -322,6 +339,8 @@ def _compute_summary(records: list[BacktestRecord], threshold_pct: float) -> Bac
         covering_accuracy=hit(cov_r),
         records=records,
         threshold_pct=threshold_pct,
+        t_stat=t_stat,
+        base_rate=base_rate,
     )
 
 

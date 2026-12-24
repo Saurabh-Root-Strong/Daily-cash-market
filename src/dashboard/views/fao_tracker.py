@@ -1623,7 +1623,8 @@ def _backtest_summary_cards(bt) -> None:
           "DIRECTIONAL ACCURACY: The most important trading metric. "
           "Of all UP and DOWN calls only (ignoring SIDEWAYS), how many were correct? "
           "TRADING RULE: Only take trades when system gives UP or DOWN signal. "
-          "Above 55% = edge over random. Above 60% = strong edge. "
+          "A direction call must move past the threshold to count, so compare it with always calling one side: "
+          f"that would have scored {bt.base_rate:.0%} here. "
           f"({bt.correct_directional} correct out of {bt.directional_signals} directional calls.)")
 
     _card(c3, "SIMULATED P&L",
@@ -1631,10 +1632,10 @@ def _backtest_summary_cards(bt) -> None:
           f"avg {bt.avg_pnl_per_signal:+.2f}% / signal | Sharpe {bt.sharpe_sim:.2f}",
           "#00c853" if bt.cumulative_pnl > 0 else "#ff5252",
           "SIMULATED P&L: If you followed every signal with 1 unit unleveraged — "
-          "long Nifty on UP signal, short Nifty on DOWN signal, flat on SIDEWAYS — "
+          "in at the NEXT session open and out at its close, long on UP, short on DOWN, flat on SIDEWAYS — "
           "this is your total return over the backtest period. "
           "Sharpe Ratio: annualised (mean return / std). "
-          "Sharpe > 1.0 = good risk-adjusted. > 2.0 = excellent. Negative = losing strategy. "
+          "Over a window this short even a Sharpe above 1 is often luck: look at the t-value in the box below. "
           "Remember: real trading has brokerage costs, slippage, and you would use leverage.")
 
     _card(c4, "HIGH CONF. ACCURACY",
@@ -1644,7 +1645,7 @@ def _backtest_summary_cards(bt) -> None:
           "HIGH CONFIDENCE ACCURACY: Accuracy when system says HIGH confidence specifically. "
           "Ideally this should be HIGHER than overall accuracy — meaning the system knows when it is sure. "
           "If HIGH conf accuracy is lower than overall, the confidence calibration is broken. "
-          "TRADING RULE: High confidence signals should get larger position size.")
+          "Few signals fall in one window, so this number jumps around.")
 
     _card(c5, "MAX DRAWDOWN",
           f"{bt.max_drawdown:.1f}%",
@@ -1680,10 +1681,8 @@ def _backtest_breakdown_row(bt) -> None:
         )
 
     _mini(c_up, "▲", "UP SIGNALS", bt.correct_up, bt.up_signals, "#00c853",
-          "UP SIGNALS: Times the system predicted market will go UP next day. "
-          f"{bt.correct_up} correct out of {bt.up_signals} UP calls. "
-          "TRADING ACTION: Buy Nifty futures or buy call options. "
-          "Best UP signals have covering=True AND squeeze=True — those are highest conviction.")
+          "UP SIGNALS: Times the system predicted Nifty rises from the next open to that close. "
+          f"{bt.correct_up} correct out of {bt.up_signals} UP calls.")
 
     _mini(c_dn, "▼", "DOWN SIGNALS", bt.correct_down, bt.down_signals, "#ff5252",
           "DOWN SIGNALS: Times system predicted market will fall next day. "
@@ -1704,19 +1703,16 @@ def _backtest_breakdown_row(bt) -> None:
           "SQUEEZE RISK: Active on days where FII holds a massive short position "
           "AND DII is buying (or retail is extreme short) — creating a structural floor. "
           "When squeeze is active, any positive catalyst forces FII to cover (BUY) = sudden rally. "
-          "TRADING RULE: NEVER build fresh short positions when squeeze risk is active. "
-          "Squeeze risk + any UP signal = highest conviction trade.")
+          "The idea is not proven: see the t-value in the box above before leaning on it.")
 
     _mini(c_cov, "🔄", "SHORT COVERING", _cov_correct, _cov_total, "#69f0ae",
           "SHORT COVERING: Active when FII is ACTIVELY REDUCING a massive short position. "
           "Each covered contract = 1 BUY transaction. FII covering = institutional buying pressure. "
           f"{_cov_correct} correct out of {_cov_total} covering signals. "
-          "This is the system's #1 edge signal. "
-          "TRADING ACTION: When covering is active, go long immediately. "
-          "When covering stops (delta_5d drops below 10K), tighten stop-loss.")
+          "It describes what FII did. It has not been shown to call the next session.")
 
 
-def _backtest_timeline_chart(records) -> go.Figure:
+def _backtest_timeline_chart(records, threshold: float = 0.25) -> go.Figure:
     """
     Combined chart: actual Nifty returns (bars) + signal verdict overlay (markers).
     Green marker = CORRECT signal, red = WRONG. Arrow = verdict direction.
@@ -1725,7 +1721,7 @@ def _backtest_timeline_chart(records) -> go.Figure:
         return go.Figure()
 
     dates     = [r.next_date  for r in records]
-    actuals   = [r.next_day_pct for r in records]
+    actuals   = [r.tradable_pct for r in records]
     bar_cols  = ["rgba(0,200,83,0.55)" if v > 0 else "rgba(255,82,82,0.55)" for v in actuals]
 
     # Signal marker position (slightly above/below bar)
@@ -1739,7 +1735,7 @@ def _backtest_timeline_chart(records) -> go.Figure:
         txt = (f"<b>{r.signal_date.strftime('%d %b')}</b><br>"
                f"Signal: {r.verdict} ({r.confidence})<br>"
                f"Score: {r.composite_score:+.0f} | {r.market_view}<br>"
-               f"Actual: {r.next_day_pct:+.2f}%<br>"
+               f"Open to close: {r.tradable_pct:+.2f}% (whole day {r.next_day_pct:+.2f}%)<br>"
                f"<b>{r.outcome}</b>"
                + (f"<br>⚡ Squeeze Risk" if r.squeeze_risk else "")
                + (f"<br>🔄 Short Covering" if r.short_covering else ""))
@@ -1752,7 +1748,7 @@ def _backtest_timeline_chart(records) -> go.Figure:
     # Actual Nifty returns bars
     fig.add_trace(go.Bar(
         x=dates, y=actuals,
-        name="Actual Nifty Return",
+        name="Nifty, next open to close",
         marker_color=bar_cols,
         hovertemplate="%{x|%d %b %Y}<br>Actual: <b>%{y:+.2f}%</b><extra></extra>",
     ))
@@ -1772,15 +1768,15 @@ def _backtest_timeline_chart(records) -> go.Figure:
         hovertemplate="%{text}<extra></extra>",
     ))
 
-    # ±0.25% threshold lines
-    fig.add_hline(y=0.25,  line_dash="dot", line_color="rgba(0,200,83,0.4)", line_width=1)
-    fig.add_hline(y=-0.25, line_dash="dot", line_color="rgba(255,82,82,0.4)", line_width=1)
+    # the threshold lines the calls are scored on
+    fig.add_hline(y=threshold,  line_dash="dot", line_color="rgba(0,200,83,0.4)", line_width=1)
+    fig.add_hline(y=-threshold, line_dash="dot", line_color="rgba(255,82,82,0.4)", line_width=1)
     fig.add_hline(y=0,     line_dash="solid", line_color="rgba(255,255,255,0.2)", line_width=1)
 
     fig.update_layout(
         plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG,
         xaxis=dict(showgrid=False, tickformat="%d %b", tickfont=dict(size=10)),
-        yaxis=dict(title="Nifty 50 Next-Day % Change", showgrid=True,
+        yaxis=dict(title="Nifty 50 next open to close, %", showgrid=True,
                    gridcolor=GRID_COLOR, ticksuffix="%"),
         legend=dict(orientation="h", y=1.06, x=0, font=dict(size=11)),
         height=320, margin=dict(t=30, b=40, l=70, r=40),
@@ -1903,12 +1899,13 @@ def _backtest_detail_drill(records, threshold_pct: float) -> None:
             f"letter-spacing:2px;margin-bottom:8px'>WHAT ACTUALLY HAPPENED on {rec.next_date.strftime('%d %b %Y')}</div>"
             f"<div style='display:flex;gap:20px;align-items:center;margin-bottom:10px'>"
             f"<div style='font-size:48px;"
-            f"color:{'#00c853' if rec.next_day_pct>0 else '#ff5252'};font-weight:900'>{act_icon}</div>"
+            f"color:{'#00c853' if rec.tradable_pct>0 else '#ff5252'};font-weight:900'>{act_icon}</div>"
             f"<div>"
             f"<div style='font-size:36px;font-weight:900;"
-            f"color:{'#00c853' if rec.next_day_pct>0 else '#ff5252'}'>"
-            f"{rec.next_day_pct:+.2f}%</div>"
-            f"<div style='font-size:11px;color:rgba(255,255,255,0.5)'>Nifty 50 actual return</div>"
+            f"color:{'#00c853' if rec.tradable_pct>0 else '#ff5252'}'>"
+            f"{rec.tradable_pct:+.2f}%</div>"
+            f"<div style='font-size:11px;color:rgba(255,255,255,0.5)'>Nifty 50, that day's open to close "
+            f"(whole day {rec.next_day_pct:+.2f}%)</div>"
             f"</div>"
             f"</div>"
             f"<div style='font-size:13px;font-weight:700;color:{outcome_c};margin-bottom:6px'>"
@@ -1920,16 +1917,16 @@ def _backtest_detail_drill(records, threshold_pct: float) -> None:
             + (
                 f"<div style='margin-top:10px;padding:8px 10px;border-radius:6px;"
                 f"background:rgba(0,200,83,0.1);border:1px solid rgba(0,200,83,0.3)'>"
-                f"<div style='font-size:10px;color:#00c853'>💡 Why it was correct:</div>"
+                f"<div style='font-size:10px;color:#00c853'>Call and market matched</div>"
                 f"<div style='font-size:10px;color:rgba(255,255,255,0.55);margin-top:2px'>"
-                f"{'Short covering drove the rally despite bearish OI level.' if rec.short_covering else 'Institutional positioning aligned with market move.'}"
+                f"One match says nothing about why Nifty moved."
                 f"</div></div>"
                 if rec.outcome == "CORRECT" else
                 f"<div style='margin-top:10px;padding:8px 10px;border-radius:6px;"
                 f"background:rgba(255,82,82,0.1);border:1px solid rgba(255,82,82,0.3)'>"
-                f"<div style='font-size:10px;color:#ff5252'>⚠️ Why it was wrong:</div>"
+                f"<div style='font-size:10px;color:#ff5252'>Call and market did not match</div>"
                 f"<div style='font-size:10px;color:rgba(255,255,255,0.55);margin-top:2px'>"
-                f"{'Squeeze/covering trigger likely overrode the positioning signal.' if rec.squeeze_risk else 'External catalyst overrode institutional positioning.'}"
+                f"This data cannot say why."
                 f"</div></div>"
             )
             + f"</div>",
@@ -1951,7 +1948,8 @@ def _backtest_results_table(records) -> None:
             "View":        r.market_view,
             "Squeeze":     "⚡" if r.squeeze_risk else "",
             "Covering":    "🔄" if r.short_covering else "",
-            "Actual %":    r.next_day_pct,
+            "Actual %":    r.tradable_pct,
+            "Day %":       r.next_day_pct,
             "Actual Dir":  r.actual_direction,
             "Outcome":     r.outcome,
             "Sim P&L %":   r.pnl_sim,
@@ -1961,25 +1959,27 @@ def _backtest_results_table(records) -> None:
         "Signal Date": _hdc("Date", format="DD MMM YY",
             help="Date signal was generated (close of evening). Act on it the next morning."),
         "Verdict":     _htc("Verdict",
-            help="UP = go long Nifty | DOWN = go short (rare, needs active fresh short-building) | SIDEWAYS = stay flat, no trade"),
+            help="UP = go long Nifty | DOWN = go short (rare, needs active fresh short-building) | SIDEWAYS = no side"),
         "Conf.":       _htc("Conf.",
-            help="HIGH/MEDIUM/LOW confidence. Only trade HIGH confidence signals. HIGH = multiple indicators agree."),
+            help="HIGH/MEDIUM/LOW: how many indicators agree. HIGH has not been shown to be right more often."),
         "Score":       _hnc("Score", format="%+.0f",
             help="9-signal composite score (range −18 to +18). ≥+7=UP HIGH. ≥+3=UP MED. ≤−7+delta_5d<−10K+no squeeze=DOWN. Otherwise SIDEWAYS."),
         "View":        _htc("View",
             help="Human-readable score label: STRONG BULLISH(≥+9) / BULLISH(≥+5) / CAUTIOUSLY BULLISH(≥+2) / NEUTRAL / CAUTIOUSLY BEARISH / BEARISH / STRONG BEARISH"),
         "Squeeze":     _htc("Squeeze",
-            help="⚡ = Squeeze Risk active. FII massive short + DII buying = structural floor. Any positive news → FII forced to cover = sudden rally. NEVER short when active."),
+            help="⚡ = Squeeze Risk active. FII massive short + DII buying = structural floor. Any positive news → FII forced to cover = sudden rally. An idea, not a proven rule."),
         "Covering":    _htc("Covering",
-            help="🔄 = Short Covering active. FII actively reducing massive short = net institutional buying. Each covered contract = 1 BUY transaction. Best UP signal."),
-        "Actual %":    _hnc("Nifty%", format="%+.2f",
-            help="Actual Nifty 50 % change on the NEXT trading day. Green = market went up, red = down. This is what the signal was predicting."),
+            help="🔄 = Short Covering active. FII actively reducing massive short = net institutional buying. Each covered contract = 1 BUY transaction."),
+        "Actual %":    _hnc("Nifty open to close %", format="%+.2f",
+            help="Nifty 50 from the NEXT session's open to its close. The data behind the signal comes out in the evening, so that open is the first price anyone could trade. This is what the call is scored on."),
+        "Day %":       _hnc("Nifty day %", format="%+.2f",
+            help="The whole day's change, close to close. The part before the open could not be traded on this signal."),
         "Actual Dir":  _htc("Actual Dir",
             help="Classified market direction: UP(>+threshold%), DOWN(<−threshold%), SIDEWAYS(within ±threshold%). Compared with Verdict for CORRECT/WRONG."),
         "Outcome":     _htc("Outcome",
             help="CORRECT = Verdict matched Actual Direction. WRONG = did not match. SIDEWAYS is correct only if market also stayed within ±threshold."),
         "Sim P&L %":   _hnc("SimP&L", format="%+.2f",
-            help="Per-signal P&L: +Nifty% if long (UP verdict), −Nifty% if short (DOWN verdict), 0% if flat (SIDEWAYS). Sum of all = cumulative P&L in summary card."),
+            help="Per-signal P&L from the next open to that close: + the move if long (UP), − the move if short (DOWN), 0% if flat (SIDEWAYS). Before costs. Sum of all = cumulative P&L in summary card."),
     }
     st.dataframe(df, hide_index=True, use_container_width=True, column_config=col_cfg)
 
@@ -1998,13 +1998,13 @@ background:rgba(255,255,255,0.015);margin:0 0 18px'>
         <tr title='% of ALL signals correct (UP+DOWN+SIDEWAYS combined). Low is OK — SIDEWAYS is genuinely hard to predict since market moves directionally most days. Do NOT use this alone for trading decisions.'>
           <td style='color:#69f0ae;font-weight:700;padding:3px 8px 3px 0;white-space:nowrap;cursor:help'>Overall Hit Rate</td>
           <td style='color:rgba(255,255,255,0.5);padding:3px 0'>% all signals correct. SIDEWAYS drags this down — not the key trading metric.</td></tr>
-        <tr style='background:rgba(255,255,255,0.02)' title='Of UP and DOWN calls ONLY — how many were correct. THE most important trading metric. &gt;55% = statistical edge. &gt;60% = strong edge. Only take UP/DOWN signals — never SIDEWAYS.'>
+        <tr style='background:rgba(255,255,255,0.02)' title='Of UP and DOWN calls ONLY — how many were correct. Compare it with always calling one side, shown in the box below.'>
           <td style='color:#69f0ae;font-weight:700;padding:3px 8px 3px 0;white-space:nowrap;cursor:help'>Directional Accuracy</td>
-          <td style='color:rgba(255,255,255,0.5);padding:3px 0'>UP+DOWN only. THE trading metric. &gt;55% = edge to trade on.</td></tr>
-        <tr title='If you followed every signal with 1 unleveraged unit — long Nifty on UP, short on DOWN, flat on SIDEWAYS — this is total return. Sharpe = annualised mean÷std. &gt;1 = good, &gt;2 = excellent.'>
+          <td style='color:rgba(255,255,255,0.5);padding:3px 0'>UP+DOWN only. Compare with always calling one side.</td></tr>
+        <tr title='If you followed every signal with 1 unleveraged unit — long Nifty on UP, short on DOWN, flat on SIDEWAYS — in at the next open, out at that close, this is total return before costs. Sharpe = annualised mean÷std.'>
           <td style='color:#69f0ae;font-weight:700;padding:3px 8px 3px 0;white-space:nowrap;cursor:help'>Simulated P&amp;L</td>
           <td style='color:rgba(255,255,255,0.5);padding:3px 0'>Total return following every signal, 1-unit unleveraged. Sharpe alongside.</td></tr>
-        <tr style='background:rgba(255,255,255,0.02)' title='Accuracy specifically for HIGH confidence signals. Should be HIGHER than overall accuracy — if not, the confidence calibration is wrong. Use HIGH conf. signals for larger position sizes.'>
+        <tr style='background:rgba(255,255,255,0.02)' title='Accuracy specifically for HIGH confidence signals. Should be HIGHER than overall accuracy — if not, the confidence calibration is wrong.'>
           <td style='color:#69f0ae;font-weight:700;padding:3px 8px 3px 0;white-space:nowrap;cursor:help'>High Conf. Accuracy</td>
           <td style='color:rgba(255,255,255,0.5);padding:3px 0'>Accuracy on HIGH confidence signals only. Should exceed overall.</td></tr>
         <tr title='Worst cumulative loss before recovery. Risk management rule: never risk more than 2× this figure in total capital allocated to this strategy.'>
@@ -2023,24 +2023,24 @@ background:rgba(255,255,255,0.015);margin:0 0 18px'>
         <tr style='background:rgba(255,255,255,0.02)' title='UP = go long Nifty next day. DOWN = go short (rare — only when FII actively builds fresh shorts). SIDEWAYS = do NOT trade, stay flat.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>Verdict</td>
           <td style='color:rgba(255,255,255,0.5);padding:2px 0'>UP=long | DOWN=short (rare) | SIDEWAYS=stay flat, no trade.</td></tr>
-        <tr title='HIGH/MEDIUM/LOW. Only trade HIGH confidence signals — multiple indicators agree. LOW = conflicted data = stay out.'>
+        <tr title='HIGH/MEDIUM/LOW. How many indicators agree.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>Conf.</td>
-          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Signal confidence. Only trade HIGH confidence calls.</td></tr>
+          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Signal confidence: how many indicators agree.</td></tr>
         <tr style='background:rgba(255,255,255,0.02)' title='Composite score from 9 signals (range −18 to +18). ≥+7=UP HIGH. ≥+3=UP MEDIUM. ≤−7 AND delta_5d&lt;−10K AND no squeeze=DOWN. Otherwise SIDEWAYS.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>Score</td>
           <td style='color:rgba(255,255,255,0.5);padding:2px 0'>9-signal composite −18→+18. ≥+7=UP. ≤−7+fresh shorts=DOWN.</td></tr>
         <tr title='Human-readable score label: STRONG BULLISH (≥+9) / BULLISH (≥+5) / CAUTIOUSLY BULLISH (≥+2) / NEUTRAL / CAUTIOUSLY BEARISH / BEARISH / STRONG BEARISH.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>View</td>
           <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Score label: BULLISH / NEUTRAL / BEARISH spectrum.</td></tr>
-        <tr style='background:rgba(255,255,255,0.02)' title='⚡ = FII holds a massive short position AND DII is buying = structural floor = squeeze setup. Any positive catalyst forces FII to cover shorts (BUY) = sudden sharp rally. NEVER short when squeeze is active.'>
+        <tr style='background:rgba(255,255,255,0.02)' title='⚡ = FII holds a massive short position AND DII is buying = structural floor = squeeze setup. Any positive catalyst forces FII to cover shorts (BUY) = sudden sharp rally. An idea, not a proven rule.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>⚡ Squeeze</td>
-          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>⚡ = squeeze risk. Never short. Any catalyst = sudden rally.</td></tr>
-        <tr title='🔄 = FII is actively REDUCING a massive short position = net institutional buying. Each covered short contract = 1 BUY transaction. Best UP signal in the system — combining with Squeeze = highest conviction trade.'>
+          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>⚡ = FII heavily short while DII buys.</td></tr>
+        <tr title='🔄 = FII is actively REDUCING a massive short position = net institutional buying. Each covered short contract = 1 BUY transaction.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>🔄 Covering</td>
-          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>🔄 = FII covering shorts = net buying pressure. Top signal.</td></tr>
-        <tr style='background:rgba(255,255,255,0.02)' title='Actual Nifty 50 % change on the NEXT trading day. This is the number the signal was trying to predict. Green = market went up, red = down.'>
+          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>🔄 = FII covering shorts.</td></tr>
+        <tr style='background:rgba(255,255,255,0.02)' title='Nifty 50 from the NEXT session open to its close: the part someone acting on this evening data could trade. Nifty day % is the whole close-to-close move.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>Nifty%</td>
-          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Actual next-day Nifty 50 return. What the signal predicted.</td></tr>
+          <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Next session, open to close. What the call is scored on.</td></tr>
         <tr title='Classified actual direction: UP (&gt;+threshold%), DOWN (&lt;−threshold%), SIDEWAYS (within ±threshold%). Compared against Verdict for CORRECT/WRONG.'>
           <td style='color:#64b5f6;font-weight:700;padding:2px 8px 2px 0;white-space:nowrap;cursor:help'>Actual Dir</td>
           <td style='color:rgba(255,255,255,0.5);padding:2px 0'>Classified actual direction vs ±threshold.</td></tr>
@@ -2053,27 +2053,6 @@ background:rgba(255,255,255,0.015);margin:0 0 18px'>
       </table>
     </div>
   </div>
-  <div style='border-top:1px solid rgba(255,255,255,0.06);margin-top:12px;padding-top:12px'>
-    <div style='font-size:8px;font-weight:700;color:rgba(255,255,255,0.2);letter-spacing:1px;margin-bottom:8px'>
-    3 TRADING RULES — When to act on these signals</div>
-    <div style='display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px'>
-      <div title='Wait for Verdict=UP AND (Short Covering=🔄 OR Squeeze Risk=⚡). This combination means FII is being FORCED to buy (covering their shorts) = institutional buying pressure = market goes up. Historically the highest accuracy combination.'
-      style='background:rgba(0,200,83,0.05);border:1px solid rgba(0,200,83,0.2);border-radius:6px;padding:8px 10px;cursor:help'>
-        <div style='font-size:8.5px;font-weight:700;color:#00c853'>✅ RULE 1 — Only trade UP+covering+squeeze</div>
-        <div style='font-size:9.5px;color:rgba(255,255,255,0.45);margin-top:4px'>Wait for Verdict=UP AND (🔄 Covering OR ⚡ Squeeze). FII forced to buy = institutional buying = highest conviction.</div>
-      </div>
-      <div title='A bearish score means FII holds a large short position. A LARGE SHORT POSITION = SQUEEZE FUEL, not a guaranteed sell signal. Historically score-based DOWN calls were 0% accurate because bearish FII positioning caused squeezes, not falls. DOWN signal ONLY fires when FII actively builds fresh shorts (5D delta below −10K contracts) with no DII floor.'
-      style='background:rgba(255,82,82,0.05);border:1px solid rgba(255,82,82,0.2);border-radius:6px;padding:8px 10px;cursor:help'>
-        <div style='font-size:8.5px;font-weight:700;color:#ff5252'>🚫 RULE 2 — Never short on score alone</div>
-        <div style='font-size:9.5px;color:rgba(255,255,255,0.45);margin-top:4px'>Bearish score = FII large short = squeeze fuel. Shorting into a squeeze = violent loss. DOWN requires fresh short-building (rare).</div>
-      </div>
-      <div title='SIDEWAYS verdict means the signal engine sees no clear institutional edge. The market moves directionally most days (+/−0.25%), so SIDEWAYS calls are often "wrong" by count — but the value is preserving capital when the signal is unsure. Do NOT force a trade.'
-      style='background:rgba(255,202,40,0.05);border:1px solid rgba(255,202,40,0.2);border-radius:6px;padding:8px 10px;cursor:help'>
-        <div style='font-size:8.5px;font-weight:700;color:#ffca28'>⏸ RULE 3 — Ignore SIDEWAYS</div>
-        <div style='font-size:9.5px;color:rgba(255,255,255,0.45);margin-top:4px'>SIDEWAYS = no clear edge = no trade. Trail stop-losses on existing positions. Best trade is sometimes no trade.</div>
-      </div>
-    </div>
-  </div>
 </div>
 """
 
@@ -2083,8 +2062,8 @@ def _render_backtest(selected_date: date) -> None:
     st.markdown(
         "<div title='Walk-Forward Backtest: For each date D in history, signal is computed using "
         "ONLY data available up to close of day D — no future information. "
-        "Outcome is measured against the NEXT trading day Nifty 50 return. "
-        "This is the most honest evaluation: exactly what you would have seen on that evening.' "
+        "Outcome is Nifty 50 from the NEXT session open to its close, because the data comes out in the evening. "
+        "Before costs.' "
         "style='font-size:10px;font-weight:700;color:rgba(255,255,255,0.35);"
         "letter-spacing:2px;margin:4px 0 10px;cursor:help'>"
         "📊 SIGNAL ACCURACY BACKTEST — Walk-Forward Historical Validation</div>",
@@ -2114,7 +2093,7 @@ def _render_backtest(selected_date: date) -> None:
             format_func=lambda t: f"±{t:.2f}%",
             horizontal=True,
             key="bt_thresh",
-            help="Nifty % change needed to count as UP or DOWN. Below threshold = SIDEWAYS. ±0.25% ≈ ±6pts on Nifty24K.",
+            help="Nifty % change needed to count as UP or DOWN. Below threshold = SIDEWAYS. ±0.25% ≈ ±60 points at Nifty 24,000.",
         )
     with c_run:
         st.markdown("<div style='margin-top:26px'>", unsafe_allow_html=True)
@@ -2157,47 +2136,32 @@ def _render_backtest(selected_date: date) -> None:
 
     # ── Trading decision panel ────────────────────────────────────────────────
     dir_acc = bt.hit_rate_directional
-    sharpe  = bt.sharpe_sim
-    cov_acc = bt.covering_accuracy
-    _cov_n  = sum(1 for r in bt.records if r.short_covering and r.verdict in ("UP","DOWN"))
 
-    if dir_acc >= 0.60 and sharpe >= 1.0:
-        _decision_color = "#00c853"; _decision_icon = "✅"; _decision_label = "TRADEABLE SIGNAL"
-        _decision_text = (
-            f"Directional accuracy {dir_acc:.0%} + Sharpe {sharpe:.2f} — "
-            "system has a statistically meaningful edge. You can trade UP signals with covering+squeeze flags."
-        )
-    elif dir_acc >= 0.50 and sharpe >= 0:
-        _decision_color = "#ffca28"; _decision_icon = "⚠️"; _decision_label = "TRADE WITH CAUTION"
-        _decision_text = (
-            f"Directional accuracy {dir_acc:.0%} + Sharpe {sharpe:.2f} — "
-            "marginal edge. Only take HIGH CONFIDENCE signals. Use small position size (50% of normal)."
-        )
+    _n, _t = bt.directional_signals, bt.t_stat
+    _facts = (f"{_n} UP/DOWN calls, {dir_acc:.0%} right (always calling one side: {bt.base_rate:.0%}); "
+              f"{bt.cumulative_pnl:+.1f}% from next open to close, before costs; t-value {_t:+.1f}.")
+    if _n < 30:
+        _decision_color = "#90a4ae"; _decision_icon = "·"; _decision_label = "TOO FEW CALLS TO JUDGE"
+        _decision_text = _facts + " Fewer than 30 calls cannot show an edge. Pick a longer window."
+    elif _t >= 2 and dir_acc > bt.base_rate:
+        _decision_color = "#ffca28"; _decision_icon = "⚠️"; _decision_label = "GOOD WINDOW, NOT PROOF"
+        _decision_text = (_facts + " Better than luck usually gives in ONE window, but several windows and thresholds "
+                          "can be tried here, so one good one is expected now and then.")
     else:
-        _decision_color = "#ff5252"; _decision_icon = "🚫"; _decision_label = "DO NOT TRADE"
-        _decision_text = (
-            f"Directional accuracy {dir_acc:.0%} or Sharpe {sharpe:.2f} — "
-            "no edge in this window. The signal engine is in a losing phase. Stay flat."
-        )
+        _decision_color = "#ff5252"; _decision_icon = "🚫"; _decision_label = "NO EDGE SHOWN"
+        _decision_text = _facts + " Not distinguishable from luck. Do not trade this signal."
 
     st.markdown(
-        f"<div title='TRADEABLE: Directional accuracy ≥60% AND Sharpe ≥1.0 — system has a meaningful statistical edge, take UP+covering+squeeze signals. "
-        f"TRADE WITH CAUTION: Directional ≥50% AND Sharpe ≥0 — marginal edge, only HIGH confidence signals, half position size. "
-        f"DO NOT TRADE: Accuracy or Sharpe below threshold — signal engine in losing phase, stay flat.' "
+        f"<div title='t-value = average gain per call against its own noise. Under 2 is what luck commonly gives.' "
         f"style='border:1px solid {_decision_color}66;border-radius:10px;"
         f"padding:12px 16px;background:{_decision_color}11;margin:8px 0;cursor:help'>"
         f"<span style='font-size:10px;font-weight:700;color:{_decision_color};"
-        f"letter-spacing:1.5px'>{_decision_icon} TRADING DECISION: {_decision_label}</span>"
+        f"letter-spacing:1.5px'>{_decision_icon} {_decision_label}</span>"
         f"<div style='font-size:12px;color:rgba(255,255,255,0.7);margin-top:6px'>{_decision_text}</div>"
         f"<div style='font-size:11px;color:rgba(255,255,255,0.45);margin-top:8px;border-top:1px solid rgba(255,255,255,0.08);padding-top:8px'>"
-        f"📌 <b>Rule 1 — Only trade UP+covering+squeeze:</b> "
-        f"Short covering accuracy = {cov_acc:.0%} on {_cov_n} signals. These are highest conviction. "
-        f"&nbsp;&nbsp;|&nbsp;&nbsp;"
-        f"📌 <b>Rule 2 — Never short on score alone:</b> "
-        f"Bearish score = FII massive short = squeeze fuel. Trading against squeeze = dangerous. "
-        f"&nbsp;&nbsp;|&nbsp;&nbsp;"
-        f"📌 <b>Rule 3 — Ignore SIDEWAYS:</b> "
-        f"SIDEWAYS = no trade. Do not force a trade when system is unsure."
+        f"One year to 22 Dec 2026 (239 signals, ±0.25%): −5.9% from the next open, t-value −0.8. Scored close to close, "
+        f"as this page did before 23 Dec 2026, the same signals showed +5.0%: that gain came overnight, before the "
+        f"signal could be traded."
         f"</div></div>",
         unsafe_allow_html=True,
     )
@@ -2225,21 +2189,21 @@ def _render_backtest(selected_date: date) -> None:
             b = bt.best_call
             c_best.success(
                 f"🏆 **Best call:** {b.signal_date.strftime('%d %b')} → "
-                f"Said {b.verdict}, Nifty moved {b.next_day_pct:+.2f}% → "
+                f"Said {b.verdict}, Nifty moved {b.tradable_pct:+.2f}% open to close → "
                 f"P&L: +{b.pnl_sim:.2f}%"
             )
         if bt.worst_call:
             w = bt.worst_call
             c_worst.error(
                 f"💀 **Worst miss:** {w.signal_date.strftime('%d %b')} → "
-                f"Said {w.verdict}, Nifty moved {w.next_day_pct:+.2f}% → "
+                f"Said {w.verdict}, Nifty moved {w.tradable_pct:+.2f}% open to close → "
                 f"P&L: {w.pnl_sim:.2f}%"
             )
 
     # ── Charts ────────────────────────────────────────────────────────────────
     st.divider()
     st.markdown(
-        "<div title='Bar chart showing actual Nifty 50 % return on the day AFTER each signal. "
+        "<div title='Bar chart showing Nifty 50 from open to close on the session AFTER each signal. "
         "Overlaid markers show what the signal predicted: ▲=UP, ▼=DOWN, ◆=SIDEWAYS. "
         "Green marker = signal was CORRECT, Red = WRONG. "
         "Dotted lines = ±threshold (the boundary between UP/SIDEWAYS/DOWN classification). "
@@ -2250,12 +2214,12 @@ def _render_backtest(selected_date: date) -> None:
         unsafe_allow_html=True,
     )
     st.caption(
-        "Bars = actual Nifty return day after signal. "
+        "Bars = Nifty from open to close on the session after the signal. "
         "Markers = signal verdict (▲UP ▼DOWN ◆SIDEWAYS). "
         "Green marker = CORRECT, Red = WRONG. Dotted lines = ±threshold."
     )
     st.plotly_chart(
-        _backtest_timeline_chart(bt.records),
+        _backtest_timeline_chart(bt.records, bt_thresh),
         use_container_width=True,
         key="bt_timeline",
     )
@@ -2264,7 +2228,7 @@ def _render_backtest(selected_date: date) -> None:
         "<div title='Blue line: cumulative P&amp;L if you followed every signal — "
         "long 1 unit Nifty on UP verdict, short on DOWN, flat on SIDEWAYS. "
         "Grey dashed: buy and hold Nifty throughout the same period. "
-        "Blue beating grey = strategy outperforms passive. "
+        "Grey also holds overnight, blue never does. "
         "1-unit unleveraged — with 5x leverage multiply all figures by 5. "
         "No transaction costs or slippage included.' "
         "style='font-size:10px;font-weight:700;color:rgba(255,255,255,0.35);"
@@ -2325,6 +2289,10 @@ def render(selected_date: date) -> None:
     from src.dashboard.views import big_players_page as bp
     from src.dashboard.cache.queries import cached_player_actions, cached_scenario_playbook
 
+    # a back date moves the whole live page to that close; the sidebar date stays the end of "what next"
+    from src.dashboard.views import player_back_date as pbd
+    day, selected_date = selected_date, pbd.pick_date(selected_date)
+
     with st.spinner("Loading F&O participant data…"):
         acts = cached_player_actions(selected_date)
         pb = cached_scenario_playbook(selected_date)
@@ -2340,7 +2308,13 @@ def render(selected_date: date) -> None:
                "NSE publishes it after the close, so it can be acted on at the next open at the earliest.")
     _render_data_freshness(acts["data_date"], selected_date)
 
-    bp.render_today(acts, pb)
+    from src.dashboard.views.player_stance_table import render_player_stance
+    stance = render_player_stance(selected_date)
+    if stance and selected_date != day:
+        pbd.render_next(selected_date, day, stance)
+    st.divider()
+
+    bp.render_today(acts, pb, stance)
     st.divider()
 
     sections = ["🧭 Scenario Playbook", "🔄 Positioning Cycle", "👥 Player Deep-Dive",

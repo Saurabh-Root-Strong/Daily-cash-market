@@ -134,7 +134,8 @@ def test_turn_actions_shares_sum_to_100(temp_db, days):
 def test_lot_adjust_only_before_the_step():
     import pandas as pd
     from src.analytics.big_players import _lot_adjust, LOT_STEPS
-    d, f = LOT_STEPS[0]
+    d = LOT_STEPS[0][0]
+    f = np.prod([g for day, g in LOT_STEPS if d - pd.Timedelta(days=2) < day <= d])   # a change rolls in over days
     s = pd.Series([100.0, 100.0, 100.0], index=[d - pd.Timedelta(days=2), d, d + pd.Timedelta(days=2)])
     out = _lot_adjust(s)
     assert out.iloc[0] == pytest.approx(100 * f) and out.iloc[1] == 100 and out.iloc[2] == 100

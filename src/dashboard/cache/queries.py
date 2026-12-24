@@ -1064,6 +1064,20 @@ def cached_player_actions(as_of: date) -> dict:
     return get_player_actions(as_of)
 
 
+@st.cache_data(ttl=_TTL, show_spinner=False)
+def cached_player_stance(as_of: date) -> dict:
+    """FII / Pro / Client / DII: stance, how long it has stood, chance it lasts."""
+    from src.analytics.player_stance import get_player_stance
+    return get_player_stance(as_of)
+
+
+@st.cache_data(ttl=_TTL, show_spinner=False)
+def cached_player_replay(d0: date, day: date) -> dict:
+    """Back date: what became of each player's label shown on d0, and what Nifty did, up to `day`."""
+    from src.analytics.player_replay import get_player_replay
+    return get_player_replay(d0, day)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def cached_scenario_playbook(as_of: date) -> dict:
     """Every past session classified by FII 5-session flow x Nifty direction, with outcomes."""

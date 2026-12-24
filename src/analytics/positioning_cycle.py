@@ -76,7 +76,7 @@ ZONES = [  # (key, label, lower pct exclusive, upper pct inclusive)
 ]
 
 PLAYERS = [  # (client_type in the file, display name, role)
-    ("FII", "FII", "Foreign institutions — the largest directional book"),
+    ("FII", "FII", "Foreign institutions — usually the largest net position"),
     ("Pro", "Pro", "Proprietary desks — mostly hedging option books"),
     ("Client", "Client", "Retail and HNI — the arithmetic mirror of FII"),
     ("DII", "DII", "Domestic institutions — hedgers, short futures by mandate"),
