@@ -7,12 +7,16 @@ sectors tab by name; the SAME rule (index_stance.bucket_series, the 21-session t
 returns) runs on the row's own members:
 
   members  the row's stocks with a near-month future THAT session (point in time)
-  weights  the ones the row's trend stance uses that day (trailing turnover, 20% cap), rescaled over them
+  weights  the ones the row's Master stance uses that day (trailing turnover, 20% cap), rescaled over them
   history  a stock's sessions before it had futures take its own adjusted cash return, as the stock-level
            rule does (futures_stance._with_cash); 45 stocks joined F&O on 29 Nov 2024 alone
   names    the page files a company under one name (sector_stance._names); futures of a stock that left F&O
            before its rename (GUJGASLTD, now GUJENERGY) are put under that name too
   options  index_stance.bucket_options with those weights ('Positions say' of each stock-month)
+
+  pressure the futures board's model on that basket's own series (index_stance._press), as on the F&O sectors
+           tab: the chance the FUTURES label is the same 10 sessions on. None on FLAT
+           (scripts/study_sector_fno_pressure.py: AUC .69, calibrated within 2 points)
 
 Under MIN_STOCKS such stocks a basket is not read: one stock is not its sector. A single-stock row is that
 stock's own month row. scripts/study_sector_fno.py measures it.
@@ -28,7 +32,7 @@ MIN_STOCKS = 2
 THIN_STOCKS = 4          # sector_index.MIN_FNO: fewer than this is shown, and named as thin
 FIRST = pd.Timestamp("2022-01-03")          # the F&O record starts here
 KEEP = 5                                    # sessions a stock's weight outlives an unreadable day
-_BACK = fs.Z_WIN + fs.MOM_N + 5             # sessions the last row of the rule can reach back to
+_BACK = fs.Z_WIN + fs.MOM_N + fs.PRESS_H + 5   # sessions the rule can reach back to, PRESS_H rows before the last too
 
 
 def groups(stocks: pd.DataFrame, day, level: str = "sector") -> dict:
@@ -70,8 +74,10 @@ def month_rows(panel: pd.DataFrame, day, names: dict | None = None) -> pd.DataFr
     return p[["symbol", "fut", "slot", "expiry", "stance"]].astype({"slot": str, "stance": str})
 
 
-def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = None, names: dict | None = None) -> dict:
-    """{row key: {"members": {symbol: weight}, "near": stance | None, "next": ...}}: futures only.
+def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = None, names: dict | None = None,
+          model=None) -> dict:
+    """{row key: {"members": {symbol: weight}, "near": stance | None, "near_press": 0-1 | nan, "next": ...}}:
+    futures only. Pressure needs `model` (fs.pressure_model on that day).
     None = under MIN_STOCKS members that month; 'no data' = the rule could not read the basket yet.
     `stocks`: the page's stock frame, for the sessions before a member had futures."""
     day = pd.Timestamp(day)
@@ -96,9 +102,11 @@ def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = Non
         sub = pd.concat([by[s] for s in mem]) if len(mem) >= MIN_STOCKS else None
         for slot in xs.SLOTS:
             m = tuple(s for s in mem if s in has[slot])
-            r[slot] = None
+            r[slot], r[f"{slot}_press"] = None, float("nan")
             if sub is not None and len(m) >= MIN_STOCKS:
                 s = xs.bucket_series(sub, m, slot, "row", {x: mem[x] for x in m})
-                r[slot] = str(s["stance"].iloc[-1]) if len(s) and s["trade_date"].iloc[-1] == day else "no data"
+                live = len(s) > 0 and s["trade_date"].iloc[-1] == day
+                r[slot] = str(s["stance"].iloc[-1]) if live else "no data"
+                r[f"{slot}_press"] = xs._press(s, model) if live else float("nan")
         out[key] = r
     return out

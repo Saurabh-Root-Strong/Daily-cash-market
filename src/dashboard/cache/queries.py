@@ -554,6 +554,13 @@ def cached_options_tenure(trade_date: date, symbol: str) -> dict:
                           get_board=lambda d, s, e: cached_options_board(d, s, e, None))
 
 
+@st.cache_data(ttl=_TTL, max_entries=40)
+def cached_index_levels(trade_date: date, symbol: str, lot, lots: dict) -> dict:
+    """Support | resistance per month row (index futures build + options open interest by strike)."""
+    from src.analytics.index_levels import get_levels
+    return get_levels(trade_date, symbol, lot, lots)
+
+
 @st.cache_data(ttl=_TTL, max_entries=2)
 def cached_options_lean_frame(inst: str) -> pd.DataFrame:
     """Past 'next 1-2 days' reads with outcomes (built by scripts/study_options_stance.py lean)."""
@@ -1095,8 +1102,20 @@ def cached_player_history(as_of: date, player: str) -> dict:
 # ── Sector stance board (Sector Performance page) ─────────────────────────────────────────────
 @st.cache_data(ttl=_TTL)
 def cached_sector_stance_latest() -> date | None:
-    from src.analytics.sector_stance import latest_session
-    return latest_session()
+    """Newest cash session. The tables built from it are kept per date, so when the same day's data has changed since
+    (NSE's delivery file is loaded after the prices, a backfill) they are dropped here and built again."""
+    from src.analytics.sector_stance import file_stamp, latest_session
+    d = latest_session()
+    if d is not None:
+        now = file_stamp(d)
+        if _CASH_SEEN.get("stamp", now) != now:
+            cached_sector_stance_panel.clear()
+            cached_delivery_frames.clear()
+        _CASH_SEEN["stamp"] = now
+    return d
+
+
+_CASH_SEEN: dict = {}
 
 
 @st.cache_resource(max_entries=1, show_spinner="Building every sector and subsector's price from its stocks "
@@ -1266,6 +1285,57 @@ def cached_cash_next(trade_date: date, latest: date, level: str, sector: str = "
     return cl.reads(f, trade_date, c)
 
 
+@st.cache_resource(max_entries=1, show_spinner=False)
+def cached_delivery_frames(latest: date) -> dict:
+    """{"sector" / "sub": delivery_stance frame, "x": every stock's daily figure, "teach": {"sector" / "sub" / "stock":
+    the readings its percentage may learn from}} per newest cash file."""
+    from src.analytics import delivery_stance as ds, sector_stance as sst
+    p, s, sp = cached_sector_stance_panel(latest)
+    fr = ds.frames(s)
+    out = {"x": fr["x"], "teach": {"stock": fr["stock"]}}
+    for lv, a, m in (("sector", p, sst.MIN_NAMES), ("sub", sp, sst.SUB_MIN_FIT_NAMES)):
+        a = a[["trade_date", "sector", "n"]].assign(sector=a["sector"].astype(str))
+        out[lv] = fr[lv]
+        out["teach"][lv] = ds.teach(fr[lv], a.pivot(index="trade_date", columns="sector", values="n") >= m)
+    return out
+
+
+@st.cache_data(ttl=_TTL, max_entries=60, show_spinner=False)
+def cached_delivery_model(trade_date: date, latest: date, level: str):
+    from src.analytics import delivery_stance as ds
+    return ds.model(cached_delivery_frames(latest)["teach"][level], trade_date)
+
+
+@st.cache_data(ttl=_TTL, max_entries=120, show_spinner=False)
+def cached_delivery_stance(trade_date: date, latest: date, level: str, sector: str = "", sub: str = "") -> dict:
+    """Sector Performance's 'Delivery stance': {row key: delivery_stance read}. Stocks are one
+    subsector's (`sector`, `sub`)."""
+    from src.analytics import delivery_stance as ds
+    f = cached_delivery_frames(latest)["sector" if level == "sector" else "sub"]
+    c = cached_delivery_model(trade_date, latest, level)
+    if level == "stock":
+        s = cached_sector_stance_panel(latest)[1]
+        s = s.loc[(s["sector"] == sector) & (s["sub"] == sub), ["symbol", "trade_date", "r", "turn", "deliv_per"]]
+        if s.empty:
+            return {}
+        f = ds.stock_frame(s, f["side"].index)
+    return ds.reads(f, trade_date, c)
+
+
+@st.cache_data(ttl=_TTL, max_entries=80, show_spinner=False)
+def cached_delivery_lists(trade_date: date, latest: date, lists: tuple, stocks: bool = False) -> dict:
+    """Delivery stance of Index Performance's rows. `lists` = ((row key, ((symbol, weight), ...)), ...): the bucket's
+    own members and weights. `stocks` = each list is one stock: read with the stocks' fit, else the sectors'."""
+    from src.analytics import delivery_stance as ds, sector_stance as sst
+    x = cached_delivery_frames(latest)["x"]
+    gone = any(s not in x.columns for _, mem in lists for s, _ in mem)
+    names = sst._names() if gone else {}                  # a renamed company's current name; seconds the first time
+    b = pd.DataFrame({k: ds.fixed_basket(x, {s if s in x.columns else names.get(s, s): w for s, w in mem})
+                      for k, mem in lists}, index=x.index)
+    return ds.reads(ds.frame(b), trade_date, cached_delivery_model(trade_date, latest, "stock" if stocks else "sector")) \
+        if len(b.columns) else {}
+
+
 # End-of-day reads of one past or present session: they do not change unless a file is loaded again, and the
 # options one takes ~30 s. `stamp` (both files' identity, itself re-read every 5 minutes) is in the key.
 _TTL_EOD = 6 * 3600
@@ -1280,7 +1350,8 @@ def cached_sector_fno_stamp(latest: date, fno_latest: date) -> str:
 @st.cache_data(ttl=_TTL_EOD, max_entries=8, show_spinner=False)
 def cached_sector_fno(trade_date: date, latest: date, fno_latest: date, stamp: str) -> dict:
     """Sector Performance's futures blocks on `trade_date`: {"sector": {name: read}, "sub": {(sector, sub):
-    read}, "stock": {(symbol, slot): (stance, expiry)}, "exp": {slot: expiry}, "fut": {symbol: name in the
+    read}, "stock": {(symbol, slot): (stance, expiry)}, "press": {(symbol, slot): pressure},
+    "exp": {slot: expiry}, "fut": {symbol: name in the
     futures panel}, "lost": F&O stocks the sector file does not hold}. {} = no F&O rows that day."""
     from src.analytics import sector_fno as sf
     from src.analytics.sector_stance import _names
@@ -1296,7 +1367,14 @@ def cached_sector_fno(trade_date: date, latest: date, fno_latest: date, stamp: s
     rows = rows[rows["symbol"].isin(held)]
     if rows.empty:
         return {}
-    return {**{lv: sf.board(p, trade_date, sf.groups(s, trade_date, lv), s, names) for lv in ("sector", "sub")},
+    # pressure = the F&O sectors tab's: the futures board's model, on each row's own basket or the stock's own month
+    from src.analytics.fno_turns import pressures
+    model, _ = cached_stance_model(trade_date, fno_latest)
+    page = dict(zip(rows["fut"], rows["symbol"]))
+    pr = pressures(p, trade_date, model, list(page))
+    return {**{lv: sf.board(p, trade_date, sf.groups(s, trade_date, lv), s, names, model) for lv in ("sector", "sub")},
+            "press": {(page[str(r.symbol)], sl): float(v) for r in pr.itertuples()
+                      for sl, v in (("near", r.p_near), ("next", r.p_next)) if pd.notna(v)},
             "stock": {(r.symbol, r.slot): (r.stance, r.expiry) for r in rows.itertuples()},
             "exp": {k: g["expiry"].mode().iloc[0] for k, g in rows.groupby("slot")},
             "fut": dict(zip(rows["symbol"], rows["fut"])), "lost": lost}

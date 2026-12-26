@@ -144,6 +144,17 @@ def fetch_one_date(
         return "error", 0
 
 
+def _dates_without_delivery(repo: MarketDataRepository, since: date) -> set:
+    """Sessions whose prices are in but whose delivery file (a separate download) is not: under half the EQ rows."""
+    try:
+        q = repo.query("""SELECT trade_date FROM daily_data WHERE series = 'EQ' AND trade_date >= ?
+                          GROUP BY trade_date HAVING COUNT(deliv_per) < 0.5 * COUNT(*)""", [since])
+        return {d.date() if hasattr(d, "date") else d for d in q["trade_date"]}
+    except Exception as e:
+        log.warning("Delivery gap check failed: %s", e)
+        return set()
+
+
 def _fill_supplementary_gaps(
     client: NSEHttpClient,
     repo: MarketDataRepository,
@@ -166,6 +177,7 @@ def _fill_supplementary_gaps(
     fii_dates = repo.get_distinct_dates("fii_derivatives_stats")
     idx_dates = repo.get_distinct_dates("index_data")
     fno_dates = repo.get_distinct_dates("fno_bhavcopy")
+    no_delivery = _dates_without_delivery(repo, min(target_dates)) if target_dates else set()
 
     gaps_filled = 0
     for d in sorted(target_dates):
@@ -176,12 +188,26 @@ def _fill_supplementary_gaps(
         needs_fii = d not in fii_dates
         needs_idx = d not in idx_dates
         needs_fno = d not in fno_dates
+        needs_dlv = d in no_delivery
 
-        if not (needs_fao or needs_fii or needs_idx or needs_fno):
+        if not (needs_fao or needs_fii or needs_idx or needs_fno or needs_dlv):
             continue
 
-        log.info("Supplementary gap for %s — FAO=%s  FII=%s  Index=%s  FNO=%s",
-                 d, needs_fao, needs_fii, needs_idx, needs_fno)
+        log.info("Supplementary gap for %s — FAO=%s  FII=%s  Index=%s  FNO=%s  Delivery=%s",
+                 d, needs_fao, needs_fii, needs_idx, needs_fno, needs_dlv)
+
+        if needs_dlv:
+            try:
+                df = DeliveryFetcher(client).fetch(d)
+                if not df.empty:
+                    repo.update_delivery_data(df)
+                    log.info("Gap-filled delivery for %s (%d rows)", d, len(df))
+                    gaps_filled += 1
+                else:
+                    log.info("Delivery gap-fill %s: NSE returned empty", d)
+            except Exception as e:
+                log.warning("Delivery gap-fill failed %s: %s", d, e)
+            time.sleep(0.4)
 
         if needs_fao:
             try:

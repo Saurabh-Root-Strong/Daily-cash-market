@@ -20,15 +20,17 @@ import pandas as pd
 import streamlit as st
 
 from src.analytics import basket_lean as bl
+from src.analytics import delivery_stance as ds
 from src.analytics import futures_stance as fs
+from src.analytics import index_levels as il
 from src.analytics import index_stance as xs
 from src.analytics import options_stance as osn
 from src.analytics import sector_index as si
 from src.dashboard.cache.queries import (
-    cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
-    cached_index_buckets_then, cached_index_members, cached_index_members_then, cached_index_weights,
+    cached_delivery_lists, cached_fno_dates_available, cached_fno_latest, cached_futures_board, cached_index_buckets,
+    cached_index_buckets_then, cached_index_levels, cached_index_members, cached_index_members_then, cached_index_weights,
     cached_options_stance, cached_options_tenure, cached_positions, cached_sector_next, cached_sector_overview,
-    cached_stance_board, cached_stance_panel,
+    cached_sector_stance_latest, cached_stance_board, cached_stance_panel,
     symbol_on,
 )
 from src.dashboard.views import futures_analysis as fa
@@ -254,6 +256,62 @@ _SEC_HELP = {
 }
 
 
+DLV = "Delivery stance | pressure"
+_DLV_W = 175
+
+
+def dlv_help(level: str, direction: str, own: str | None = None, against: str = "Master stance",
+             bands: tuple | None = None) -> str:
+    """Hover text of the delivery column (Sector Performance uses it too)."""
+    own = own or ("the stock's" if level == "stock" else "its stocks' (Master stance's weights)")
+    return (
+        f"**Which side the DELIVERED money was on over the last {ds.N} sessions.** Delivered = bought and taken home, not "
+        f"squared off the same day. Each day counts {own} delivered rupees against the usual amount, plus when price rose, "
+        "minus when it fell, more on a big move.\n\n"
+        "▲ LONG = delivery came mostly on rising days (buying side). ▼ SHORT = mostly on falling days. ■ FLAT = no clear side, "
+        "or little delivery behind the moves.\n\n"
+        f"**Right of | :** pressure: the chance the SAME side still shows {ds.H} sessions from now. Not a strength of buying.\n\n"
+        f"| Shown | Still the same side {ds.H} sessions later |\n|---|---|\n"
+        + "".join(f"| {a} | {b} in 100 |\n" for a, b in zip(ds.STUDY["edges"], bands or ds.STUDY["bands"][level]))
+        + "\nMost of it is counting: half of today's 10-session window is still in the window 5 sessions on, and sector days "
+        "put in random order score almost the same. LONG is the commoner label (sectors: 53 / 28 / 20 in 100 LONG / SHORT / FLAT).\n"
+        f"\n**Not a price forecast.** {direction}\n\n"
+        f"Opposite to {against} = that move is not backed by the last two weeks of delivery. — = under about 7 months "
+        "of history, or no delivery figure that day. scripts/study_delivery_stance.py.")
+
+
+_CASH_ONLY = " Delivery is a cash-market figure, so it is one reading, not one per futures month."
+_DLV_BUCKET = dlv_help("sector", ds.STUDY["index_text"] + _CASH_ONLY, "its stocks' (this table's own weights)",
+                       "the futures stance", ds.STUDY["bands"]["index"])
+for _h in (_HELP, _OWN_HELP, _SEC_BHELP, _SEC_HELP):
+    _h[DLV] = _DLV_BUCKET
+_STK_HELP[DLV] = dlv_help("stock", "Tested 2018-26 on single stocks: LONG and SHORT ones did the same over the next 10 "
+                          "sessions." + _CASH_ONLY, against="the futures stance")
+
+
+def _delivery(day: date, lists: dict, stocks: bool = False) -> tuple:
+    """({row key: tags}, note) for {row key: {symbol: weight}}. Never breaks the page: unread = '—' and a note."""
+    dash = {k: _next_cell(None) for k in lists}
+    if not lists:
+        return dash, None
+    try:
+        latest = cached_sector_stance_latest()
+        if latest is None or day > latest:
+            return dash, f"delivery stance not read: the cash file of {day:%d %b %Y} is not loaded"
+        got = cached_delivery_lists(day, latest, tuple((k, tuple(m.items())) for k, m in lists.items()), stocks)
+    except Exception as e:                                              # noqa: BLE001 - the futures columns stand
+        return dash, f"delivery stance not read ({type(e).__name__}): the other columns stand"
+    if not got:
+        return dash, f"delivery stance not read: no cash session on {day:%d %b %Y}"
+    if len(got) > 1 and all(r.get("word") == "no data" for r in got.values()):
+        return dash, f"no delivery stance: NSE's delivery file of {day:%d %b %Y} is not loaded yet, or too little history"
+    return {k: _next_cell(got.get(k)) for k in lists}, None
+
+
+def _before_flip(rows: pd.DataFrame, cells: list) -> None:
+    rows.insert(rows.columns.get_loc("Since the flip"), DLV, cells)
+
+
 def _chip(s) -> str:
     return fs.STANCE_CHIP.get(s, "—") if isinstance(s, str) else "—"
 
@@ -448,10 +506,15 @@ def _page(selected_date: date) -> None:
         # the options read takes seconds on a first visit: it redraws the table once the page is up
         opts, onote = _options_words(view, sym)
         held = _options_held(view, sym, opts) if opts else {}
+        lv, lnote = _levels(view, sym, b)
         with fut.container():
-            fa._stance(b, opts=opts, opts_help=_OPT_HELP, joined=True, opts_held=held, opts_held_help=_OPT_HELD_HELP)
-            if onote:
-                st.caption(f":orange[⚠ {onote}]")
+            fa._stance(b, opts=opts, opts_help=_OPT_HELP, joined=True, opts_held=held, opts_held_help=_OPT_HELD_HELP,
+                       levels={k: il.text(r) for k, r in lv.items()}, levels_help=_LEVEL_HELP)
+            for n in (onote, lnote):
+                if n:
+                    st.caption(f":orange[⚠ {n}]")
+            if lv:
+                _level_workings(lv, b)
     if latest is None:
         return
     if view != day and panel is not None:
@@ -540,6 +603,61 @@ def _options_held(day: date, sym: str, words: dict) -> dict:
             p = q["p"]
             out[k] = _hp(_held(w, q["n"], q["since"], q["cut"]), f"{p:.0%}" if np.isfinite(p) else "")
     return out
+
+
+_LS = il.STUDY
+_LEVEL_HELP = (
+    "**Left of | = support, right = resistance**, in index points: where positions sit now. One number per side, the "
+    "nearer of two:\n\n"
+    "**Options:** the strike with the most PUT open interest below the index = support; the most CALL "
+    "open interest above it = resistance.\n\n"
+    f"**Futures:** the session that added the most futures open interest, at that day's average price. Price "
+    f"now below it = short build-up, a resistance; above it = long build-up, a support; within {il.FLAT:.1%} (about 25 "
+    "Nifty points) = flat, no level. A later month trades above the index, so its level is moved down by that gap.\n\n"
+    "Both levels of every row are in the box 'Where the support and resistance come from' under the table.\n\n"
+    f"**Rows:** near / next / far = that expiry's own contracts. ALL MONTHS = every contract, futures over the last "
+    f"{il.BOOK_N} sessions. Next 1–2 days = every contract, futures over the last {il.SHORT_N} sessions, and only levels "
+    f"within {il.REACH:.0f}× the usual 2-day move. — = under {il.MIN_LOTS} contracts there, or it settles today.\n\n"
+    f"**Tested 2022-26 ({_LS['days']} days, 4 indices): a level holds no better than any other price as far away.** "
+    f"Next 1–2 days: resistance touched {_LS['res'][0] * 100:.0f} in 100 (any price that far: {_LS['res'][1] * 100:.0f}), "
+    f"closed above {_LS['res'][2] * 100:.0f} ({_LS['res'][3] * 100:.0f}); support touched {_LS['sup'][0] * 100:.0f} "
+    f"({_LS['sup'][1] * 100:.0f}), closed below {_LS['sup'][2] * 100:.0f} ({_LS['sup'][3] * 100:.0f}). A map of "
+    "positions, not a promise. scripts/study_index_levels.py.")
+
+
+def _levels(day: date, sym: str, b: dict) -> tuple:
+    """Support / resistance per futures row key ('all', 'short', expiry Timestamp) and a note."""
+    try:
+        lv = cached_index_levels(day, sym, b.get("lot"), b.get("lots") or {})
+    except Exception as e:                                              # noqa: BLE001 - the table still renders
+        return {}, f"support and resistance not read ({type(e).__name__})"
+    return lv, None if lv else f"no support and resistance: the index close of {day:%d %b %Y} is not loaded"
+
+
+def _level_workings(lv: dict, b: dict) -> None:
+    """Collapsed: the futures build and the strikes behind each row's levels."""
+    word = {"long": "price now above: long build-up", "short": "price now below: short build-up",
+            "flat": "price still there: flat, no level"}
+    name = {k: {"short": "next 1–2 days", "all": "ALL MONTHS"}.get(k) if isinstance(k, str)
+            else f"{k:%d %b} expiry" for k in lv}
+    out = []
+    for k in ["short", *[k for k in lv if not isinstance(k, str)], "all"]:
+        r = lv.get(k)
+        if not r:
+            continue
+        lot = float((b.get("lots") or {}).get(k) or b.get("lot") or 1)
+        f = r["fut"]
+        opt = {s: f"{x['opt']:,.0f} · {x['opt_oi'] / lot:,.0f} contracts" if (x := r[s])["opt"] else "—"
+               for s in ("sup", "res")}
+        out.append({"Month": name[k],
+                    "Biggest futures addition": f"{f['day']:%d %b} at {f['price']:,.0f} · +{f['add'] / lot:,.0f} contracts"
+                    if f else "none", "Since then": word[f["side"]] if f else "—",
+                    "In index points": f"{f['level']:,.0f}" if f and f["side"] != "flat" else "—",
+                    "Most puts below": opt["sup"], "Most calls above": opt["res"]})
+    with st.expander("Where the support and resistance come from", icon=":material/info:"):
+        st.dataframe(pd.DataFrame(out), hide_index=True, width="stretch")
+        st.caption(f"Index at {next(iter(lv.values()))['spot']:,.0f}. The table shows the nearer level of each side; "
+                   f"a level needs at least {il.MIN_LOTS} contracts.")
 
 
 def _pick_view(sym: str, day: date, latest) -> tuple:
@@ -641,7 +759,8 @@ def _draw(rows: pd.DataFrame, helps: dict, key: str, opened: str | None = None, 
                selection_default={"selection": {"rows": [tick]}} if tick is not None else None) if key else {}
     return st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), **sel,
                         column_config={c: (_tag_col(c, h) if c.endswith("futures | options") else
-                                           _next_col(c, h, whole[c], 232) if c == ND and c in whole
+                                           _next_col(c, h, whole[c], 232 if c == ND else _DLV_W)
+                                           if c in (ND, DLV) and c in whole
                                            else st.column_config.TextColumn(c, help=h, width=_fit(whole, c)))
                                        for c, h in helps.items()})
 
@@ -779,17 +898,21 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str =
                  for n in names]
         rows[fut] = [_fo_tags(c, w) for c, w in zip(rows[fut], words)]
         rows = rows.rename(columns={fut: f"{slot.capitalize()} futures | options"})
+    with st.spinner("Reading the members' delivery…"):
+        got, dnote = _delivery(day, {n: (meta.get("cap") or {}).get(n) or dict.fromkeys((meta.get("buckets") or {}).get(n, ()), 1.0)
+                                     for n in names})
+    _before_flip(rows, [got[n] for n in names])
     if pos.get("_err"):
         st.caption(f":orange[⚠ options not read ({pos['_err']}): the futures blocks stand]")
     state, stem = _ids(sym, split)
     pick = _resolve(names, state, f"{stem}_{day:%Y%m%d}")
     if pick in names:                                   # the ticked row: its bar on the row's own tint
         i = names.index(pick)
-        for c in [c for c in rows if c == ND or c.endswith("futures | options")]:
+        for c in [c for c in rows if c in (ND, DLV) or c.endswith("futures | options")]:
             rows.at[i, c] = _ticked(rows.at[i, c])
     _split(rows, names, pick, f"{stem}_{day:%Y%m%d}", _OWN_HELP if own else _SEC_BHELP if sec else _HELP,
            lambda b: _members(sym, b, day, latest, state))
-    notes = _bucket_notes(t, day, sym, split)
+    notes = _bucket_notes(t, day, sym, split) + ([dnote] if dnote else [])
     if notes:
         st.markdown(" · ".join(f":orange[⚠ {x}]" for x in notes))
     if own:
@@ -1004,7 +1127,7 @@ def _stock_cells(r) -> dict:
             "What OI says": oi if isinstance(oi, str) else "—"}
 
 
-def _stock_table(m: pd.DataFrame, opts: dict | None) -> None:
+def _stock_table(m: pd.DataFrame, opts: dict | None, dlv: dict | None = None) -> None:
     rows = pd.DataFrame([_stock_cells(r) for r in m.itertuples()])
     rows.insert(1, "Index weight", m["wt"].to_numpy())
     for slot in ("near", "next"):
@@ -1012,15 +1135,20 @@ def _stock_table(m: pd.DataFrame, opts: dict | None) -> None:
         rows[fut] = [_fo_tags(c, _opt_word(opts, r.symbol, _g(r, f'{slot}_expiry', None), c))
                      for r, c in zip(m.itertuples(), rows[fut])]
         rows = rows.rename(columns={fut: f"{slot.capitalize()} futures | options"})
+    if dlv is not None:
+        _before_flip(rows, [dlv.get(s) or _next_cell(None) for s in m["symbol"]])
     sty = rows.style.map(lambda v: fa._OI_TINT.get(str(v), ""), subset=["What OI says"]).format(_WFMT)
     cfg = {}
-    w = _squeeze(rows, [c for c in _STK_HELP if c in rows and not c.endswith("futures | options")],
+    w = _squeeze(rows, [c for c in _STK_HELP if c in rows and c != DLV and not c.endswith("futures | options")],
                  _STK_BOX - 2 * _TAG_W)
     for c, h in _STK_HELP.items():
         if c == "Index weight":
             cfg[c] = st.column_config.Column(c, help=h, width=w.get(c))
         elif c.endswith("futures | options"):
             cfg[c] = _tag_col(c, h)
+        elif c == DLV:
+            if c in rows:
+                cfg[c] = _next_col(c, h, rows[c], _DLV_W)
         else:
             cfg[c] = st.column_config.TextColumn(c, help=h, width=w.get(c))
     st.dataframe(sty, hide_index=True, width="stretch", height=38 + 35 * len(rows), column_config=cfg)
@@ -1043,8 +1171,11 @@ def _members(sym: str, bucket: str, day: date, latest: date, state: str | None =
             _stock_table(m, None)                     # at once; the options columns fill in below
         st.caption(src[:1].upper() + src[1:] + ".")
         opts = _basket_opts(sym, day, latest)
+        dlv, dnote = _delivery(day, {s: {s: 1.0} for s in m["symbol"].astype(str)}, stocks=True)
         with tbl.container():
-            _stock_table(m, opts)
+            _stock_table(m, opts, dlv)
+        if dnote:
+            st.caption(f":orange[⚠ {dnote}]")
         if opts.get("_err"):
             st.caption(f":orange[⚠ options not read ({opts['_err']}): the futures columns stand]")
         cash = [r.symbol for r in m.itertuples() if _num(_g(r, "all_cash_n", 0)) > 0
@@ -1229,6 +1360,11 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     exp = {(c, s): (lambda e: e.iloc[0] if len(e) else None)(t.loc[(t["code"] == c) & (t["slot"] == s), "expiry"])
            for c in codes for s in ("near", "next")}
 
+    with st.spinner("Reading the members' delivery…"):
+        dlv, dnote = _delivery(day, {c: (metas[c].get("cap") or {}).get(si.all_label(metas[c])) or dict.fromkeys(mem[c], 1.0)
+                                     for c in codes})
+    _before_flip(rows, [dlv[c] for c in codes])
+
     def cells(pos):
         out = rows.copy()
         for slot in ("near", "next"):
@@ -1260,7 +1396,7 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     pick = _resolve(codes, _SEC_OPEN, prefix)
     if pick in codes:
         i = codes.index(pick)
-        for c in [c for c in rows if c == ND or c.endswith("futures | options")]:
+        for c in [c for c in rows if c in (ND, DLV) or c.endswith("futures | options")]:
             rows.at[i, c] = _ticked(rows.at[i, c])
     with ph.container():
         _split(rows, codes, pick, prefix, _SEC_HELP, lambda c: _sector_open(c, day, latest, back))
@@ -1276,6 +1412,8 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
         notes.append(f"next 1–2 days not read ({lean_err}): the other columns stand")
     elif unread:
         notes.append(f"next 1–2 days not read for {', '.join(unread)}: too few of its stocks have enough history")
+    if dnote:
+        notes.append(dnote)
     if any(m.get("backfilled") for m in metas.values()):
         notes.append("sector members and weights are saved from 22 Dec 2026: an earlier date uses that list "
                      "applied backwards (F&O eligibility is that day's own)")

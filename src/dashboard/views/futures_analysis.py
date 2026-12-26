@@ -467,10 +467,12 @@ def _block_color(v: str) -> str:
 
 FUT_HP, OPT_HP = "Futures stance held for | pressure", "Options stance held for | pressure"
 OPT_ST = "Options stance"
+LEVELS = "Support | Resistance"
 # Index Performance: default CSS px, as the user set them by dragging (23 Dec 2026; their screen is at 125%, so
 # a screenshot measures 1.25x these); together under the 1,084 px box, so both
 # stances and both held-fors are on screen before the table scrolls
-_IP_W = {"Month": 188, "Traded value ₹ Cr/day": 134, "Futures stance": 150, FUT_HP: 204, OPT_ST: 190, OPT_HP: 212}
+_IP_W = {"Month": 188, "Traded value ₹ Cr/day": 134, "Futures stance": 150, FUT_HP: 204, OPT_ST: 190, OPT_HP: 212,
+         LEVELS: 170}
 
 
 def _held_press(held: str, press: str) -> str:
@@ -481,10 +483,11 @@ def _held_press(held: str, press: str) -> str:
 
 
 def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help: str | None = None,
-            joined: bool = False, opts_held: dict | None = None, opts_held_help: str | None = None) -> None:
+            joined: bool = False, opts_held: dict | None = None, opts_held_help: str | None = None,
+            levels: dict | None = None, levels_help: str | None = None) -> None:
     """The month-by-month table. `opts` (Index Performance) adds the options' "Positions say" per row:
     keys "all" (whole book), "short" (the 1-2 day row) and each expiry as a normalised Timestamp;
-    `opts_held` = the same keys -> 'held for | pressure' text. `joined` = the futures' held-for and
+    `opts_held` = the same keys -> 'held for | pressure' text; `levels` = the same keys -> 'support | resistance'. `joined` = the futures' held-for and
     pressure in one column (Index Performance, with or without `opts`)."""
     latest = cached_fno_latest()
     if latest is None:
@@ -513,6 +516,8 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
                     d[OPT_ST] = _opt_cell(opts.get(k), row["Trend stance"])
                     if opts_held is not None:
                         d[OPT_HP] = opts_held.get(k, "—")
+                    if levels is not None:
+                        d[LEVELS] = levels.get(k, "—")
             out.append(d)
         rows = out
     if joined:                      # Index Performance: next 1-2 days, near, next, far, then the whole book
@@ -533,7 +538,8 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
         help_.pop(hc)
         help_.pop("Pressure behind it")
         rows["Month"] = rows["Month"].str.replace("read on the last 5 sessions", "last 5 sessions")
-        help_ |= {"Month": _JOIN_MONTH, FUT_HP: _JOIN_HELP, OPT_HP: opts_held_help or ""}
+        help_ |= {"Month": _JOIN_MONTH, FUT_HP: _JOIN_HELP, OPT_HP: opts_held_help or "",
+                  LEVELS: levels_help or ""}
     cfg = {c: st.column_config.TextColumn(c, help=h, width=_IP_W.get(c) if joined else None)
            for c, h in help_.items() if c in rows}
     if opts is None:

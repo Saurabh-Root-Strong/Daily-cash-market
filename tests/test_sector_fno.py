@@ -126,3 +126,26 @@ def test_notes_name_thin_unread_and_too_new_sectors(view):
     view["sector"]["Realty"] = {"members": dict.fromkeys("CDEF", .25), "single": False, "near": "no data", "next": "no data"}
     note = " / ".join(sb._fno_note(date(2025, 6, 16), pd.DataFrame({"sector": ["IT", "Realty", "Textiles"]})))
     assert "2-3 stocks: IT (2)" in note and "to read: Textiles (0)" in note and "history: Realty" in note
+
+
+def test_pressure_sits_on_a_long_or_short_basket_only_and_is_the_fno_tabs_number():
+    p, model = _panel({"A": .01, "B": .01, "C": 0., "D": 0.}), np.array([.2, .5, .3, .1])
+    g = {"up": {"A": .6, "B": .4}, "one": {"A": .5, "X": .5}}
+    got = sf.board(p, DAY, g, model=model)
+    whole = sf.xs.bucket_series(p, ("A", "B"), "near", "b", g["up"])       # the tab reads the whole record
+    assert got["up"]["near_press"] == pytest.approx(sf.xs._press(whole, model)) and 0 < got["up"]["near_press"] < 1
+    assert np.isnan(got["one"]["near_press"]) and np.isnan(sf.board(p, DAY, g)["up"]["near_press"])
+    flat = whole.assign(stance="flat")
+    assert np.isnan(sf.xs._press(flat, model))
+
+
+def test_pressure_is_the_last_tag_and_absent_when_unread(view):
+    d = date(2026, 12, 22)
+    view["sector"]["IT"].update(near_press=.724, next_press=float("nan"))
+    view["press"] = {("A", "near"): .6}
+    t = sb._with_fno(pd.DataFrame({"sector": ["IT"]}), "sector", d)
+    assert t["_fnear"][0] == ["F▲ LONG", "SEP", "O▼ SHORT", "P72%"] and t["_fnext"][0][-1][0] == "O"
+    s = sb._with_fno(pd.DataFrame({"sector": ["A", "B"]}), "stock", d)
+    assert s["_fnear"][0][-1] == "P60%" and len(s["_fnear"][1]) == 3
+    one = sb._with_fno(pd.DataFrame({"sector": ["k"], "name": ["one"]}), "sub", d, sector="IT")
+    assert one["_fnear"][0][-1] == "P60%"

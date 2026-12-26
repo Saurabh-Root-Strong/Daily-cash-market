@@ -20,6 +20,7 @@ from src.analytics import sector_stance as sst
 from src.analytics import stock_lists as sl
 from src.dashboard.cache.queries import (
     cached_cash_next,
+    cached_delivery_stance,
     cached_fno_latest,
     cached_sector_fno,
     cached_sector_fno_options,
@@ -55,7 +56,7 @@ _HELP = {
               "label 71–87% of days, opposite side 0.1–4%.",
     "Traded value ₹ Cr/day": "Median daily turnover of every stock in the sector over the last 21 sessions "
                              "(an expiry or block-deal spike does not set it).",
-    "Trend stance": "The commodity board's rule, unchanged: the sector's 21-session move, z-scored against its "
+    "Master stance": "The commodity board's rule, unchanged: the sector's 21-session move, z-scored against its "
                     "own trailing year; beyond ±0.25σ it is LONG or SHORT, inside it FLAT. DESCRIPTION, NOT "
                     f"ADVICE: following it sector by sector 2018-26 earned +{_V['excess_10'][0]:.0f}%/yr over the "
                     f"same exposure at t +{_V['excess_10'][1]:.1f} (nothing), and swung from −24% to +34% a year. "
@@ -109,7 +110,7 @@ _SUB_HELP = {
                  "trailing-turnover weights, 20% cap, ₹1 Cr/day floor). Same order: LONG by pressure, SHORT, FLAT. "
                  "Membership is today's map applied to the past.",
     "Traded value ₹ Cr/day": _HELP["Traded value ₹ Cr/day"],
-    "Trend stance": "The same rule as the sector row, on the subsector's own price. Description, not advice.",
+    "Master stance": "The same rule as the sector row, on the subsector's own price. Description, not advice.",
     "Stance held for": _HELP["Stance held for"],
     "Pressure behind it": (
         _HELP["Pressure behind it"].split("**Not a buy")[0]
@@ -144,7 +145,7 @@ _STK_HELP = {
                     "now ('adj.', the printed price beside it). 'Since the flip' = Price now / Stance price − 1. "
                     "'≤' = the run reaches the start of the record: the first price on file.",
     "Traded value ₹ Cr/day": "The stock's median daily turnover over the last 21 sessions.",
-    "Trend stance": "The same rule as the sector, on the stock's own adjusted price (splits, bonuses, demergers "
+    "Master stance": "The same rule as the sector, on the stock's own adjusted price (splits, bonuses, demergers "
                     "taken out): 21-session move z-scored against its own year, ±0.25σ FLAT band. A RECORD: at "
                     f"stock level the direction REVERSED -- LONG stocks then lagged SHORT ones of the same subsector "
                     f"by {_K['own_10'][0]:.2f}% over 10 sessions (t {_K['own_10'][1]:+.1f}). LONG is not a buy.",
@@ -189,20 +190,26 @@ def _join_help(h: dict) -> dict:
 _HELP, _SUB_HELP, _STK_HELP = _join_help(_HELP), _join_help(_SUB_HELP), _join_help(_STK_HELP)
 
 
-NEAR, NEXT = "Near futures | options", "Next futures | options"
+NEAR, NEXT = "Near futures | options | pressure", "Next futures | options | pressure"
 _FNO_HELP = (
-    "**Left = futures, right = options**, read on this row's OWN stocks that have F&O that day (each one a member "
+    "**Futures | options | pressure**, read on this row's OWN stocks that have F&O that day (each one a member "
     "of the sector here; not a copy of the F&O sectors tab, whose NSE indices hold other names).\n\n"
-    "**Futures:** the trend rule on those stocks' futures returns for that month, with the same weights as Trend "
+    "**Futures:** the trend rule on those stocks' futures returns for that month, with the same weights as Master "
     "stance. **Options:** their 'Positions say' over the last 5 sessions, same weights: ≥ +15% net ▲ LONG, "
     "≤ −15% ▼ SHORT, between ■ FLAT; · QUIET = too few of them traded enough to read.\n\n"
+    "**Pressure:** the chance the FUTURES label is still the same 10 sessions from now, from the model the F&O sectors tab "
+    "uses, scored on this row's own stocks (so it can differ from a similar NSE index there). It says how long the "
+    "label lasts, not where price goes. Checked 2023-26 on these sectors: 40% shown → 40 in 100 held, 58% → 57, 72% → 71, "
+    "86% → 88. No percentage = futures ■ FLAT, or too few readings. Options have no percentage "
+    "of their own.\n\n"
     "**— :** fewer than 2 of the row's stocks have F&O, or too little history. A stock new to F&O uses its cash returns for the time before. 'settles today' = that month expires "
     "this session.\n\n"
-    "**Description, not a call.** Futures mostly repeat Trend stance (2023-26: same label 78% of dates, opposite "
+    "**Description, not a call.** Futures mostly repeat Master stance (2023-26: same label 78% of dates, opposite "
     "side 3%). Options mostly repeat the sector's last 5 sessions (rank correlation 0.69) and did not call the next "
     "1, 2 or 5: LONG sectors did no better than SHORT ones, also where futures and options agreed (68 dates).")
-_FNO_STK_HELP = ("**Left = futures, right = options** of this stock's month, exactly as on Index Performance: the "
-                 "trend rule on its future, and its options' 'Positions say' over 5 sessions. '— no futures' = not in "
+_FNO_STK_HELP = ("**Futures | options | pressure** of this stock's month, exactly as on Index Performance: the "
+                 "trend rule on its future, its options' 'Positions say' over 5 sessions, and the chance the FUTURES label is still "
+                 "the same 10 sessions from now (none on ■ FLAT). '— no futures' = not in "
                  "F&O that day. Description, not a call.")
 for _h, _x in ((_HELP, _FNO_HELP), (_SUB_HELP, _FNO_HELP + "\n\nA single-stock subsector shows that stock's own "
                                     "reading."), (_STK_HELP, _FNO_STK_HELP)):
@@ -211,19 +218,19 @@ for _h, _x in ((_HELP, _FNO_HELP), (_SUB_HELP, _FNO_HELP + "\n\nA single-stock s
 
 def _nd_help(level: str, own: str, direction: str) -> str:
     return (
-        f"**The Trend stance rule on the last 5 sessions instead of 21**: {own} 5-session cash-market move against the "
+        f"**The Master stance rule on the last 5 sessions instead of 21**: {own} 5-session cash-market move against the "
         "usual size of its 5-session moves over the past year. Beyond ±0.25σ up = ▲ LONG, down = ▼ SHORT; inside = "
         "■ FLAT. Futures and options are not in it: they have their own two columns.\n\n"
         "**Right of | :** pressure, over 2 sessions: the chance the SAME side still shows 2 sessions from now.\n\n"
         "| Shown | Still the same side 2 sessions later |\n|---|---|\n"
         + "".join(f"| {a} | {b} in 100 |\n" for a, b in zip(cl.STUDY["edges"], cl.STUDY["bands"][level]))
         + f"\n**Not a price forecast.** {direction}\n\n"
-        "Opposite to Trend stance = the last week went against the month. — = under about 6 months of history.")
+        "Opposite to Master stance = the last week went against the month. — = under about 6 months of history.")
 
 
 _HELP[ip.ND] = _nd_help(
     "sector", "the sector's", "Tested 2018-26: LONG sectors beat SHORT ones by 0.07% over the next 2 sessions (t +1.4, "
-    "nothing). Where Trend stance agrees, by 0.15% the next session (t +3.9), but two thirds of that is gone at the "
+    "nothing). Where Master stance agrees, by 0.15% the next session (t +3.9), but two thirds of that is gone at the "
     "next open and the rest is under trading costs.")
 _SUB_HELP[ip.ND] = _nd_help(
     "sub", "the subsector's", "Tested 2018-26 against its own sector: LONG minus SHORT +0.03% over the next 2 sessions "
@@ -231,6 +238,15 @@ _SUB_HELP[ip.ND] = _nd_help(
 _STK_HELP[ip.ND] = _nd_help(
     "stock", "the stock's own", "Tested 2018-26, single stocks tend to give a little back: LONG ones did 0.09% WORSE than "
     "SHORT ones over the next 2 sessions (t −3.3). Under costs, but LONG here is not a buy.")
+
+
+DLV = ip.DLV
+_DLV_BASKET = ("Tested 2018-26: LONG ones beat SHORT ones by about {} over the next 10 sessions, but the same rule WITHOUT delivery "
+               "did as well: the price move does that, not the delivery.")
+for _h, _lv, _x in ((_HELP, "sector", _DLV_BASKET.format("0.3–0.4%")), (_SUB_HELP, "sub", _DLV_BASKET.format("0.3–0.4%")),
+                    (_STK_HELP, "stock", "Tested 2018-26 on single stocks: LONG and SHORT ones did the same over the next 10 "
+                                         "sessions.")):
+    _h[DLV] = ip.dlv_help(_lv, _x)
 
 
 def _fno(day: date) -> dict:
@@ -258,7 +274,7 @@ def _fno_pos(day: date, f: dict) -> dict:
 
 
 def _with_next(t: pd.DataFrame, level: str, day: date, sector: str = "", sub: str = "") -> pd.DataFrame:
-    """`t` with the 5-session cash read of each row. Never breaks the page: unread = '—', the caller's note says why."""
+    """`t` with the 5-session cash read and the delivery stance of each row. Never breaks the page: unread = '—', the caller's note says why."""
     if t is None or t.empty:
         return t
     try:
@@ -266,11 +282,17 @@ def _with_next(t: pd.DataFrame, level: str, day: date, sector: str = "", sub: st
     except Exception as e:                                              # noqa: BLE001 - the other columns stand
         st.caption(f":orange[⚠ Next 1–2 days not read ({type(e).__name__}): the other columns stand]")
         got = {}
-    return t.assign(_nd=[ip._next_cell(got.get(k)) for k in t["sector"].astype(str)])
+    try:
+        dlv = cached_delivery_stance(day, cached_sector_stance_latest(), level, sector, sub)
+    except Exception as e:                                              # noqa: BLE001 - the other columns stand
+        st.caption(f":orange[⚠ Delivery stance not read ({type(e).__name__}): the other columns stand]")
+        dlv = {}
+    keys = t["sector"].astype(str)
+    return t.assign(_nd=[ip._next_cell(got.get(k)) for k in keys], _dlv=[ip._next_cell(dlv.get(k)) for k in keys])
 
 
 def _with_fno(t: pd.DataFrame, level: str, day: date, sector: str | None = None, wait: bool = True) -> pd.DataFrame:
-    """`t` with its near / next futures | options tags. wait=False: futures only, options as '…'."""
+    """`t` with its near / next futures | options | pressure tags. wait=False: futures only, options as '…'."""
     f = _fno(day)
     if not f.get("exp") or t is None or t.empty:
         return t
@@ -285,14 +307,16 @@ def _with_fno(t: pd.DataFrame, level: str, day: date, sector: str | None = None,
         for slot, out in cols.items():
             if one is not None:
                 stance, exp = f["stock"].get((one, slot), (None, None))
+                press = (f.get("press") or {}).get((one, slot))
                 fut = ip._chip(stance) if stance else "— no futures"
                 opt = ip._opt_word(pos, one, exp, fut)
             else:
-                fut, exp = ip._chip(r.get(slot)), f["exp"].get(slot)
+                fut, exp, press = ip._chip(r.get(slot)), f["exp"].get(slot), r.get(f"{slot}_press")
                 m = tuple(s for s in mem if (s, slot) in f["stock"])
                 opt = ("—" if len(m) < sf.MIN_STOCKS else "…" if pos is None
                        else ip._bucket_opt_label(pos, m, exp, {s: mem[s] for s in m}))
-            out.append(ip._fo_tags(fut, opt))
+            press = ip._num(press)
+            out.append(ip._fo_tags(fut, opt) + ([f"P{press:.0%}"] if np.isfinite(press) else []))
     return t.assign(_fnear=cols["near"], _fnext=cols["next"])
 
 
@@ -351,7 +375,7 @@ def _stock_cells(r) -> dict:
             sp += f" (adj.; printed ₹{praw:,.2f})"
     return {"Stock": r.sector, "Price now": now, "Stance price": sp,
             "Traded value ₹ Cr/day": f"₹{tv:,.1f} Cr" if tv < 10 else f"₹{tv:,.0f} Cr",
-            "Trend stance": c["Trend stance"], HP: c[HP], "Since the flip": c["Since the flip"],
+            "Master stance": c["Master stance"], HP: c[HP], "Since the flip": c["Since the flip"],
             "What changed today": " · ".join(flags) if flags else "nothing unusual",
             "vs peers": rel, "Weight in subsector": wt,
             "Today": f"{r.ret1 * 100:+.1f}%" if np.isfinite(r.ret1) else "—",
@@ -412,7 +436,7 @@ def _cells(r, level: str = "sector") -> dict:
     if sub and r.thin and mem:               # a 1-2 stock row IS those stocks: say so in the name
         name += f" · {mem[0]} only" if len(mem) == 1 else f" · {' + '.join(mem)}"
     return {("Subsector" if sub else "Sector"): name,
-            "Traded value ₹ Cr/day": f"₹{r.turn_cr:,.0f} Cr", "Trend stance": stance,
+            "Traded value ₹ Cr/day": f"₹{r.turn_cr:,.0f} Cr", "Master stance": stance,
             HP: held, "Since the flip": since,
             "What changed today": changed, ("vs sector" if sub else "vs market"): rel, "Breadth": brd,
             "Driven by": drv, "21-session move": f"{r.mom * 100:+.1f}%" if np.isfinite(r.mom) else "—",
@@ -455,8 +479,8 @@ def _stock_list(day: date) -> tuple:
 
 
 # fixed widths on the clickable sector table: cut in two around the open sector, both pieces must line up
-_W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 150, "Trend stance": 95, HP: 205,
-      "Since the flip": 140, "What changed today": 270, "vs market": 215,
+_W = {"Sector": 190, "Traded value ₹ Cr/day": 150, ip.ND: 150, "Master stance": 95, HP: 205,
+      NEAR: 240, NEXT: 240, "Since the flip": 140, DLV: 175, "What changed today": 270, "vs market": 215,
       "Breadth": 135, "Driven by": 210, "21-session move": 110, "Signal strength": 105, "Stocks": 70,
       "Subsector": 330, "vs sector": 215,
       "Stock": 110, "Price now": 100, "Stance price": 125, "vs peers": 240, "Weight in subsector": 125,
@@ -478,7 +502,9 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
     if "_under" in t and _cap():
         rows.insert(1, _cap_col(), t["_under"].to_numpy())
     if "_nd" in t:
-        rows.insert(list(rows.columns).index("Trend stance"), ip.ND, list(t["_nd"]))
+        rows.insert(list(rows.columns).index("Master stance"), ip.ND, list(t["_nd"]))
+    if "_dlv" in t:
+        rows.insert(list(rows.columns).index("Since the flip"), DLV, list(t["_dlv"]))
     rows = rows[[c for c in rows if c != ip.TV] + [ip.TV]]
     if "_fnear" in t:
         at = rows.columns.get_loc(HP) + 1
@@ -506,16 +532,16 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
         helps.pop("Price now", None)
     if "_next" in t:                         # back date: the outcome sits beside what was said, no scrolling
         first = [c for c in rows.columns[:1]] + [c for c in rows.columns if c.startswith("Price on") and
-                                                 c not in nx.columns] + [c for c in (ip.ND,) if c in rows] + ["Trend stance", HP] + [c for c in (NEAR, NEXT) if c in rows]
+                                                 c not in nx.columns] + [c for c in (ip.ND,) if c in rows] + ["Master stance", HP] + [c for c in (NEAR, NEXT, DLV) if c in rows]
         first += [c for c in nx.columns if c not in first]
         rows = rows[first + [c for c in rows.columns if c not in first]]
-    rows["Trend stance"] = [[f"F{v}"] for v in rows["Trend stance"]]       # the tag the futures columns use
+    rows["Master stance"] = [[f"F{v}"] for v in rows["Master stance"]]       # the tag the futures columns use
     kw = dict(on_select="rerun", selection_mode="single-row", key=key) if key else {}
     if key and open_name is not None and level in ("sector", "sub"):
         hit = [i for i, x in enumerate(ids) if x == open_name]
         if hit:                               # the open row keeps its tick in the new layout
             kw["selection_default"] = {"selection": {"rows": [hit[0]]}}
-            for c in (ip.ND, NEAR, NEXT):     # the ticked row: its bar on the row's own tint
+            for c in (ip.ND, NEAR, NEXT, DLV):     # the ticked row: its bar on the row's own tint
                 if c in rows:
                     rows.at[hit[0], c] = ip._ticked(rows.at[hit[0], c])
     sty = _style(rows, {"sub": "vs sector", "stock": "vs peers"}.get(level, "vs market"))
@@ -526,9 +552,8 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
                       subset=[_H10])
     return st.dataframe(sty, hide_index=True,
                         width="stretch", height=38 + 35 * len(rows),
-                        column_config={c: ip._tag_col(c, h) if c in (NEAR, NEXT) else
-                                       ip._next_col(c, h, rows[c], _W[c]) if c == ip.ND else
-                                       ip._tag_col(c, h, _W[c]) if c == "Trend stance" else
+                        column_config={c: ip._next_col(c, h, rows[c], _W[c]) if c in (ip.ND, NEAR, NEXT, DLV) else
+                                       ip._tag_col(c, h, _W[c]) if c == "Master stance" else
                                        st.column_config.TextColumn(c, help=h, width=_W.get(c) if key or level == "stock" else None)
                                        for c, h in helps.items() if c in rows}, **kw)
 
@@ -762,7 +787,7 @@ def _found(sym: str, idx: pd.DataFrame, t: pd.DataFrame, d0: pd.Timestamp, lates
             c = _stock_cells(me.iloc[0])
             held, _, press = c[HP].partition(" | ")
             k = int(np.flatnonzero(sb["sector"].astype(str).to_numpy() == sym)[0]) + 1
-            st.markdown(f"**{c['Trend stance']}** · {held} · stance price {c['Stance price']} → "
+            st.markdown(f"**{c['Master stance']}** · {held} · stance price {c['Stance price']} → "
                         f"now {c['Price now']} ({c['Since the flip']}) · pressure {press or '—'} · "
                         f"vs peers {c['vs peers']} · row {k} of {len(sb)} in its subsector, highlighted below")
         row = t[t["sector"].astype(str) == sector]
@@ -790,10 +815,10 @@ def render_board(selected_date: date) -> None:
     p = cached_sector_stance_panel(latest)[0]
     mk = p[p["trade_date"] <= d0].groupby("sector", observed=True).tail(sst.MOM_N)
     mkt = mk.drop_duplicates("trade_date")["mkt"].sum()
-    st.markdown(f"#### Sector by sector — trend stance after the close of {d0:%a %d %b %Y}")
+    st.markdown(f"#### Sector by sector — master stance after the close of {d0:%a %d %b %Y}")
     st.caption(f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
                f"**{n.get('flat', 0)} FLAT** · Nifty 500 over the same 21 sessions: {mkt * 100:+.1f}% · "
-               f"Trend stance is built from each sector's stocks in the NSE cash file (cash prices; futures and options have their own two columns), one update a "
+               f"Master stance is built from each sector's stocks in the NSE cash file (cash prices; futures and options have their own two columns), one update a "
                f"session; its own ₹1 Cr/day floor — the sidebar's Min Traded Value filter applies to the older "
                f"table further down, not here · "
                f":blue[**click a row to open its subsectors**]")
@@ -1003,7 +1028,7 @@ def _backtest(day: date, latest: date, c1, c2) -> None:
 
 _BT_HELP = {
     "Sector": "The sector, in the order the table showed it that day.",
-    "Said then": "Trend stance and pressure on the back date, computed only from data up to that day.",
+    "Said then": "Master stance and pressure on the back date, computed only from data up to that day.",
     "Still the same 10 sessions later?": "What Pressure forecast: is the label the same 10 sessions on? Green = "
                                          "yes, red = no, yellow = same on day 10 but it changed and came back "
                                          "in between. Blank = fewer than 10 sessions yet.",

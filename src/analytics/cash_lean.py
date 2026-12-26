@@ -1,7 +1,7 @@
 """
 Sector Performance's 'Next 1-2 days' column: the page's OWN trend rule on the last 5 sessions.
 
-Trend stance reads the 21-session move of a price built from every stock of the sector in the NSE cash file.
+Master stance reads the 21-session move of a price built from every stock of the sector in the NSE cash file.
 This is the same price, same stocks, same weights, over 5 sessions: the move against the size of the group's own
 usual 5-session move (trailing year), inside +-DEAD of it FLAT, else the side it moved. Zero-centred, so a row whose
 price rose can never read SHORT. No futures or options go in: the F&O sectors tab reads those (basket_lean), and
@@ -24,11 +24,11 @@ H = 2                   # sessions ahead the percentage is counted over
 MIN_FIT = 1000
 # scripts/study_cash_lean.py, 23 Dec 2026, 2018-07..2026-12. LASTING (refit each January, 2020-26, all three levels):
 # AUC .83, said -> held within 5 points everywhere. DIRECTION, LONG minus SHORT against the same day's others:
-#   sectors     next session +9bp t +4.1 (halves +4.0 / +1.5); where Trend stance agrees +15bp t +3.9 (+3.1 / +2.4),
+#   sectors     next session +9bp t +4.1 (halves +4.0 / +1.5); where Master stance agrees +15bp t +3.9 (+3.1 / +2.4),
 #               every year positive -- but 10 of the 15bp are the overnight gap, already gone at the next open;
 #               open to close +5bp t +1.5. Two sessions +7bp t +1.4. Under a 20bp round trip: not a trade.
 #   subsectors  next session +4bp t +2.9, two +3bp t +1.2. Nothing.
-#   stocks      REVERSES: two sessions -8.5bp t -3.3 (against its sector); with Trend stance agreeing -15bp t -4.6.
+#   stocks      REVERSES: two sessions -8.5bp t -3.3 (against its sector); with Master stance agreeing -15bp t -4.6.
 # Turnover above usual behind a sector's move: two sessions +20bp t +3.1 (+2.3 / +2.0), but its next 1 and 5 sessions
 # fail in the second half (+0.6 / +0.5) and it does not show in subsectors or stocks: left out of the rule.
 STUDY = dict(auc=0.83, bands={"sector": (91, 75, 57, 39, 19), "sub": (91, 73, 57, 40, 20), "stock": (90, 71, 56, 38, 18)},
