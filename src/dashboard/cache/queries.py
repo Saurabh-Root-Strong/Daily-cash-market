@@ -1285,6 +1285,23 @@ def cached_cash_next(trade_date: date, latest: date, level: str, sector: str = "
     return cl.reads(f, trade_date, c)
 
 
+@st.cache_data(ttl=_TTL, max_entries=20, show_spinner=False)
+def cached_nifty_sector_weights(trade_date: date, latest: date) -> dict:
+    """{sector: weight % in Nifty 50} on that day: NSE's stock weights (index_weights) under the page's sectors."""
+    from src.analytics import index_stance as xs, index_weights as iw, sector_stance as sst
+    mem = tuple(dict.fromkeys(x for b in xs.basket(trade_date, "NIFTY").get("buckets", {}).values() for x in b))
+    w, _ = iw.weights_on("NIFTY", trade_date, mem)
+    s = cached_sector_stance_panel(latest)[1].drop_duplicates("symbol", keep="last")
+    sec = dict(zip(s["symbol"].astype(str), s["sector"].astype(str)))
+    names = sst._names() if any(x not in sec for x in w) else {}
+    out: dict = {}
+    for x, v in w.items():
+        k = sec.get(x) or sec.get(names.get(x, x))
+        if k:
+            out[k] = out.get(k, 0.0) + v
+    return out
+
+
 @st.cache_resource(max_entries=1, show_spinner=False)
 def cached_delivery_frames(latest: date) -> dict:
     """{"sector" / "sub": delivery_stance frame, "x": every stock's daily figure, "teach": {"sector" / "sub" / "stock":

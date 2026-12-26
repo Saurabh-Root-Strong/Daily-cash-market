@@ -37,6 +37,7 @@ from src.dashboard.cache.queries import (
     cached_stock_stance_board,
     cached_sub_stance_board,
 )
+from src.dashboard.views import big_moves_box
 from src.dashboard.views import index_performance as ip      # its futures | options tags, one look on both pages
 
 _TINT = {"▲ LONG": "background-color:#1f6f43;color:#fff", "▼ SHORT": "background-color:#7a2a2a;color:#fff"}
@@ -491,6 +492,36 @@ def _cap_col_in(rows: pd.DataFrame) -> bool:
     return bool(_cap()) and _cap_col() in rows
 
 
+def _side_starts(stance) -> list:
+    """Row numbers where a new Master stance group starts (LONG, then SHORT, then FLAT); [] when a stance is not in
+    one piece, as a line would then separate nothing."""
+    v = [str(x) for x in stance]
+    at = [i for i in range(1, len(v)) if v[i] != v[i - 1]]
+    return at if len(at) + 1 == len(set(v)) else []
+
+
+def _side_lines(stance, n: int) -> str:
+    """Thin light blue lines between the LONG, SHORT and FLAT rows, laid over the table just above (a table cell has
+    no border setting). Clicks pass through. Sorting by a header moves the rows in the browser only (the title then
+    starts with an arrow), so the script hides the lines until the table is back in its own order."""
+    at = _side_starts(stance)
+    if not at:
+        return ""
+    # the table is 38 + 35 n px high: a 35 px header, then 35 px a row
+    lines = "".join(f'<div style="position:absolute;left:1px;right:1px;top:{35 * (k + 1) - (38 + 35 * n)}px;height:2px;'
+                    'background:#7cc8ff;opacity:.85;pointer-events:none;z-index:1"></div>' for k in at)
+    return f'''<div class="side-lines" style="position:relative;height:0">{lines}</div>
+<script>
+if (!window.__sideLines) window.__sideLines = setInterval(() => {{
+  document.querySelectorAll(".side-lines").forEach(d => {{
+    const box = d.closest('[data-testid="stVerticalBlock"]');
+    const sorted = box && [...box.querySelectorAll('th[role="columnheader"]')].some(h => /^[\u2191\u2193]/.test(h.textContent));
+    d.style.visibility = sorted ? "hidden" : "visible";
+  }});
+}}, 300);
+</script>'''
+
+
 def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_name: str | None = None,
            then: date | None = None):
     """The table; with `key`, rows are clickable (single row) and the selection event is returned.
@@ -550,12 +581,17 @@ def _table(t: pd.DataFrame, level: str = "sector", key: str | None = None, open_
     if _H10 in rows:
         sty = sty.map(lambda v: _H10_TINT.get("mixed" if str(v).startswith("same on day") else str(v), ""),
                       subset=[_H10])
-    return st.dataframe(sty, hide_index=True,
+    box = st.container(gap=None)                 # no gap: the lines are placed from the table's bottom edge
+    ev = box.dataframe(sty, hide_index=True,
                         width="stretch", height=38 + 35 * len(rows),
                         column_config={c: ip._next_col(c, h, rows[c], _W[c]) if c in (ip.ND, NEAR, NEXT, DLV) else
                                        ip._tag_col(c, h, _W[c]) if c == "Master stance" else
                                        st.column_config.TextColumn(c, help=h, width=_W.get(c) if key or level == "stock" else None)
                                        for c, h in helps.items() if c in rows}, **kw)
+    lines = _side_lines(t["stance"], len(rows))
+    if lines:
+        box.html(lines, unsafe_allow_javascript=True)
+    return ev
 
 
 _SEL = "sp_open_sector"       # (None, sector) whose subsectors are open
@@ -816,6 +852,7 @@ def render_board(selected_date: date) -> None:
     mk = p[p["trade_date"] <= d0].groupby("sector", observed=True).tail(sst.MOM_N)
     mkt = mk.drop_duplicates("trade_date")["mkt"].sum()
     st.markdown(f"#### Sector by sector — master stance after the close of {d0:%a %d %b %Y}")
+    big_moves_box.render(d0.date(), latest, dict(zip(t["sector"].astype(str), t["stance"].astype(str))))
     st.caption(f":green[**{n.get('long', 0)} LONG**] · :red[**{n.get('short', 0)} SHORT**] · "
                f"**{n.get('flat', 0)} FLAT** · Nifty 500 over the same 21 sessions: {mkt * 100:+.1f}% · "
                f"Master stance is built from each sector's stocks in the NSE cash file (cash prices; futures and options have their own two columns), one update a "
@@ -835,7 +872,12 @@ def render_board(selected_date: date) -> None:
     st.session_state["_sp_find_idx"] = idx
     if st.session_state.get(_FIND) is not None and (idx.empty or st.session_state[_FIND] not in idx.index):
         st.session_state[_FIND] = None                    # a stock with no print near this date
-    c1, c2, c3, c4, c5 = st.columns([0.85, 1.0, 1.15, 0.6, 1.0], vertical_alignment="bottom")
+    # the line beside the back-date box exists only while a date is in use; otherwise the row closes up
+    if _bt_in_range(st.session_state.get(_BT_KEY), day):
+        c1, c2, c3, c4, c5 = st.columns([0.85, 1.0, 1.15, 0.6, 1.0], vertical_alignment="bottom")
+    else:
+        c1, c3, c4, c5 = st.columns([0.85, 2.15, 0.6, 1.0], vertical_alignment="bottom")
+        c2 = None
     with c5:
         st.segmented_control(
             "Stocks shown", [_ALL, sl.FNO, sl.N500], default=_ALL, key=_LIST, width="stretch",
@@ -968,10 +1010,15 @@ def _next_help(cols: list) -> dict:
 _BT_FIRST = date(2018, 8, 1)
 
 
+def _bt_in_range(v, day: date) -> bool:
+    return v is not None and _BT_FIRST <= v < day
+
+
 def _backtest(day: date, latest: date, c1, c2) -> None:
+    """`c2` = the slot for the line beside the box; None when no date is in use."""
     hi = day - timedelta(days=1)
     v = st.session_state.get(_BT_KEY)
-    if v is not None and not (_BT_FIRST <= v <= hi):
+    if v is not None and not _bt_in_range(v, day):
         st.session_state[_BT_KEY] = None
     pick = c1.date_input(
         "Back date testing", value=None, min_value=_BT_FIRST, max_value=hi, key=_BT_KEY, format="DD/MM/YYYY",
@@ -980,13 +1027,13 @@ def _backtest(day: date, latest: date, c1, c2) -> None:
              "trading date in the sidebar. Clear the box to hide it. Stances exist from 30 Jul 2018; Pressure "
              "from about Mar 2019 (it needs 2,000 known outcomes to fit on) — earlier dates show it as '—'.")
     if pick is None:
-        c2.caption(f"Pick a past date to see what this table said then, and what happened next up to {day:%d %b %Y}.")
         return
     said = cached_sector_stance_board(pick, latest)
     if said is None or said.empty:
         c2.caption(f"No sector reading on or before {pick:%d %b %Y}.")
         return
     d0 = pd.Timestamp(said["trade_date"].iloc[0])
+    c2.caption(f"Below: what this table said on {d0:%d %b %Y}, and what happened next up to {day:%d %b %Y}.")
     rep = cached_sector_stance_replay(d0.date(), day, latest)
     with st.container(border=True):
         st.markdown(f"#### Back date · {d0:%a %d %b %Y} → {day:%a %d %b %Y}")

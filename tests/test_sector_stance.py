@@ -192,3 +192,12 @@ def test_stock_prices_rewrite_since_the_flip_so_the_columns_agree(monkeypatch):
     o = sst._with_prices(b)
     assert np.allclose(o["since"][:2], [0.10, -0.10]) and np.allclose(o["worked"][:2], [0.10, 0.10])
     assert o.loc[2, "since"] == 0.07                       # no price: the return-sum version stays
+
+
+def test_line_only_where_the_stance_group_changes():
+    from src.dashboard.views import sector_stance_board as sb
+    assert sb._side_starts(["long"] * 6 + ["short"] * 14 + ["flat"] * 4) == [6, 20]
+    assert sb._side_starts(["short", "short", "no data"]) == [2]
+    assert sb._side_starts(["long"]) == sb._side_starts([]) == sb._side_starts(["flat", "flat"]) == []
+    assert sb._side_starts(["long", "short", "long"]) == []                    # not grouped: no lines
+    assert sb._side_lines(["long", "short"], 2).count("height:2px") == 1 and sb._side_lines(["long"], 1) == ""
