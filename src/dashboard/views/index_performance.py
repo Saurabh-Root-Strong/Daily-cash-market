@@ -270,8 +270,10 @@ def dlv_help(level: str, direction: str, own: str | None = None, against: str = 
         "minus when it fell, more on a big move.\n\n"
         "▲ LONG = delivery came mostly on rising days (buying side). ▼ SHORT = mostly on falling days. ■ FLAT = no clear side, "
         "or little delivery behind the moves.\n\n"
-        f"**Right of | :** pressure: the chance the SAME side still shows {ds.H} sessions from now. Not a strength of buying.\n\n"
-        f"| Shown | Still the same side {ds.H} sessions later |\n|---|---|\n"
+        f"**Right of | :** pressure: the chance the SAME label still shows {ds.H} sessions from now. Not a strength of buying.\n\n"
+        f"On ■ FLAT: the chance it is still FLAT, {ds.STUDY['flat'][level]} in 100 on average and rarely over 50, as FLAT is a "
+        "narrow band. Low = a LONG or SHORT label is likely soon; it does not say which.\n\n"
+        f"| Shown on LONG / SHORT | Still the same side {ds.H} sessions later |\n|---|---|\n"
         + "".join(f"| {a} | {b} in 100 |\n" for a, b in zip(ds.STUDY["edges"], bands or ds.STUDY["bands"][level]))
         + "\nMost of it is counting: half of today's 10-session window is still in the window 5 sessions on, and sector days "
         "put in random order score almost the same. LONG is the commoner label (sectors: 53 / 28 / 20 in 100 LONG / SHORT / FLAT).\n"
@@ -308,8 +310,9 @@ def _delivery(day: date, lists: dict, stocks: bool = False) -> tuple:
     return {k: _next_cell(got.get(k)) for k in lists}, None
 
 
-def _before_flip(rows: pd.DataFrame, cells: list) -> None:
-    rows.insert(rows.columns.get_loc("Since the flip"), DLV, cells)
+def _put_delivery(rows: pd.DataFrame, cells: list) -> None:
+    at = "Stocks (near)" if "Stocks (near)" in rows else "Since the flip"
+    rows.insert(rows.columns.get_loc(at), DLV, cells)
 
 
 def _chip(s) -> str:
@@ -901,7 +904,7 @@ def _buckets(sym: str, day: date, latest: date, back: bool = False, split: str =
     with st.spinner("Reading the members' delivery…"):
         got, dnote = _delivery(day, {n: (meta.get("cap") or {}).get(n) or dict.fromkeys((meta.get("buckets") or {}).get(n, ()), 1.0)
                                      for n in names})
-    _before_flip(rows, [got[n] for n in names])
+    _put_delivery(rows, [got[n] for n in names])
     if pos.get("_err"):
         st.caption(f":orange[⚠ options not read ({pos['_err']}): the futures blocks stand]")
     state, stem = _ids(sym, split)
@@ -1136,7 +1139,7 @@ def _stock_table(m: pd.DataFrame, opts: dict | None, dlv: dict | None = None) ->
                      for r, c in zip(m.itertuples(), rows[fut])]
         rows = rows.rename(columns={fut: f"{slot.capitalize()} futures | options"})
     if dlv is not None:
-        _before_flip(rows, [dlv.get(s) or _next_cell(None) for s in m["symbol"]])
+        _put_delivery(rows, [dlv.get(s) or _next_cell(None) for s in m["symbol"]])
     sty = rows.style.map(lambda v: fa._OI_TINT.get(str(v), ""), subset=["What OI says"]).format(_WFMT)
     cfg = {}
     w = _squeeze(rows, [c for c in _STK_HELP if c in rows and c != DLV and not c.endswith("futures | options")],
@@ -1363,7 +1366,7 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     with st.spinner("Reading the members' delivery…"):
         dlv, dnote = _delivery(day, {c: (metas[c].get("cap") or {}).get(si.all_label(metas[c])) or dict.fromkeys(mem[c], 1.0)
                                      for c in codes})
-    _before_flip(rows, [dlv[c] for c in codes])
+    _put_delivery(rows, [dlv[c] for c in codes])
 
     def cells(pos):
         out = rows.copy()

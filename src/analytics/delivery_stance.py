@@ -34,7 +34,8 @@ MIN_FIT = 1000
 FIT_CR = 5.0            # Rs Cr/day a stock needs before its readings teach the stocks' percentage
 # scripts/study_delivery_stance.py, 26 Dec 2026, 2018-07..2026-12. The percentage (refit each January, 2020-26): AUC
 # .82 sectors, .83 subsectors, .83 stocks; same on LONG and SHORT within 1 point. Sector days in random order: .80, so nearly
-# all of it is the 5 shared sessions, not persistence. DIRECTION, next 10 sessions, LONG minus SHORT (2018-22 / 2023-26):
+# all of it is the 5 shared sessions, not persistence. FLAT has its own fit: AUC .60 / .62 / .65, by fifths of the
+# reading stocks 17/32/40/46/51% held 16/31/41/47/50%, sectors 16/23/28/32/35% held 14/26/29/33/33%. DIRECTION, next 10 sessions, LONG minus SHORT (2018-22 / 2023-26):
 #   sectors +31bp t 1.6 / +44bp t 2.9, subsectors +43bp t 2.8 / +28bp t 2.7 -- but the same rule with every day counted
 #   as a usual delivery day gives +40 / +42 and +49 / +29: the price move does that, delivery adds nothing to it.
 #   stocks -7bp t -0.7 / -3bp t -0.5: nothing.
@@ -42,6 +43,7 @@ FIT_CR = 5.0            # Rs Cr/day a stock needs before its readings teach the 
 #   24/44/58/72/90%; next 10 sessions on the stance's side +55bp t 1.6 / +27bp t 1.7.
 STUDY = dict(bands={"sector": (91, 72, 59, 44, 23), "sub": (91, 73, 58, 43, 23), "stock": (92, 76, 59, 41, 20),
                     "index": (90, 72, 58, 44, 24)},
+             flat={"sector": 27, "sub": 28, "stock": 37},
              index_text="Tested 2020-26 on today's members and weights applied back: over the next 10 sessions the index "
                         "buckets went the stance's way by 0.3-0.5% on average, within luck (t 1.6 and 1.7 in the two "
                         "halves).",
@@ -110,47 +112,56 @@ def frame(x: pd.DataFrame) -> dict:
     """{"m", "z", "side", "head", "keep", "held"}, each like `x` (sessions down, names across).
 
     side  1 / -1 / 0, NaN = not read (no figure today, under N_MIN in the window, or too little history)
-    keep  the sessions that will STILL be in the window H sessions on, signed by the side
-    held  1 if the same side shows H sessions later, NaN until that is on record"""
+    head  how far past the FLAT band; on FLAT how far from the middle of it (0 to DEAD)
+    keep  the sessions that will STILL be in the window H sessions on, signed by the side; on FLAT their size
+    held  1 if the same label shows H sessions later, NaN until that is on record"""
     x = x.astype("float64")
     m = x.rolling(N, min_periods=N_MIN).mean()
     sd = m.rolling(Z_WIN, min_periods=Z_MIN).std()
     sd = sd.where(sd > 1e-9)
     z = (m / sd).where(x.notna())
     side = np.sign(z).where(z.abs() >= DEAD, 0.0).where(z.notna())
-    keep = x.rolling(N - H, min_periods=N - H - 2).sum() / N / sd * side
-    fut = side.shift(-H)
-    return {"m": m, "z": z, "side": side, "head": np.log1p((z.abs() - DEAD).clip(0, 6)), "keep": keep.clip(-6, 6),
-            "held": (fut == side).astype(float).where(fut.notna() & (side.abs() == 1))}
+    lean = x.rolling(N - H, min_periods=N - H - 2).sum() / N / sd
+    fut, flat = side.shift(-H), side == 0
+    return {"m": m, "z": z, "side": side, "head": np.log1p((z.abs() - DEAD).clip(0, 6)).mask(flat, z.abs()),
+            "keep": (lean * side).mask(flat, lean.abs()).clip(-6, 6),
+            "held": (fut == side).astype(float).where(fut.notna() & side.notna())}
 
 
 def teach(f: dict, ok: Optional[pd.DataFrame] = None) -> dict:
-    """The readings the percentage may learn from, packed: session number, [head, keep, 1 if LONG], outcome.
+    """The readings the percentage may learn from, packed: session number, [head, keep, side], outcome.
     `ok` = where a basket had enough stocks (or a stock enough turnover)."""
     y, a, b, s = (f[c].to_numpy() for c in ("held", "head", "keep", "side"))
     m = np.isfinite(y) & np.isfinite(a) & np.isfinite(b)
     if ok is not None:
         m &= ok.reindex(index=f["side"].index, columns=f["side"].columns).fillna(False).to_numpy(dtype=bool)
     return {"index": f["side"].index, "row": np.nonzero(m)[0].astype("int32"), "y": y[m].astype("int8"),
-            "X": np.column_stack([a[m], b[m], s[m] > 0]).astype("float32")}
+            "X": np.column_stack([a[m], b[m], s[m]]).astype("float32")}
 
 
 def model(f: dict, day, ok: Optional[pd.DataFrame] = None) -> Optional[np.ndarray]:
     """Chance-of-lasting fit on readings whose outcome was known by `day`; None when too few. `f`: a frame or its
     `teach`. The side is in the fit: the market rose over these years, so a LONG label lasts longer than an equally
-    clear SHORT one. Without it SHORT showed 62% and held 53% (26 Dec 2026 audit)."""
+    clear SHORT one. Without it SHORT showed 62% and held 53% (26 Dec 2026 audit).
+
+    Seven numbers: four for LONG / SHORT, then three for FLAT, which is a fit of its own (a label in the middle lasts
+    when it is near the middle and the sessions that stay are small); NaN = too few FLAT readings yet."""
     t = f if "row" in f else teach(f, ok)
     k = int(np.searchsorted(t["row"], int(t["index"].searchsorted(pd.Timestamp(day), "right")) - H, "left"))
-    if k < MIN_FIT or np.unique(t["y"][:k]).size < 2:
-        return None
-    c = logit_fit(t["X"][:k], t["y"][:k])
-    return c if np.all(np.isfinite(c)) else None
+    X, y = t["X"][:k], t["y"][:k]
+    flat = X[:, 2] == 0
+
+    def fit(m, F):
+        return logit_fit(F[m], y[m]) if m.sum() >= MIN_FIT and np.unique(y[m]).size == 2 else np.full(F.shape[1] + 1, np.nan)
+    c = fit(~flat, np.column_stack([X[:, :2], X[:, 2] > 0]))
+    return np.concatenate([c, fit(flat, X[:, :2])]) if np.all(np.isfinite(c)) else None
 
 
 def press(head, keep, side, c: Optional[np.ndarray]):
     if c is None:
         return np.full(np.shape(head), np.nan)
-    z = c[0] + c[1] * np.asarray(head) + c[2] * np.asarray(keep) + c[3] * (np.asarray(side) > 0)
+    head, keep, side = np.asarray(head), np.asarray(keep), np.asarray(side)
+    z = np.where(side == 0, c[4] + c[5] * head + c[6] * keep, c[0] + c[1] * head + c[2] * keep + c[3] * (side > 0))
     return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
 
 
@@ -162,7 +173,7 @@ def reads(f: dict, day, c: Optional[np.ndarray]) -> dict:
     x = {k: f[k].loc[day] for k in ("side", "head", "keep", "z")}
     p = pd.Series(press(x["head"], x["keep"], x["side"], c), index=x["side"].index)
     return {str(n): ({"word": "no data"} if not np.isfinite(s) else
-                     {"word": WORD[int(s)], "press": float(p[n]) if s else np.nan, "z": float(x["z"][n])})
+                     {"word": WORD[int(s)], "press": float(p[n]), "z": float(x["z"][n])})
             for n, s in x["side"].items()}
 
 

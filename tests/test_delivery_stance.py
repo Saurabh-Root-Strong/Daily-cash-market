@@ -89,7 +89,7 @@ def test_model_learns_only_from_known_outcomes():
     y = x.copy()
     y.iloc[401:] = 9.0
     a, b = (ds.model(ds.frame(v), DAYS[400]) for v in (x, y))
-    assert a is not None and np.allclose(a, b)
+    assert a is not None and np.isfinite(a[:4]).all() and np.allclose(a, b, equal_nan=True)
 
 
 def test_column_sits_before_since_the_flip_and_never_breaks_the_page(monkeypatch):
@@ -132,8 +132,11 @@ def test_index_performance_help_has_the_column_before_since_the_flip():
     ip = sb.ip
     assert all(ip.DLV in h for h in (ip._HELP, ip._OWN_HELP, ip._STK_HELP, ip._SEC_BHELP, ip._SEC_HELP))
     t = pd.DataFrame({"Stance": ["x"], "Since the flip": [1.0], "Pressure": [2]})
-    ip._before_flip(t, [["F—"]])
+    ip._put_delivery(t, [["F—"]])
     assert list(t) == ["Stance", ip.DLV, "Since the flip", "Pressure"]
+    t = pd.DataFrame({"Stance": ["x"], "Stocks (near)": ["y"], "Since the flip": [1.0]})
+    ip._put_delivery(t, [["F—"]])
+    assert list(t) == ["Stance", ip.DLV, "Stocks (near)", "Since the flip"]
 
 
 def test_percentage_is_right_on_each_side_not_only_on_average():
@@ -149,7 +152,7 @@ def test_percentage_is_right_on_each_side_not_only_on_average():
 def test_packed_readings_give_the_same_fit_and_stop_at_the_day():
     f = ds.frame(pd.DataFrame(np.random.default_rng(3).normal(0, 1, (500, 12)), index=DAYS))
     t = ds.teach(f)
-    assert np.allclose(ds.model(t, DAYS[400]), ds.model({k: v.iloc[:401] for k, v in f.items()}, DAYS[400]), atol=1e-4)
+    assert np.allclose(ds.model(t, DAYS[400]), ds.model({k: v.iloc[:401] for k, v in f.items()}, DAYS[400]), atol=1e-4, equal_nan=True)
     assert ds.model(t, DAYS[130]) is None and ds.model(t, DAYS[0] - pd.Timedelta(days=9)) is None
 
 
@@ -195,3 +198,18 @@ def test_missed_delivery_file_is_fetched_again(monkeypatch):
     monkeypatch.setattr(o.time, "sleep", lambda s: None)
     o._fill_supplementary_gaps(None, Repo())
     assert done == [days[1]]
+
+
+def test_flat_has_its_own_percentage_and_leaves_long_and_short_alone():
+    f = ds.frame(pd.DataFrame(np.random.default_rng(4).normal(0, 1, (500, 80)), index=DAYS))
+    c = ds.model(f, DAYS[-1])
+    flat, y = (f["side"] == 0).to_numpy(), f["held"].to_numpy()
+    p = ds.press(f["head"], f["keep"], f["side"], c)
+    m = flat & np.isfinite(p) & np.isfinite(y)
+    assert m.sum() > 1000 and abs(p[m].mean() - y[m].mean()) < .02
+    assert ds.press(.02, .05, 0, c) > ds.press(.24, 1.5, 0, c)                # settled in the middle lasts longer
+    few = np.r_[c[:4], [np.nan] * 3]                                          # too few FLAT readings yet
+    assert np.isnan(ds.press(.02, .05, 0, few)) and ds.press(1., 1., 1, few) == ds.press(1., 1., 1, c)
+    got = [r for r in ds.reads(f, DAYS[-1], c).values() if r["word"] == "flat"]
+    assert got and all(0 < r["press"] < 1 for r in got)
+    assert sb.ip._next_cell({"word": "flat", "press": .31}) == ["F■ FLAT", "P31%"]

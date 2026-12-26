@@ -112,7 +112,12 @@ def main() -> None:
         sec_fits = fits if lv == "sector" else sec_fits
         for q, c in fits.items():
             P[yr == q] = ds.press(H0[yr == q], K0[yr == q], fr["side"].to_numpy()[yr == q], c)
-        yy = np.where(ok, fr["held"], np.nan)
+        yy, lab = np.where(ok, fr["held"], np.nan), fr["side"].to_numpy()
+        z0 = np.isfinite(P) & np.isfinite(yy) & (lab == 0)
+        q = np.digitize(P[z0], np.quantile(P[z0], [.2, .4, .6, .8]))
+        print(f"B {lv:6s} FLAT n {z0.sum():,} AUC {auc(P[z0], yy[z0]):.3f}  " + "  ".join(
+            f"{P[z0][q == k].mean():.0%}->{yy[z0][q == k].mean():.0%}" for k in range(5)))
+        yy = np.where(lab == 0, np.nan, yy)
         m = np.isfinite(P) & np.isfinite(yy)
         q = np.digitize(P[m], [.35, .5, .65, .8])
         print(f"B {lv:6s} n {m.sum():,} AUC {auc(P[m], yy[m]):.3f}  " + "  ".join(
@@ -134,6 +139,11 @@ def main() -> None:
     H0, K0, yy, P = fr["head"].to_numpy(), fr["keep"].to_numpy(), fr["held"].to_numpy(), np.full(side.shape, np.nan)
     for q, c in sec_fits.items():
         P[yr == q] = ds.press(H0[yr == q], K0[yr == q], side[yr == q], c)
+    z0 = np.isfinite(P) & np.isfinite(yy) & (side == 0)
+    q = np.digitize(P[z0], np.quantile(P[z0], [.2, .4, .6, .8]))
+    print(f"D FLAT n {z0.sum():,} AUC {auc(P[z0], yy[z0]):.3f}  " + "  ".join(
+        f"{P[z0][q == k].mean():.0%}->{yy[z0][q == k].mean():.0%}" for k in range(5)))
+    yy = np.where(side == 0, np.nan, yy)
     idx = np.array([k[0] in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") for k in W])
     for tag, cols in (("index buckets", idx), ("F&O sector baskets", ~idx), ("all", np.ones(len(idx), bool))):
         m = np.isfinite(P) & np.isfinite(yy) & cols[None, :]
