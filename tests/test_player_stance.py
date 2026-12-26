@@ -214,3 +214,24 @@ def test_detail_text(s, n, want):
     from src.dashboard.views.player_stance_table import detail_text
     r = {"name": "FII", "short_view": s, "view": n, "nifty": None}
     assert want in detail_text(r)[0]
+
+
+def test_page_order_table_then_fii_futures_then_fii_options(monkeypatch):
+    """The user's order (26 Dec 2026): player table, graph A1, graph A2, then everything else."""
+    from datetime import date as D
+    from src.dashboard.cache import queries as q
+    from src.dashboard.views import big_players_page as bp, fao_tracker as ft
+    from src.dashboard.views import player_back_date as pbd, player_stance_table as pst
+    seen = []
+    pb = {"legs": [1], "books": {"fut": {}, "opt": {}}}
+    monkeypatch.setattr(q, "cached_player_actions", lambda d: {"data_date": d})
+    monkeypatch.setattr(q, "cached_scenario_playbook", lambda d: pb)
+    monkeypatch.setattr(pbd, "pick_date", lambda d: d)
+    monkeypatch.setattr(ft, "_render_data_freshness", lambda *a: None)
+    monkeypatch.setattr(pst, "render_player_stance", lambda d: seen.append("table"))
+    monkeypatch.setattr(bp, "_book_view", lambda p, k: k)
+    monkeypatch.setattr(bp, "_render_book_graph", lambda k, number: seen.append(f"{number} {k}"))
+    monkeypatch.setattr(bp, "render_today", lambda *a: seen.append("today"))
+    monkeypatch.setattr(bp, "render_playbook", lambda p: seen.append("playbook"))
+    ft.render(D(2026, 12, 24))
+    assert seen == ["table", "A1 fut", "A2 opt", "today", "playbook"]

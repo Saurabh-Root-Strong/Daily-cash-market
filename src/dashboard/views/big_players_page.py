@@ -2,6 +2,7 @@
 Big Players (F&O) — redesigned page body (2026-11-14).
 
 Reading order, top to bottom:
+  0. PLAYER TABLE, then graphs A1 (FII in index futures) and A2 (FII in index options)
   1. TODAY AT A GLANCE   one sentence, four player tiles, who-bought-from-whom chart
   2. a section switch    (only the chosen section renders — keeps the page fast)
        🧭 Scenario Playbook   today's scenario + what every scenario was followed by
@@ -274,6 +275,22 @@ def _options_chart(a: dict) -> go.Figure:
 
 
 # ══════════════════════════════════════════════════════════════ 2. PLAYBOOK
+def render_fii_graphs(pb: dict | None) -> None:
+    """Graphs A1 (index futures) and A2 (index options), straight under the player table (user, 26 Dec 2026)."""
+    if not pb or pb.get("error"):
+        st.info((pb or {}).get("error") or "No history to draw the FII graphs.")
+        return
+    if not pb.get("legs"):
+        st.info("Not enough history to draw swings.")
+        return
+    for i, key in enumerate(_book_keys(pb)):
+        _render_book_graph(_book_view(pb, key), number=f"A{i + 1}")
+
+
+def _book_keys(pb: dict) -> tuple:
+    return ("fut", "opt") if pb.get("books") else ("fut",)
+
+
 def render_playbook(pb: dict) -> None:
     section_title("2", "Scenario Playbook — who drove each swing, and what it means now",
                   f"Part A maps every rally and fall of the last year to what FII did during it. "
@@ -334,12 +351,13 @@ def _book_compare(pb: dict) -> None:
     if fz is not None and oz is not None and ((fz >= 90) != (oz >= 90) or (fz <= 10) != (oz <= 10)):
         st.caption(
             f"The two books disagree on how extreme FII is today ({_ord(fz)} vs {_ord(oz)} percentile). "
-            "Switch between them below to see each book's own swing record. Measured over 2018–2026: for "
+            "The two tabs below hold each book's own swing record. Measured over 2018–2026: for "
             "warning of BOTTOMS the options book has the stronger record; for TOPS neither book is reliable.")
 
 
 def _render_swings(pb: dict) -> None:
     st.markdown("#### A · Every swing of the last year — and whether FII was behind it")
+    st.caption("Graphs A1 (index futures) and A2 (index options) are at the top of the page, under the player table.")
     _book_compare(pb)
     if not pb.get("legs"):
         st.info("Not enough history to draw swings.")
@@ -349,9 +367,7 @@ def _render_swings(pb: dict) -> None:
                 unsafe_allow_html=True)
     c2.markdown(_chips(["FII-backed fall", "FII buying the dip", "Fall, FII on sidelines"]),
                 unsafe_allow_html=True)
-    keys = ("fut", "opt") if pb.get("books") else ("fut",)
-    for i, key in enumerate(keys):
-        _render_book_graph(_book_view(pb, key), number=f"A{i + 1}")
+    keys = _book_keys(pb)
     if pb.get("books"):
         _render_turn_levels(pb)
         tabs = st.tabs([f"📊 {pb['books'][k]['name']} — swing statistics" for k in keys])

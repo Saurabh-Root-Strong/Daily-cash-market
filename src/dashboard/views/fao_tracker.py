@@ -2314,6 +2314,9 @@ def render(selected_date: date) -> None:
         pbd.render_next(selected_date, day, stance)
     st.divider()
 
+    bp.render_fii_graphs(pb)                       # order set by the user: table, A1, A2, then the rest
+    st.divider()
+
     bp.render_today(acts, pb, stance)
     st.divider()
 
