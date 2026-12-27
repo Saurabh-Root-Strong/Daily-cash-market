@@ -19,14 +19,20 @@ Why a share of the whole market and not contracts:
 
 Options are read on 5-session sums, so each reading holds one full weekly-expiry cycle.
 
-  trend  = change in the share over TREND_N sessions, against its own trailing-year size
+  trend  = change in the share over about TREND_N sessions, against its own trailing-year size
            (z, not demeaned: the label can never point against what the player actually did)
   recent = the same over RECENT_N sessions
+  futures only: the trend window always holds exactly ONE monthly expiry (`cycle_base`). Expired contracts
+  leave every book in one evening and move the share 3-4 times a normal day. 21 sessions hold one expiry on 87%
+  of days, none in long months, two in short ones; there all labels jumped together with nobody trading.
+  23 Dec 2026: FII SELLING -> FLAT, Pro SELLING -> BUYING, Client BUYING -> FLAT, all back the next day.
   within +-DEAD of zero = flat
   a futures label that points against the contracts really added or cut (one lot size) = flat:
   at monthly expiry the whole book shrinks, so a short nobody touched grows as a share. 30 Dec 2025:
   FII net +639 contracts in 5 sessions, share says "selling". It hits 3% of FII's 5-session labels,
   always on small changes. Options have no such check: their raw changes are settlement every week.
+  the same when it points against what was done on the trading days, expiry days left out: a side that comes
+  only from contracts expiring is nobody's buying or selling.
 
 Everything is computed from rows dated <= as_of. The labels describe positions; what they are
 worth as a forecast is in STUDY (scripts/study_player_stance.py).
@@ -49,6 +55,8 @@ Z_WIN, Z_MIN = 250, 120
 STALE_DAYS = {TREND_N: 45, RECENT_N: 14}     # the window spans more calendar days than this = a gap
 OPT_EXPIRY_DROP = -15.0   # % fall of the market's open option contracts in one session = an expiry. Since 2022
                           # no session without an index-option expiry fell this far (0 of ~640)
+FUT_EXPIRY_DROP = -13.0   # the same for futures. On top of the calendar: on six days since 2018, all just after an
+                          # expiry and five of them at the start of April, the book fell late (1 Apr 2024: -34%)
 PRESS_H = 10
 PRESS_MIN_FIT = 1000
 TINY = 2.0      # % of all open option contracts: a book under this says nothing about a view
@@ -58,11 +66,11 @@ F = ["lhead", "slope", "recent_back"]
 # same walk-forward rows, so it is a calibration, not an independent result.
 SHRINK = {"fut": 1.0, "opt": 0.6}
 
-# scripts/study_player_stance.py, 23 Dec 2026, 2,219 sessions Jan 2018 - 22 Dec 2026.
-STUDY = {"auc": {"fut": 0.71, "opt": 0.66}, "base": {"fut": 0.52, "opt": 0.53},
-         "direction_tests": 64, "direction_best_t": 2.7,
-         "fii_hit_10": {"fut": 53, "opt": 55}, "corr_past": {"fut": 0.57, "opt": 0.47},
-         "short_auc": {"fut": 0.80, "opt": 0.89}}     # 5-session side still showing 2 sessions on
+# scripts/study_player_stance.py, 27 Dec 2026 (one-expiry window), 2,221 sessions Jan 2018 - 24 Dec 2026.
+STUDY = {"auc": {"fut": 0.70, "opt": 0.66}, "base": {"fut": 0.50, "opt": 0.53},
+         "direction_tests": 64, "direction_best_t": 2.6,
+         "fii_hit_10": {"fut": 55, "opt": 55}, "corr_past": {"fut": 0.57, "opt": 0.47},
+         "short_auc": {"fut": 0.78, "opt": 0.89}}     # 5-session side still showing 2 sessions on
 
 
 def _shares(wide: dict) -> tuple[dict, dict, dict]:
@@ -97,30 +105,80 @@ def _label(z: pd.Series) -> pd.Series:
                      index=z.index)
 
 
-def _zchg(s: pd.Series, n: int) -> tuple[pd.Series, pd.Series]:
-    """Change over n sessions, and the same in units of its own trailing-year size (root mean square)."""
-    d = s.diff(n)
-    span = pd.Series(s.index, index=s.index).diff(n).dt.days
+def fut_settled(wide: dict, ok: pd.Series, exp) -> pd.Series:
+    """True on sessions whose futures changes include contracts that simply expired."""
+    good = ok.index[ok]
+    out = pd.Series(False, index=ok.index)
+    exp = pd.DatetimeIndex([] if exp is None else exp)
+    if len(good):
+        exp = exp[(exp >= good[0]) & (exp <= good[-1])]
+        out[good[good.searchsorted(exp)]] = True            # no file that day: the next file carries it
+        tot = sum(_lot_adjust(wide[p]["fut_idx_long"]) for p in PLAYER_ORDER).reindex(good)
+        out[good[(100 * tot.pct_change(fill_method=None) <= FUT_EXPIRY_DROP).to_numpy()]] = True
+    return out
+
+
+def cycle_base(settled: pd.Series, n: int = TREND_N) -> np.ndarray:
+    """For each session, the position it is compared with: n sessions back, moved so that exactly one expiry lies
+    between the two. -1 = not enough history. Expiry sessions within 5 of each other are one expiry."""
+    hit = np.flatnonzero(settled.to_numpy())
+    runs: list[list[int]] = []
+    for i in hit:
+        if runs and i - runs[-1][1] <= 5:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    base = np.arange(len(settled)) - n
+    for t in range(n, len(settled)):
+        seen = [r for r in runs if r[0] <= t]
+        inside = [r for r in seen if r[1] > base[t]]
+        if len(inside) >= 2:
+            base[t] = inside[-2][1]
+        elif seen and t - seen[-1][0] <= 2 * n:              # older than that = the calendar has a hole: plain n
+            base[t] = min(base[t], max(seen[-1][0] - 1, 0))
+    return np.maximum(base, -1)
+
+
+def _since(s: pd.Series, base: np.ndarray) -> pd.Series:
+    """s minus its value at each session's base."""
+    v = s.to_numpy(dtype=float)
+    return pd.Series(np.where(base >= 0, v - v[np.maximum(base, 0)], np.nan), index=s.index)
+
+
+def _zchg(s: pd.Series, n: int, base: np.ndarray | None = None) -> tuple[pd.Series, pd.Series]:
+    """Change over n sessions (or since `base`), and the same in units of its own trailing-year size (root mean square)."""
+    base = np.maximum(np.arange(len(s)) - n, -1) if base is None else base
+    d = _since(s, base)
+    span = _since(pd.Series((s.index - s.index[0]).days if len(s) else [], index=s.index), base)
     d = d.where(span <= STALE_DAYS[n])
     size = np.sqrt((d ** 2).rolling(Z_WIN, min_periods=Z_MIN).mean())
     return d, d / size.where(size > 1e-9)
 
 
-def build(wide: dict) -> dict:
-    """{(player, book): frame} -- one row per session with share, net, z, label and the recent read."""
+def build(wide: dict, exp=None) -> dict:
+    """{(player, book): frame} -- one row per session with share, net, z, label and the recent read.
+    exp = the monthly futures expiry dates (_load gives them); `base` = the position the trend is measured from."""
     share, net, ok = _shares(wide)
+    settled = fut_settled(wide, ok["fut"], exp)
+    n = np.arange(len(settled))
+    plain, cyc = np.maximum(n - TREND_N, -1), cycle_base(settled)
     out = {}
     for k, s in share.items():
-        d, z = _zchg(s, TREND_N)
+        base = cyc if k[1] == "fut" else plain
+        d, z = _zchg(s, TREND_N, base)
         d5, z5 = _zchg(s, RECENT_N)
         lab, lab5 = _label(z), _label(z5)
         if k[1] == "fut":
             w = wide[k[0]]
             real = _lot_adjust(w["fut_idx_long"]) - _lot_adjust(w["fut_idx_short"])
-            lab = lab.mask((d * real.diff(TREND_N) <= 0) & lab.isin(["up", "down"]), "flat")
-            lab5 = lab5.mask((d5 * real.diff(RECENT_N) <= 0) & lab5.isin(["up", "down"]), "flat")
+            real = real.where(ok["fut"])
+            traded = real.ffill().diff().mask(settled, 0.0).cumsum()      # expiry days left out
+            b5 = np.maximum(n - RECENT_N, -1)
+            for c in (real, traded):
+                lab = lab.mask((d * _since(c, base) <= 0) & lab.isin(["up", "down"]), "flat")
+                lab5 = lab5.mask((d5 * _since(c, b5) <= 0) & lab5.isin(["up", "down"]), "flat")
         out[k] = pd.DataFrame({"net": net[k], "share": s, "chg": d, "z": z, "stance": lab,
-                               "chg5": d5, "z5": z5, "recent": lab5, "ok": ok[k[1]]})
+                               "chg5": d5, "z5": z5, "recent": lab5, "ok": ok[k[1]], "base": base})
     return out
 
 
@@ -255,7 +313,7 @@ def get_player_stance(as_of: date) -> dict:
     if got is None:
         return {"error": "No participant or Nifty data on or before that date."}
     wide, px, exp = got
-    fr = build(wide)
+    fr = build(wide, exp)
     idx = fr["FII", "fut"].index
     if not len(idx):
         return {"error": "No participant rows on a Nifty session."}
@@ -311,9 +369,11 @@ def get_player_stance(as_of: date) -> dict:
                                                     r["fut"]["net"] or 0, r["opt"]["net"] or 0)
         real = _lot_adjust(w["fut_idx_long"]) - _lot_adjust(w["fut_idx_short"])
         # contracts added or cut, in the lot size of the day shown
-        lots = {n: lot_change(idx[-1 - n], d0) if len(idx) > n else "" for n in (RECENT_N, TREND_N)}
-        r["net_chg"] = {n: _num(real.diff(n).iloc[-1]) for n in lots}
+        at = {RECENT_N: len(idx) - 1 - RECENT_N, TREND_N: int(fr[p, "fut"]["base"].iloc[-1])}
+        lots = {n: lot_change(idx[i], d0) if i >= 0 else "" for n, i in at.items()}
+        r["net_chg"] = {n: _num(real.iloc[-1] - real.iloc[i]) if i >= 0 else None for n, i in at.items()}
         r["net_lot"] = lots
+        r["trend_n"] = len(idx) - 1 - at[TREND_N] if at[TREND_N] >= 0 else TREND_N    # sessions the futures trend spans
         r["nifty"] = nifty_after(fr[p, "fut"]["recent"], px)
         rows.append(r)
     return {"data_date": d0.date(), "rows": rows, "complete": all(bool(fr["FII", b]["ok"].iloc[-1]) for b in BOOKS),

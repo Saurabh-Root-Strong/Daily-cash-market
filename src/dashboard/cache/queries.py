@@ -561,6 +561,13 @@ def cached_index_levels(trade_date: date, symbol: str, lot, lots: dict) -> dict:
     return get_levels(trade_date, symbol, lot, lots)
 
 
+@st.cache_data(ttl=_TTL, max_entries=20, show_spinner=False)
+def cached_index_weekly(trade_date: date, symbol: str, lot, latest: date, weeks: int) -> dict:
+    """One index week by week (price + open interest, option trades) and its main trend."""
+    from src.analytics.index_weekly import get_index_weekly
+    return get_index_weekly(trade_date, symbol, cached_stance_panel(latest), lot, weeks)
+
+
 @st.cache_data(ttl=_TTL, max_entries=2)
 def cached_options_lean_frame(inst: str) -> pd.DataFrame:
     """Past 'next 1-2 days' reads with outcomes (built by scripts/study_options_stance.py lean)."""
@@ -1066,21 +1073,36 @@ def cached_positioning_cycle(as_of: date) -> dict:
 
 @st.cache_data(ttl=_TTL, show_spinner=False)
 def cached_player_actions(as_of: date) -> dict:
-    """What each F&O participant did on the latest session <= as_of."""
+    """What each F&O participant did on the latest session <= as_of, and whether it was a monthly expiry."""
     from src.analytics.big_players import get_player_actions
     return get_player_actions(as_of)
 
 
 @st.cache_data(ttl=_TTL, show_spinner=False)
 def cached_player_stance(as_of: date) -> dict:
-    """FII / Pro / Client / DII: stance, how long it has stood, chance it lasts."""
+    """FII / Pro / Client / DII: stance over one expiry cycle, how long it has stood, chance it lasts."""
     from src.analytics.player_stance import get_player_stance
     return get_player_stance(as_of)
 
 
 @st.cache_data(ttl=_TTL, show_spinner=False)
+def cached_player_weekly(as_of: date, weeks: int) -> dict:
+    """Each player's position week by week and day by day, and whether its main trend is building or being undone.
+    Expiry days and contracts that only expired get no side."""
+    from src.analytics.player_weekly import get_player_weekly
+    return get_player_weekly(as_of, weeks)
+
+
+@st.cache_data(ttl=_TTL, show_spinner=False)
+def cached_player_legs(as_of: date) -> dict:
+    """The parts of each player's position: longs / shorts, calls and puts bought / sold, all history."""
+    from src.analytics.player_legs import get_player_legs
+    return get_player_legs(as_of)
+
+
+@st.cache_data(ttl=_TTL, show_spinner=False)
 def cached_player_replay(d0: date, day: date) -> dict:
-    """Back date: what became of each player's label shown on d0, and what Nifty did, up to `day`."""
+    """Back date: what became of each player's label (one expiry cycle) shown on d0, and what Nifty did, up to `day`."""
     from src.analytics.player_replay import get_player_replay
     return get_player_replay(d0, day)
 

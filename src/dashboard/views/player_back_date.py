@@ -25,7 +25,7 @@ _NIFTY_HELP = ("Nifty from the NEXT session's open (NSE publishes the file in th
                "someone is on the right side every time: one date proves nothing.")
 HELP = {
     C_BOOK: "Player and which book. DII options are left out when they are too small to read.",
-    C_TREND: "The 21-session stance and its pressure, exactly as the table above showed it that evening.",
+    C_TREND: "The normal-view stance (about 21 sessions) and its pressure, exactly as the table above showed it that evening.",
     C_T10: f"What the pressure % was forecasting: does the same label show {PRESS_H} sessions on? ✅ yes · ❌ no · "
            "🟡 yes, but it changed and came back in between. Then the day it really ended.",
     C_N10: _NIFTY_HELP,

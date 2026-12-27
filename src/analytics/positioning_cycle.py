@@ -260,10 +260,18 @@ def expiry_calendar(as_of: date, sessions: pd.DatetimeIndex | None = None) -> se
     first = None
     try:
         ex = query_dataframe(
-            """SELECT DISTINCT expiry_date FROM fno_bhavcopy
-               WHERE symbol = 'NIFTY' AND instrument = 'FUTIDX' AND expiry_date <= ?""", [as_of])
+            """SELECT expiry_date, max(trade_date) AS last_seen FROM fno_bhavcopy
+               WHERE symbol = 'NIFTY' AND instrument = 'FUTIDX' AND expiry_date <= ? AND trade_date <= ?
+               GROUP BY expiry_date""", [as_of, as_of])
         if not ex.empty:
-            e = pd.to_datetime(ex["expiry_date"])
+            # a contract NSE moved to another day keeps its old date on the older rows (29 Jun 2023 -> 28 Jun,
+            # 25 Sep 2025 -> 30 Sep). It is the one that stopped trading early: a real one trades to its last day.
+            ex = ex.apply(pd.to_datetime).sort_values(["last_seen", "expiry_date"], ascending=False)
+            e = []
+            for x in ex.itertuples():
+                if (x.expiry_date - x.last_seen).days <= 7 and all(abs((x.expiry_date - k).days) > 14 for k in e):
+                    e.append(x.expiry_date)
+            e = pd.Series(e)
             out |= set(e.dt.date)
             first = e.min()
     except Exception:                                       # noqa: BLE001
@@ -283,6 +291,8 @@ def expiry_calendar(as_of: date, sessions: pd.DatetimeIndex | None = None) -> se
         last_day = m.to_timestamp(how="end").normalize()
         thu = last_day - pd.Timedelta(days=(last_day.weekday() - 3) % 7)
         cand = sess[sess <= thu]
+        if thu > sess[-1]:                                  # this month's expiry is still to come (until 27 Dec 2026
+            continue                                        # every back date before 2022 counted as an expiry day)
         if len(cand) and cand[-1] >= m.to_timestamp() and cand[-1] < stop:
             out.add(cand[-1].date())
     return out

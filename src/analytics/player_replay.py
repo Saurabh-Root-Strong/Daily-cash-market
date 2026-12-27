@@ -107,8 +107,8 @@ def get_player_replay(d0: date, day: date) -> dict:
     t0 = pd.Timestamp(d0)
     if got is None or t0 not in got[0]["FII"].index:
         return {"error": f"No participant file for {d0:%d %b %Y}."}
-    wide, px, _ = got
-    fr = build(wide)
+    wide, px, exp = got
+    fr = build(wide, exp)
     now = {p: fr[p, "fut"]["stance"].loc[t0] for p in LINEUP}
     if "no data" in now.values():
         same = pd.Series(np.nan, index=px.index)

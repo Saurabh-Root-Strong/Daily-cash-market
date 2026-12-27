@@ -37,9 +37,9 @@ def nw_t(y, x, lag):
     return b[1], b[1] / np.sqrt((XtX @ S @ XtX)[1, 1])
 
 
-def main(as_of=date(2026, 12, 22)):
-    wide, px, _ = _load(as_of)
-    fr = ps.build(wide)
+def main(as_of=date(2026, 12, 24)):
+    wide, px, exp = _load(as_of)
+    fr = ps.build(wide, exp)
     idx = fr["FII", "fut"].index
     print("sessions", len(idx), idx[0].date(), "->", idx[-1].date(), "incomplete files",
           int((~fr["FII", "fut"]["ok"]).sum()))
@@ -107,7 +107,7 @@ def main(as_of=date(2026, 12, 22)):
     print("FII:"); print(R[R.player == "FII"].round(2).to_string())
     past = (cl / cl.shift(ps.TREND_N) - 1).reindex(idx)
     print("same-time corr of 21-session change with Nifty's own 21-session move:",
-          {k: round(g["chg"].corr(past, method="spearman"), 2) for k, g in fr.items()})
+          {k: round(g["chg"].rank().corr(past.rank()), 2) for k, g in fr.items()})
     print("\n== today")
     for k, g in fr.items():
         print(k, g.iloc[-1].drop("ok").to_dict(), "| last 12:", list(g["stance"].tail(12)), list(g["recent"].tail(6)))

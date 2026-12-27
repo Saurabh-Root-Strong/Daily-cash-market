@@ -501,10 +501,14 @@ def _side_starts(stance) -> list:
 
 
 def _side_lines(stance, n: int) -> str:
-    """Thin light blue lines between the LONG, SHORT and FLAT rows, laid over the table just above (a table cell has
-    no border setting). Clicks pass through. Sorting by a header moves the rows in the browser only (the title then
+    """Thin light blue lines between the LONG, SHORT and FLAT rows."""
+    return _lines_above(_side_starts(stance), n)
+
+
+def _lines_above(at: list, n: int) -> str:
+    """Thin light blue lines above the rows numbered in `at`, laid over the n-row table just above (a table cell has
+    no border setting). Put both in one container with gap=None. Clicks pass through. Sorting by a header moves the rows in the browser only (the title then
     starts with an arrow), so the script hides the lines until the table is back in its own order."""
-    at = _side_starts(stance)
     if not at:
         return ""
     # the table is 38 + 35 n px high: a 35 px header, then 35 px a row

@@ -3,6 +3,7 @@ Index Performance — the first page.
 
   1  The index future, month by month: the Futures Analysis stance table (ALL MONTHS, next 1-2 days,
      near, next, far) with its backtest date, unchanged.
+     Under it, week by week (18 weeks) and the main trend: index_weekly_table.py.
   2  What the index is made of: Top 10 / Next 10 / Rest 30 (and all members, equal weight), each read
      on its NEAR and its NEXT month of stock futures with the same rule. Click a bucket: its stocks
      open right under it. The backtest date above drives this part too.
@@ -34,6 +35,7 @@ from src.dashboard.cache.queries import (
     symbol_on,
 )
 from src.dashboard.views import futures_analysis as fa
+from src.dashboard.views import index_weekly_table
 
 _INDICES = {"NIFTY": "Nifty 50", "BANKNIFTY": "Bank Nifty", "FINNIFTY": "Fin Nifty", "MIDCPNIFTY": "Midcap Select"}
 _SECT = "SECTORS"            # the fifth tab: NSE sector indices read through their stocks' futures
@@ -470,6 +472,18 @@ def render(selected_date: date) -> None:
             st.rerun()
 
 
+_WK_SEEN = "ip_weeks_seen"       # (index, session) whose weeks are on screen
+
+
+def _week_box(slot, sym: str, view: date, b: dict, latest) -> None:
+    if not b or latest is None:
+        return
+    said = cached_stance_board(view, sym, latest)
+    book = said.loc[said["slot"] == "all", "stance"] if said is not None and len(said) else []
+    with slot.container(border=True):
+        index_weekly_table.render(sym, _INDICES[sym], view, b.get("lot"), latest, book.iloc[0] if len(book) else None)
+
+
 def _page(selected_date: date) -> None:
     st.subheader("📊 Index Performance")
     dates = cached_fno_dates_available()
@@ -499,6 +513,11 @@ def _page(selected_date: date) -> None:
         else:
             with fut.container():
                 fa._stance(b, joined=True)          # at once; the options columns fill in below
+    # week by week + main trend. Another index or date: blank until read (never the old index's numbers), last on the
+    # page as the slow part. Same one again (a click elsewhere): drawn at once from the cache, so the page does not jump
+    weeks, seen = st.empty(), st.session_state.get(_WK_SEEN) == (sym, view)
+    if seen:
+        _week_box(weeks, sym, view, b, latest)
     if latest is not None:
         with st.container(border=True):
             _buckets(sym, view, latest, back=view != day)
@@ -520,6 +539,9 @@ def _page(selected_date: date) -> None:
                 _level_workings(lv, b)
     if latest is None:
         return
+    if not seen:
+        _week_box(weeks, sym, view, b, latest)
+        st.session_state[_WK_SEEN] = (sym, view)
     if view != day and panel is not None:
         # the page above is the back date exactly; what followed is there on request, never by default
         if st.toggle(f"Show what happened after {view:%d %b %Y}, up to {day:%d %b %Y}", value=False,

@@ -235,3 +235,46 @@ def test_page_order_table_then_fii_futures_then_fii_options(monkeypatch):
     monkeypatch.setattr(bp, "render_playbook", lambda p: seen.append("playbook"))
     ft.render(D(2026, 12, 24))
     assert seen == ["table", "A1 fut", "A2 opt", "today", "playbook"]
+
+
+def test_the_trend_window_always_holds_one_expiry():
+    """23 Dec 2026: the window started on the expiry day itself, held none, and three of four labels jumped for one day."""
+    s = pd.Series(False, index=pd.bdate_range("2026-01-01", periods=140))
+    hits = [20, 38, 62, 63, 88, 107]                           # 18 to 25 sessions apart; 62 + 63 = one late file
+    s.iloc[hits] = True
+    base = ps.cycle_base(s)
+    for t in range(45, 125):
+        inside = [h for h in hits if base[t] < h <= t and h != 63]
+        assert len(inside) == 1, (t, base[t])
+        assert 15 <= t - base[t] <= 27
+    assert (ps.cycle_base(s & False)[21:] == np.arange(119)).all() and (ps.cycle_base(s)[:20] == -1).all()
+
+
+def test_expiry_does_not_flip_the_futures_label():
+    """The near-month contracts of every player expire together; nobody trades. No label may change side on it."""
+    w = _wide()
+    idx = w["FII"].index
+    ex = idx[[*range(15, 380, 23)]]
+    fr = ps.build(w, ex)
+    s = fr["FII", "fut"]
+    b = s["base"].to_numpy()
+    for t in range(200, 400):
+        assert sum((ex > idx[b[t]]) & (ex <= idx[t])) == 1
+    g = s[s.stance == "up"]
+    assert (g.chg > 0).all()
+
+
+def test_calendar_knows_only_what_was_known(monkeypatch):
+    """Before 2022 the dates are rebuilt by rule: a mid-month back date once counted as an expiry day itself.
+    A contract NSE moved to another day (25 Sep 2025 -> 30 Sep) keeps its old date on older rows: not an expiry."""
+    from src.analytics import positioning_cycle as pc
+    none = pd.DataFrame({"expiry_date": [], "last_seen": []})
+    monkeypatch.setattr(pc, "query_dataframe", lambda *a: none)
+    sess = pd.bdate_range("2020-01-01", "2020-03-11")
+    assert max(pc.expiry_calendar(date(2020, 3, 11), sess)) == date(2020, 2, 27)
+    assert max(pc.expiry_calendar(date(2020, 3, 26), pd.bdate_range("2020-01-01", "2020-03-26"))) == date(2020, 3, 26)
+    rows = pd.DataFrame({"expiry_date": ["2023-05-25", "2023-06-28", "2023-06-29", "2025-08-28", "2025-09-25", "2025-09-30"],
+                         "last_seen": ["2023-05-25", "2023-06-28", "2023-06-27", "2025-08-28", "2025-07-31", "2025-09-30"]})
+    monkeypatch.setattr(pc, "query_dataframe", lambda *a: rows)
+    got = {d for d in pc.expiry_calendar(date(2025, 10, 1), pd.bdate_range("2023-05-01", "2025-10-01")) if d >= date(2023, 5, 25)}
+    assert got == {date(2023, 5, 25), date(2023, 6, 28), date(2025, 8, 28), date(2025, 9, 30)}

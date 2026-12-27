@@ -4,12 +4,19 @@ in the style of the futures month-by-month table. Method and measured worth: src
 """
 from __future__ import annotations
 
+import importlib
 from datetime import date
 
 import pandas as pd
 import streamlit as st
 
-from src.analytics.player_stance import RECENT_N, STUDY, TREND_N
+from src.analytics import big_players, player_replay, player_stance, positioning_cycle
+
+# the running server re-reads src/dashboard only: pull these in again, in the order they build on each other, or an
+# edit there stays invisible until a restart. Functions, constants and re-readable caches only.
+for _m in (positioning_cycle, big_players, player_stance, player_replay):
+    importlib.reload(_m)
+RECENT_N, STUDY, TREND_N = player_stance.RECENT_N, player_stance.STUDY, player_stance.TREND_N
 
 NAMES = {"FII": "FII · foreign institutions", "Pro": "Pro · proprietary desks",
          "Client": "Client · retail + HNI", "DII": "DII · domestic institutions"}
@@ -24,10 +31,11 @@ _PRESS = ("**Left of | :** sessions this label has stood, and the day it appeare
 HELP = {
     "Player": "The four groups NSE reports. HNI = High Net-worth Individuals. Every contract has two sides, so the "
               "four can never all be buyers: when FII sells, someone here bought.",
-    "Futures stance": "Change over 21 sessions in their net futures as a share of ALL open index futures, against "
-                      "the usual size of that change over the past year. Small changes = FLAT. A share, not "
-                      "contracts, so expiry and lot-size changes do not fake a move; and if the contracts really "
-                      "added or cut point the other way, it reads FLAT.",
+    "Futures stance": "Change over about 21 sessions in their net futures as a share of ALL open index futures, "
+                      "against the usual size of that change over the past year. Small changes = FLAT. The window "
+                      "always holds exactly one monthly expiry, so it runs a few sessions longer or shorter in some "
+                      "months. If the contracts really added or cut, or what they did on the trading days, point the "
+                      "other way, it reads FLAT.",
     FUT_HP: _PRESS + f"Tested year by year on data it had not seen: AUC {STUDY['auc']['fut']:.2f} "
                      "(0.5 = coin flip, 1 = perfect).",
     "Options stance": "The same rule on index options. Bullish side = calls bought + puts sold; bearish side = calls "
@@ -108,8 +116,8 @@ _D_PRESS = ("**Left of | :** sessions this label has shown, and since when.\n\n*
             "normal view. How long the read lasts, NOT where Nifty goes. The 2-session number leans on "
             "arithmetic: the two oldest of the 5 days drop out next, so a read built on old days fades. ")
 D_HELP = {
-    "Read": "**next 1–2 days** = what they did over the last 5 sessions. **normal view** = the same rule over the "
-            "last 21 sessions; it equals this player's row in the table above.",
+    "Read": "**next 1–2 days** = what they did over the last 5 sessions. **normal view** = the same rule over "
+            "about 21 sessions (always one monthly expiry inside); options always use 21; it equals this player's row in the table above.",
     "Futures stance": "Same rule as the table above, over the sessions named in the first column. New longs / new "
                       "shorts = opening; longs / shorts closing = exiting (not named when a monthly expiry falls in "
                       "the 5 sessions).",
@@ -138,7 +146,7 @@ def detail_rows(r: dict) -> list[dict]:
         {"Read": "next 1–2 days · last 5 sessions",
          "Futures stance": FUT.get(sf["stance"], "—") + how, FUT_HP: _held(sf),
          "Options stance": OPT.get(so["stance"], "—"), OPT_HP: _held(so), "Net futures change": chg(RECENT_N)},
-        {"Read": "normal view · last 21 sessions",
+        {"Read": f"normal view · last {r.get('trend_n', TREND_N)} sessions",
          "Futures stance": FUT.get(f["stance"], "—"), FUT_HP: _held(f),
          "Options stance": OPT.get(o["stance"], "—"), OPT_HP: _held(o), "Net futures change": chg(TREND_N)}]
 
@@ -196,6 +204,8 @@ def _render_detail(r: dict, v: dict) -> None:
         st.dataframe(df, hide_index=True, width="stretch", column_config=cfg, height=_height(len(df)))
         for line in detail_text(r):
             st.markdown(line)
+        from src.dashboard.views.player_weekly_table import render_weekly
+        render_weekly(r, v["data_date"])
 
 
 def render_player_stance(selected_date: date) -> dict | None:
