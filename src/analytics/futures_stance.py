@@ -790,21 +790,33 @@ def _compact(p: pd.DataFrame) -> pd.DataFrame:
 def pressure_model(panel: pd.DataFrame, day) -> tuple:
     """(coefficients, rows) fitted on every all-months reading whose 10-session outcome was known
     by `day`. Never borrows a calibration from after the board's date."""
+    return pressure_models(panel, [day])[day]
+
+
+def pressure_models(panel: pd.DataFrame, days) -> dict:
+    """{day: pressure_model} for many days, the features worked out once."""
     a = panel[panel["slot"] == "all"]
     cal = np.array(sorted(a["trade_date"].unique()))
+    f = pressure_frame(a) if len(a) else None
+    if f is not None:                                      # what may teach at all; _fit_on then cuts by date only
+        f = f[f["stance"].isin(["long", "short"]) & f[_PRESS_F].notna().all(axis=1) & pd.notna(f["surv"])]
+    return {d: _fit_on(f, cal, d) for d in days}
+
+
+_PRESS_F = ["lhead", "slope", "oi_back"]
+
+
+def _fit_on(f: pd.DataFrame, cal: np.ndarray, day) -> tuple:
     i = int(np.searchsorted(cal, np.datetime64(ob._day(day)), "right")) - 1
     if i - PRESS_H < 0:
         return None, 0
     cut = cal[i - PRESS_H]
-    f = pressure_frame(a)
-    F = ["lhead", "slope", "oi_back"]
     # the outcome itself must lie on or before the board's day (a symbol with missing sessions
     # reaches its 10th next row later than 10 sessions on)
-    tr = f[(f["trade_date"] <= cut) & (f["odate"] <= cal[i]) & f["stance"].isin(["long", "short"])
-           & f[F].notna().all(axis=1) & pd.notna(f["surv"])]
+    tr = f[(f["trade_date"] <= cut) & (f["odate"] <= cal[i])]
     if len(tr) < PRESS_MIN_FIT or tr["surv"].nunique() < 2:
         return None, len(tr)
-    b = logit_fit(tr[F].to_numpy(), tr["surv"].to_numpy())
+    b = logit_fit(tr[_PRESS_F].to_numpy(), tr["surv"].to_numpy())
     return (b if np.all(np.isfinite(b)) else None), len(tr)
 
 

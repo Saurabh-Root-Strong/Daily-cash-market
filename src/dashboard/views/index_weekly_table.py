@@ -11,11 +11,12 @@ from datetime import date
 import streamlit as st
 
 from src.analytics import index_weekly
-from src.analytics.player_weekly import QUIET, SHOW_WEEKS, TURN, WEAK, WINDOW
+from src.analytics.player_weekly import QUIET, TURN, WEAK, WINDOW
 from src.dashboard.views.player_weekly_table import STAGE, _monday, _table, week_span, weeks_since, weeks_to_read
 
 index_weekly = importlib.reload(index_weekly)      # the running server re-reads src/dashboard only (see player_weekly_table)
 
+SHOW_WEEKS = index_weekly.SHOW_WEEKS
 SIDE = {"fut": {"up": "▲ LONG", "down": "▼ SHORT"}, "opt": {"up": "▲ BULLISH", "down": "▼ BEARISH"}}
 # scripts/study_index_weekly.py, 4 indices, 2022 - 24 Dec 2026: {(book, stage): (swings, % undone in full, % by chance)}
 STUDY = {("fut", "weakening"): (70, 30, 30), ("fut", "turning"): (39, 64, 58)}
@@ -67,7 +68,7 @@ T_HELP = {
                   "It covers months. The Futures stance in the table above looks back 21 sessions, about a "
                   "month, so it turns first and the two can show opposite sides. Not a call.",
     "What made the move": "**Futures:** how many weeks of the swing went its way, and who was behind them (count them in the "
-                          "weekly table).\n\n**Options:** what was unusual in the trades behind it: % points of all "
+                          "weekly table; an older swing needs an earlier 'Show weeks since' date).\n\n**Options:** what was unusual in the trades behind it: % points of all "
                           "trades above or below the usual share of the past year.",
     "What is undoing it": "The same, since the peak, going the other way.",
     "Built": "Futures: the index at the start and at the peak of the swing, week-end closes. 'or earlier' = the swing "
@@ -261,7 +262,7 @@ def known_weeks(weeks: list[dict], since: date) -> list[dict]:
 
 
 def _pick_since(sym: str, name: str, v: dict, day: date, lot, latest) -> dict:
-    """The date box above the weeks. Empty = the usual last 18 weeks. Returns the weeks and days to show; the main
+    """The date box above the weeks. Empty = the usual last SHOW_WEEKS weeks. Returns the weeks and days to show; the main
     trend is never read from here, so a longer table cannot change it."""
     from src.dashboard.cache.queries import cached_index_weekly
     head, since = st.empty(), None

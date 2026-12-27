@@ -80,20 +80,38 @@ def board(panel: pd.DataFrame, day, grp: dict, stocks: pd.DataFrame | None = Non
     futures only. Pressure needs `model` (fs.pressure_model on that day).
     None = under MIN_STOCKS members that month; 'no data' = the rule could not read the basket yet.
     `stocks`: the page's stock frame, for the sessions before a member had futures."""
-    day = pd.Timestamp(day)
-    rows = month_rows(panel, day, names)
-    if rows.empty:
-        return {}
-    has = {s: frozenset(rows.loc[rows["slot"] == s, "symbol"]) for s in xs.SLOTS}
+    return board_days(panel, {day: grp}, stocks, names, {day: model})[day]
+
+
+def board_days(panel: pd.DataFrame, grps: dict, stocks: pd.DataFrame | None = None, names: dict | None = None,
+               models: dict | None = None) -> dict:
+    """{day: board} for `grps` = {day: that day's groups}: the months' returns are put together once."""
+    out: dict = {d: {} for d in grps}
+    rows = {d: month_rows(panel, d, names) for d in grps}
+    rows = {d: r for d, r in rows.items() if len(r)}
+    if not rows:
+        return out
     cal = panel if stocks is None else stocks
-    days = pd.DatetimeIndex(sorted(cal.loc[cal["trade_date"] <= day, "trade_date"].unique()))
-    first = days[-min(_BACK, len(days))]
-    p = _filed(panel[(panel["trade_date"] >= first) & (panel["trade_date"] <= day) & panel["slot"].isin(xs.SLOTS)], names)
-    used = {s for w in grp.values() for s in w} & has["near"]
+    days = pd.DatetimeIndex(sorted(cal["trade_date"].unique()))
+    first = {}
+    for d in rows:
+        x = days[days <= pd.Timestamp(d)]
+        first[d] = x[-min(_BACK, len(x))]
+    lo, hi = min(first.values()), pd.Timestamp(max(rows))
+    p = _filed(panel[(panel["trade_date"] >= lo) & (panel["trade_date"] <= hi) & panel["slot"].isin(xs.SLOTS)], names)
+    used = {s for d, r in rows.items() for w in grps[d].values() for s in w} & {s for r in rows.values() for s in r["symbol"]}
     p = p[p["symbol"].isin(used)]
     if stocks is not None and len(p):
-        c = stocks[(stocks["trade_date"] >= first) & (stocks["trade_date"] <= day)]
+        c = stocks[(stocks["trade_date"] >= lo) & (stocks["trade_date"] <= hi)]
         p = xs.with_cash(p, c[["symbol", "trade_date", "r"]].assign(symbol=c["symbol"].astype(str)))
+    for d, r in rows.items():
+        t = pd.Timestamp(d)
+        out[d] = _board_on(p[(p["trade_date"] >= first[d]) & (p["trade_date"] <= t)], t, grps[d], r, (models or {}).get(d))
+    return out
+
+
+def _board_on(p: pd.DataFrame, day: pd.Timestamp, grp: dict, rows: pd.DataFrame, model) -> dict:
+    has = {s: frozenset(rows.loc[rows["slot"] == s, "symbol"]) for s in xs.SLOTS}
     by = {k: g for k, g in p.groupby("symbol", observed=True)}
     out = {}
     for key, w in grp.items():

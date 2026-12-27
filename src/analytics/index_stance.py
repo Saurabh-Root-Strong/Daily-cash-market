@@ -311,33 +311,39 @@ def bucket_board(panel: pd.DataFrame, day, model=None, fno_symbol: str = "NIFTY"
         wts = (meta.get("cap") or {}).get(bname)
         for slot in SLOTS:
             s = bucket_series(panel, mem, slot, bname, wts, cash)
-            s = s[s["trade_date"] <= day] if len(s) else s
-            if s.empty or s["trade_date"].iloc[-1] != day:
+            r = series_row(s, panel, mem, slot, day, model)
+            if not r:
                 continue
-            ten = fs._tenure(s)
-            pr = _press(s, model)
-            today = _member_slot(panel, mem, slot, day)
-            cnt = today["stance"].value_counts()
-            exp = today["expiry"].mode()
-            left = today.loc[today["expiry"] == exp.iloc[0], "left"] if len(exp) else pd.Series(dtype=float)
             turn = (panel[(panel["slot"] == slot) & panel["symbol"].isin(mem) & (panel["trade_date"] <= day)]
                     .groupby("trade_date")["turn"].sum().tail(fs.MOM_N))
-            last = s.iloc[-1]
-            rows.append({
-                "bucket": bname, "slot": slot, "members": len(mem), "n_today": int(last["n"]),
-                "expiry": exp.iloc[0] if len(exp) else pd.NaT,
-                "left": int(left.iloc[0]) if len(left) else -1,
-                "turn_cr": float(turn.median()) if len(turn) else np.nan,
-                "stance": last["stance"], "z": float(last["z"]) if pd.notna(last["z"]) else np.nan,
-                "mom": float(last["mom"]) if pd.notna(last["mom"]) else np.nan,
-                **ten, "pressure": pr, "press_word": fs.press_word(pr),
-                "n_long": int(cnt.get("long", 0)), "n_short": int(cnt.get("short", 0)),
-                "n_flat": int(cnt.get("flat", 0)), "n_none": int(len(mem) - cnt.get("long", 0)
-                                                               - cnt.get("short", 0) - cnt.get("flat", 0)),
-                "effective": meta.get("effective"), "source": meta.get("source"),
-                "weighted": bool(wts),
-            })
+            rows.append({"bucket": bname, "slot": slot, **r,
+                         "turn_cr": float(turn.median()) if len(turn) else np.nan,
+                         "effective": meta.get("effective"), "source": meta.get("source"),
+                         "weighted": bool(wts)})
     return pd.DataFrame(rows)
+
+
+def series_row(s: pd.DataFrame, panel: pd.DataFrame, mem: tuple, slot: str, day: pd.Timestamp, model) -> dict:
+    """What a bucket's series (bucket_series) reads on `day`, from its rows up to that day only; {} when it has no
+    row that day. One builder for the page's row and for the weekly table's rows (bucket_weekly.py)."""
+    s = s[s["trade_date"] <= day] if len(s) else s
+    if s.empty or s["trade_date"].iloc[-1] != day:
+        return {}
+    pr = _press(s, model)
+    today = _member_slot(panel, mem, slot, day)
+    cnt = today["stance"].value_counts()
+    exp = today["expiry"].mode()
+    left = today.loc[today["expiry"] == exp.iloc[0], "left"] if len(exp) else pd.Series(dtype=float)
+    last = s.iloc[-1]
+    return {"members": len(mem), "n_today": int(last["n"]),
+            "expiry": exp.iloc[0] if len(exp) else pd.NaT,
+            "left": int(left.iloc[0]) if len(left) else -1,
+            "stance": last["stance"], "z": float(last["z"]) if pd.notna(last["z"]) else np.nan,
+            "mom": float(last["mom"]) if pd.notna(last["mom"]) else np.nan,
+            **fs._tenure(s), "pressure": pr, "press_word": fs.press_word(pr),
+            "n_long": int(cnt.get("long", 0)), "n_short": int(cnt.get("short", 0)),
+            "n_flat": int(cnt.get("flat", 0)), "n_none": int(len(mem) - cnt.get("long", 0)
+                                                           - cnt.get("short", 0) - cnt.get("flat", 0))}
 
 
 def member_board(panel: pd.DataFrame, day, model, members: tuple) -> pd.DataFrame:

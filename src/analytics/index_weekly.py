@@ -34,6 +34,7 @@ from src.analytics.futures_stance import LEAN_OI
 from src.analytics.options_stance import FLOW_CUT, FLOW_LOTS
 from src.analytics.player_stance import Z_MIN, Z_WIN
 
+SHOW_WEEKS = 12             # rows in the weekly table (user, 27 Dec 2026); Big Players keeps its own 18
 NEAR = 0.05                 # strikes within 5% of the index: the widest agreement with 'Positions say'
 DAY_OI = LEAN_OI / 5 ** 0.5   # one day: the weekly 3% scaled to a day (Nifty moves about 2% on a typical one)
 ROLL_DEAD = 0.08            # a settlement week must beat its usual change by more than the usual's own typical miss
@@ -191,10 +192,7 @@ def reasons(x: pd.DataFrame) -> list:
 def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict]) -> dict:
     """{week end: {"rows": its sessions oldest first, "closed": weekdays without one, "to_come": still ahead}}.
     The open-interest changes of the days add up to the week's."""
-    off, last, out = ob._holidays(), d.index[-1].date(), {}
-    held_days = set(ob._session_days())            # a back date: the sessions really held (the holiday file has gaps)
-    known = max(held_days, default=last)
-    trades = lambda y: y in held_days if y <= known else y not in off                            # noqa: E731
+    last, out = d.index[-1].date(), {}
     if weeks:                                      # each day's reason is judged against its own week's usual shares
         d = d[d.index >= pd.Timestamp(weeks[-1]["end"] - timedelta(days=6))]
         u = w[["u_" + c for c in LEGS]].set_axis(w.index.to_period("W")).reindex(d.index.to_period("W")).set_axis(d.index)
@@ -207,11 +205,17 @@ def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict]) -> dict:
                  "after": bool(r["after"]), "opt": r["opt"], "span": 1 if pd.isna(r["span"]) else int(r["span"]),
                  "why": r["why"] if isinstance(r["why"], str) else None}
                 | {c: pw._v(r[c]) for c in ("ret", "oi", "oi_chg", "left", "share")} for i, r in x.iterrows()]
-        held = {r["day"] for r in rows}
-        shut = [mon + timedelta(days=j) for j in range(5) if mon + timedelta(days=j) not in held]
-        ahead = [y for y in shut if k["open"] and y > last and trades(y)]
-        out[k["end"]] = {"rows": rows, "closed": [y for y in shut if y not in ahead], "to_come": ahead}
+        out[k["end"]] = {"rows": rows} | no_session(mon, {r["day"] for r in rows}, k["open"], last)
     return out
+
+
+def no_session(mon: date, held: set, is_open: bool, last: date) -> dict:
+    """{"closed": the weekdays of the week from `mon` without a session, "to_come": those still ahead of `last`}."""
+    done = set(ob._session_days())                 # a back date: the sessions really held (the holiday file has gaps)
+    known, off = max(done, default=last), ob._holidays()
+    shut = [mon + timedelta(days=j) for j in range(5) if mon + timedelta(days=j) not in held]
+    ahead = [y for y in shut if is_open and y > last and (y in done if y <= known else y not in off)]
+    return {"closed": [y for y in shut if y not in ahead], "to_come": ahead}
 
 
 def legs_moved(w: pd.DataFrame) -> list[dict]:
@@ -272,7 +276,7 @@ def trend_now(w: pd.DataFrame, book: str) -> dict:
     return out | {"made": legs_moved(made), "undone": legs_moved(undone)}
 
 
-def get_index_weekly(day: date, symbol: str, panel: pd.DataFrame, lot: float | None, weeks: int = pw.SHOW_WEEKS) -> dict:
+def get_index_weekly(day: date, symbol: str, panel: pd.DataFrame, lot: float | None, weeks: int = SHOW_WEEKS) -> dict:
     """{"fut": trend, "opt": trend, "weeks": rows newest first, "days": day_rows} on data <= day; {"error": ...} when there is none."""
     from src.data.repository import query_dataframe
     d1 = pd.Timestamp(day)

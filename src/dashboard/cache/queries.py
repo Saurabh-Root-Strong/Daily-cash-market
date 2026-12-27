@@ -1533,6 +1533,159 @@ def cached_positions(trade_date: date, want: tuple, inst: str = "OPTSTK") -> dic
     return positions_batch(trade_date, {s: list(es) for s, es in want}, inst)
 
 
+# A finished day never changes, and 4 years of weeks take up to a minute: kept for hours, not the usual 5 minutes. A
+# file loaded again changes the stamp, so a corrected day is read afresh.
+def _bucket_stamp(latest: date) -> str:
+    return cached_sector_fno_stamp(cached_sector_stance_latest() or latest, latest)
+
+
+def cached_bucket_weekly(trade_date: date, latest: date, symbol: str, bucket: str, split: str, weeks: int) -> dict:
+    return _bucket_weekly(trade_date, latest, symbol, bucket, split, weeks, _bucket_stamp(latest))
+
+
+def cached_bucket_readings(days: tuple, latest: date, symbol: str, bucket: str, split: str) -> dict:
+    return _bucket_readings(days, latest, symbol, bucket, split, _bucket_stamp(latest))
+
+
+def cached_bucket_positions(days: tuple, latest: date, symbol: str, bucket: str) -> dict:
+    return _bucket_positions(days, latest, symbol, bucket, _bucket_stamp(latest))
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=24, show_spinner=False)
+def _bucket_weekly(trade_date: date, latest: date, symbol: str, bucket: str, split: str, weeks: int, stamp: str) -> dict:
+    """One bucket's last weeks: each week's closing reading and its price move (bucket_weekly.get_bucket_weekly)."""
+    from src.analytics.bucket_weekly import get_bucket_weekly
+    return get_bucket_weekly(trade_date, symbol, bucket, split, cached_stance_panel(latest), _futures_cash(latest), weeks)
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=60, show_spinner=False)
+def _bucket_readings(days: tuple, latest: date, symbol: str, bucket: str, split: str, stamp: str) -> dict:
+    """The bucket's reading at the close of each of `days` (one week's sessions)."""
+    from src.analytics.bucket_weekly import readings
+    return readings(cached_stance_panel(latest), _futures_cash(latest), days, symbol, bucket, split)
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=240, show_spinner=False)      # small dicts; 19 quarters x 3 buckets an index
+def _bucket_positions(days: tuple, latest: date, symbol: str, bucket: str, stamp: str) -> dict:
+    """{day: {(member, expiry): options 'Positions say'}} for a SIZE bucket's members of each day, near and next month.
+    The All and owner rows put these together, so every stock is read once. Filed under the panel's names."""
+    from src.analytics.bucket_weekly import basket_on
+    from src.analytics.options_stance import positions_days
+    p, renamed = cached_stance_panel(latest), set(cached_renames(latest).values())
+    p = p[p["trade_date"].isin(pd.to_datetime(list(days))) & p["slot"].isin(["near", "next"])]
+    want, back = {}, {}
+    for d in days:
+        mem, _ = basket_on(d, symbol, bucket)
+        x = p[(p["trade_date"] == pd.Timestamp(d)) & p["symbol"].isin(mem)]
+        es = sorted({pd.Timestamp(e).date() for e in x["expiry"].dropna()})
+        back[d] = {(symbol_on(s, d, latest) if s in renamed else s): s for s in mem}    # that day's file name -> panel name
+        want[d] = {o: es for o in back[d]}
+    got = positions_days(want, counts=False)
+    return {d: {(back[d][o], e): r for (o, e), r in got.get(d, {}).items()} for d in days}
+
+
+# Sector Performance's Weeks box (sector_weekly.py). Same keeping rule as the buckets': by the files' stamp.
+def _sector_stamp(latest: date) -> str:
+    fl = cached_fno_latest()
+    return cached_sector_fno_stamp(latest, fl) if fl else str(cached_sector_stance_latest())
+
+
+def cached_sector_weeks(trade_date: date, latest: date, sector: str, sub: str, weeks: int) -> dict:
+    """{"weeks": newest first, "ret": {day: move}} of a sector (`sub` = "") or subsector."""
+    return _sector_weeks(trade_date, latest, sector, sub, weeks, _sector_stamp(latest))
+
+
+def cached_sector_readings(days: tuple, latest: date, sector: str, sub: str) -> dict:
+    """{day: the page's row on that day, without its options}."""
+    return _sector_readings(days, latest, sector, sub, _sector_stamp(latest))
+
+
+def cached_sector_positions(days: tuple, latest: date, sector: str, sub: str) -> dict:
+    """{day: {(stock, expiry): options 'Positions say'}} of the row's stocks, near and next month."""
+    return _sector_positions(days, latest, sector, sub, _sector_stamp(latest))
+
+
+def _sector_cut(latest: date, sector: str, sub: str) -> tuple:
+    from src.analytics.sector_weekly import key_of
+    p, s, sp = cached_sector_stance_panel(latest)
+    p = sp if sub else p
+    s = s[(s["sector"] == sector) & (s["sub"] == sub)] if sub else s[s["sector"] == sector]
+    return p[p["sector"] == key_of(sector, sub)], s
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=2, show_spinner=False)
+def _settle_days(fno_latest: date, stamp: str) -> set:
+    from src.analytics.sector_weekly import settled
+    p = cached_stance_panel(fno_latest)
+    return settled(p[p["inst"].astype(str) == "FUTSTK"])
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=60, show_spinner=False)
+def _sector_weeks(trade_date: date, latest: date, sector: str, sub: str, weeks: int, stamp: str) -> dict:
+    from src.analytics import sector_weekly as sw
+    fl = cached_fno_latest()
+    rows, ret = sw.weeks(_sector_cut(latest, sector, sub)[0], trade_date, weeks, _settle_days(fl, stamp) if fl else set())
+    return {"weeks": rows, "ret": ret}
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=120, show_spinner=False)
+def _sector_fits(days: tuple, latest: date, level: str, stamp: str) -> dict:
+    """That day's percentage fits: one set for every sector, one for every subsector."""
+    from src.analytics import sector_weekly as sw
+    p, _, sp = cached_sector_stance_panel(latest)
+    fl = cached_fno_latest()
+    return sw.models(sp if level == "sub" else p, cached_cash_lean(latest)[level], cached_delivery_frames(latest)["teach"][level],
+                     cached_stance_panel(fl) if fl else None, days, level)
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=400, show_spinner=False)
+def _sector_readings(days: tuple, latest: date, sector: str, sub: str, stamp: str) -> dict:
+    from src.analytics import sector_weekly as sw
+    from src.analytics.sector_stance import _names
+    level = "sub" if sub else "sector"
+    p, s = _sector_cut(latest, sector, sub)
+    if p.empty:
+        return {d: {"row": None, "nd": None, "dlv": None, "fno": {}} for d in days}
+    fits, fl = _sector_fits(days, latest, level, stamp), cached_fno_latest()
+    out = sw.readings(p, s, cached_cash_lean(latest)[level][0], cached_delivery_frames(latest)[level], days, fits, sector, sub)
+    fno = sw.futures(cached_stance_panel(fl) if fl else None, s, _names(), days, fits, sector, sub, fl)
+    return {d: out[d] | {"fno": fno[d]} for d in days}
+
+
+@st.cache_data(ttl=_TTL_EOD, max_entries=400, show_spinner=False)
+def _sector_positions(days: tuple, latest: date, sector: str, sub: str, stamp: str) -> dict:
+    from src.analytics import sector_weekly as sw
+    from src.analytics.options_stance import positions_days
+    read, fl, want, back = _sector_readings(days, latest, sector, sub, stamp), cached_fno_latest(), {}, {}
+    for d in days:
+        f = read[d]["fno"]
+        mem = sw.members(f, sector, sub)
+        if mem:                                           # the files use the name in force that day
+            es = sorted({pd.Timestamp(e).date() for e in f["exp"].values()})
+            back[d] = {symbol_on(f["fut"][m], d, fl): m for m in mem}
+            want[d] = {o: es for o in back[d]}
+    got = positions_days(want, counts=False) if want else {}
+    if not got and any(e > d for d, w in want.items() for es in w.values() for e in es):
+        raise LookupError("no stock option read")         # a failed read is not kept for six hours
+    return {d: {(back[d][o], e): r for (o, e), r in got.get(d, {}).items()} for d in days}
+
+
+@st.cache_data(ttl=_TTL, max_entries=80, show_spinner=False)
+def cached_delivery_days(latest: date, lists: tuple) -> dict:
+    """{day: delivery stance} of one bucket. `lists` = ((day, ((symbol, weight), ...)), ...): the members of each day."""
+    from src.analytics import delivery_stance as ds, sector_stance as sst
+    x, by, out = cached_delivery_frames(latest)["x"], {}, {}
+    for d, mem in lists:
+        by.setdefault(mem, []).append(d)
+    names = sst._names() if any(s not in x.columns for mem in by for s, _ in mem) else {}
+    for mem, days in by.items():
+        b = ds.fixed_basket(x, {s if s in x.columns else names.get(s, s): w for s, w in mem})
+        f = ds.frame(pd.DataFrame({"b": b}, index=x.index))
+        for d in days:
+            out[d] = ds.reads(f, d, cached_delivery_model(d, latest, "sector")).get("b")
+    return out
+
+
 @st.cache_data(ttl=_TTL, max_entries=60)
 def cached_index_weights(trade_date: date, symbol: str, members: tuple) -> tuple:
     """({member: index weight %} at the close of `trade_date`, info) -- NSE's file, drifted by price."""

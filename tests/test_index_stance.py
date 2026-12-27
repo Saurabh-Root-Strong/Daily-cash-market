@@ -222,3 +222,33 @@ def test_members_without_futures_yet_use_their_cash_returns():
     # the series starts with futures: cash alone makes no rows
     only = xs.bucket_series(late[late["trade_date"] >= days[-30]], m, "near", cash=cash)
     assert len(only) == 30 and only["stance"].iloc[-1] != "no data"
+
+
+def test_number_columns_are_numbers_and_only_look_like_text(monkeypatch):
+    """A click on a title sorts what the table holds: text put 100.0% below 19.2% and Rs 9,000 above Rs 22,497."""
+    from src.dashboard.views import index_performance as ip
+    r = pd.DataFrame({"Index weight": [19.2, 100.0, np.nan], ip.TV: [22497.4, 9000.0, np.nan], "Weight covered": [67.2, 98.0, 79.96]})
+    show = ip._as_shown(r.style, r)._translate(False, False)["body"]
+    text = [[c["display_value"] for c in row if c["type"] == "td"] for row in show]
+    assert text == [["19.2%", "₹22,497 Cr", "67% ⚠ thin"], ["100.0%", "₹9,000 Cr", "98%"], ["—", "—", "80% ⚠ thin"]]
+    assert list(r.sort_values("Index weight")["Index weight"][:2]) == [19.2, 100.0]
+    assert ip._NUM_STK["Index weight"](7) == "7.00%" and ip._fit(r, ip.TV) < 200
+    one = next(pd.DataFrame([{f"near_{k}": np.nan for k in ("members", "turn_cr", "n_long", "stance", "sessions", "flip", "censored",
+                                                               "pressure", "press_word", "since", "worked")} | {"bucket": "Top 10"}]).itertuples())
+    assert np.isnan(ip._bucket_cells(one)[ip.TV])
+    monkeypatch.setattr(ip, "cached_index_weights", lambda d, s, m: ({"A": 30.0, "B": 20.0}, {}))
+    meta = {"buckets": {"Top 2": ("A", "B"), "Rest 2": ("C", "D")}}
+    w, note = ip._bucket_weights("X", date(2026, 12, 24), ["Top 2", "Rest 2"], meta)
+    assert w[0] == 50.0 and np.isnan(w[1]) and "2 of 4 stocks" in note and "C, D" in note
+    monkeypatch.setattr(ip, "cached_index_weights", lambda d, s, m: ({}, {}))
+    assert "not known" in ip._bucket_weights("X", date(2026, 12, 24), ["Top 2"], meta)[1]
+    monkeypatch.setattr(ip, "cached_index_weights", lambda d, s, m: (dict.fromkeys(m, 25.0), {}))
+    assert ip._bucket_weights("X", date(2026, 12, 24), ["Top 2"], meta) == ([50.0], None)
+
+
+def test_a_price_is_never_cut_and_never_loses_its_first_digit():
+    from src.dashboard.views import index_performance as ip
+    r = pd.DataFrame({"Stock": ["A", "B"], "Near future": [12345.6, np.nan], ip.TV: [9000.0, 80.0], "Since the flip": ["x" * 40] * 2})
+    w = ip._squeeze(r, list(r), 200)                                      # far too little room
+    assert w["Near future"] >= 6.8 * len("₹12,345.60") and w["Stock"] == 56
+    assert all(ip._num_col(c, None)["alignment"] == "left" for c in ("Near future", "Index weight"))

@@ -553,15 +553,22 @@ def pressure_model(panel: pd.DataFrame, day, min_n: int = MIN_NAMES) -> tuple:
     """(coefficients, rows) fitted on every reading whose 10-session outcome was known by `day`
     (baskets under `min_n` voting stocks out). Never borrows a calibration from after the board's
     date. The subsector board fits its own (min_n = SUB_MIN_FIT_NAMES) on the subsector panel."""
-    day = pd.Timestamp(_day(day))
+    return pressure_models(panel, [day], min_n)[day]
+
+
+def pressure_models(panel: pd.DataFrame, days, min_n: int = MIN_NAMES) -> dict:
+    """{day: pressure_model} for many days, the features worked out once."""
     f = pressure_frame(panel)
-    ok = panel.loc[f.index, "n"] >= min_n
-    tr = f[ok & (f["odate"] <= day) & f["stance"].isin(["long", "short"])
-           & f[FEATURES].notna().all(axis=1) & pd.notna(f["surv"])]
-    if len(tr) < PRESS_MIN_FIT or tr["surv"].nunique() < 2:
-        return None, len(tr)
-    b = logit_fit(tr[FEATURES].to_numpy(), tr["surv"].to_numpy())
-    return (b if np.all(np.isfinite(b)) else None), len(tr)
+    f = f[(panel.loc[f.index, "n"] >= min_n) & f["stance"].isin(["long", "short"])
+          & f[FEATURES].notna().all(axis=1) & pd.notna(f["surv"])]
+    out = {}
+    for d in days:
+        tr = f[f["odate"] <= pd.Timestamp(_day(d))]
+        b = None
+        if len(tr) >= PRESS_MIN_FIT and tr["surv"].nunique() > 1:
+            b = logit_fit(tr[FEATURES].to_numpy(), tr["surv"].to_numpy())
+        out[d] = (b if b is not None and np.all(np.isfinite(b)) else None), len(tr)
+    return out
 
 
 # ── measured on NSE (scripts/study_sector_stance.py, 17 Dec 2026, 2018-07..2026-12) ───────────
@@ -870,7 +877,7 @@ def _leaders(stocks: pd.DataFrame, d0, level: str = "sector", parent: Optional[s
     c = (w[wcol] * w["r"]).groupby([key, w["symbol"].astype(str)]).sum()
     today = w[w["i"] == i0]
     mem: dict = {}
-    srt = today.sort_values(wcol, ascending=False)
+    srt = today.assign(symbol=today["symbol"].astype(str)).sort_values([wcol, "symbol"], ascending=[False, True])   # equal weights: by name
     for k_, sym in zip(_group_key(srt, level), srt["symbol"].astype(str)):
         mem.setdefault(k_, []).append(sym)
     out = {}

@@ -762,25 +762,29 @@ def adjustments(start, end, symbol: Optional[str] = None) -> dict:
     re-issues strikes and lots for them all the same (VEDL 30 Apr 2026: 773.60 -> 271.55;
     UPL's rights: lot 1,300 -> 1,355). TATAMOTORS' demerger is not in corp_actions at all, so
     an opening more than 25% away from the previous close counts too."""
+    return {s: max(d) for s, d in adjustment_dates(start, end, symbol).items()}
+
+
+def adjustment_dates(start, end, symbol: Optional[str] = None) -> dict:
+    """{symbol: every such date in (start, end]}, for a reader of many days (each day may only see its own past)."""
     out: dict = {}
     sym = " AND symbol = ?" if symbol else ""
     arg = [symbol] if symbol else []
     marks = ", ".join("?" * len(ADJ_KINDS))
     for sql, par in (
-            (f"""SELECT symbol, MAX(ex_date) d FROM corp_actions WHERE ex_date > ? AND ex_date <= ?
-                 AND (kind IN ({marks}) OR ABS(COALESCE(share_factor, 1) - 1) > 0.001){sym}
-                 GROUP BY 1""", [start, end, *ADJ_KINDS, *arg]),
-            (f"""SELECT symbol, MAX(trade_date) d FROM daily_data
+            (f"""SELECT DISTINCT symbol, ex_date d FROM corp_actions WHERE ex_date > ? AND ex_date <= ?
+                 AND (kind IN ({marks}) OR ABS(COALESCE(share_factor, 1) - 1) > 0.001){sym}""",
+             [start, end, *ADJ_KINDS, *arg]),
+            (f"""SELECT DISTINCT symbol, trade_date d FROM daily_data
                  WHERE trade_date > ? AND trade_date <= ? AND series = 'EQ' AND prev_close > 0
-                   AND open_price > 0 AND ABS(open_price / prev_close - 1) > {ADJ_JUMP}{sym}
-                 GROUP BY 1""", [start, end, *arg])):
+                   AND open_price > 0 AND ABS(open_price / prev_close - 1) > {ADJ_JUMP}{sym}""", [start, end, *arg])):
         try:
             d = query_dataframe(sql, par)
         except Exception:                                              # noqa: BLE001
             continue
         for k, v in zip(d["symbol"], d["d"]):
             if pd.notna(v):
-                out[k] = max(out.get(k, date.min), _as_date(v))
+                out.setdefault(k, set()).add(_as_date(v))
     return out
 
 

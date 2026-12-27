@@ -1006,90 +1006,164 @@ POS_WIN = 30           # sessions of rows read: covers contract_lot's 20-session
 
 
 def positions_batch(day, want: dict, inst: str = "OPTSTK") -> dict:
-    """{(symbol, expiry date): positions_read} for want = {symbol: [expiry, ...]}, in four queries.
+    """{(symbol, expiry date): positions_read} for want = {symbol: [expiry, ...]} on one day (positions_days)."""
+    day = ob._as_date(day)
+    return positions_days({day: want}, inst).get(day, {})
 
-    get_board's own steps (prepare_chain, the ladder from today's spot and straddle, contract_lot,
+
+def positions_days(want: dict, inst: str = "OPTSTK", counts: bool = True) -> dict:
+    """{day: {(symbol, expiry date): positions_read}} for want = {day: {symbol: [expiry, ...]}}: many days, one read.
+
+    get_board's own steps (prepare_chain, the ladder from the day's spot and straddle, contract_lot,
     a change of units starting the read) on a POS_WIN-session window instead of 100 days: the
     5-session flow and the lot come out the same (tests/test_options_positions.py checks against
-    contract_table). A contract expiring on `day` is not read (the Options table drops it too)."""
+    contract_table). Nothing after a day is used for that day. A contract expiring on the day is not read
+    (the Options table drops it too).
+
+    counts=False leaves out bull5 / bear5 (contracts, which need every contract's lot on every day): the same words
+    and net shares in half the time, for a table of many weeks."""
     from src.data.repository import query_dataframe
-    day = ob._as_date(day)
-    d0 = ob._day(day)
-    pairs = sorted({(s, ob._as_date(e)) for s, es in want.items() for e in es
-                    if e is not None and pd.notna(e) and ob._as_date(e) > day})
-    if not pairs:
+    todo: dict = {}                                                       # (symbol, expiry) -> its days
+    for d, w in want.items():
+        d = ob._as_date(d)
+        for s, es in w.items():
+            for e in es:
+                if e is not None and pd.notna(e) and ob._as_date(e) > d:
+                    todo.setdefault((s, ob._as_date(e)), set()).add(d)
+    if not todo:
         return {}
-    syms = sorted({s for s, _ in pairs})
-    exps = sorted({e for _, e in pairs})
-    start = (d0 - pd.Timedelta(days=ob.LOOKBACK_DAYS)).date()
+    days = sorted({d for x in todo.values() for d in x})
+    syms, exps = sorted({s for s, _ in todo}), sorted({e for _, e in todo})
+    start = {d: (ob._day(d) - pd.Timedelta(days=ob.LOOKBACK_DAYS)).date() for d in days}
     cal = query_dataframe("""SELECT DISTINCT trade_date FROM index_data
-                             WHERE index_name = 'Nifty 50' AND trade_date BETWEEN ? AND ?""", [start, day])
+                             WHERE index_name = 'Nifty 50' AND trade_date BETWEEN ? AND ?""", [start[days[0]], days[-1]])
     sessions = sorted(pd.to_datetime(cal["trade_date"])) if not cal.empty else []
-    lo = sessions[-POS_WIN].date() if len(sessions) >= POS_WIN else start
-    adj = ob.adjustments(start, day)
+    lo = {}
+    for d in days:
+        x = [y for y in sessions if ob._day(start[d]) <= y <= ob._day(d)]
+        lo[d] = x[-POS_WIN].date() if len(x) >= POS_WIN else start[d]
+    first = min(lo.values())
+    moved = ob.adjustment_dates(start[days[0]], days[-1])
     sm, em = ", ".join("?" * len(syms)), ", ".join("?" * len(exps))
     raw = query_dataframe(
         f"""SELECT symbol, expiry_date, trade_date, strike_price, option_type, close_price, high_price,
                    low_price, contracts, value_lacs, open_interest, chg_in_oi
             FROM fno_bhavcopy WHERE instrument = ? AND trade_date BETWEEN ? AND ?
-              AND symbol IN ({sm}) AND expiry_date IN ({em})""", [inst, lo, day, *syms, *exps])
+              AND symbol IN ({sm}) AND expiry_date IN ({em})""", [inst, first, days[-1], *syms, *exps])
     if raw.empty:
         return {}
     raw["trade_date"] = pd.to_datetime(raw["trade_date"])
-    raw["expiry_date"] = [ob._as_date(x) for x in raw["expiry_date"]]
+    raw["expiry_date"] = pd.to_datetime(raw["expiry_date"]).dt.date
     fut = query_dataframe(
         f"""SELECT symbol, trade_date, expiry_date, close_price, open_interest, chg_in_oi, contracts, value_lacs
             FROM fno_bhavcopy WHERE instrument = ? AND trade_date BETWEEN ? AND ? AND symbol IN ({sm})""",
-        ["FUTIDX" if inst == "OPTIDX" else "FUTSTK", lo, day, *syms])
-    px = query_dataframe(
-        f"""SELECT symbol, trade_date, open_price o, high_price h, low_price l, close_price c, prev_close p
-            FROM daily_data WHERE trade_date = ? AND symbol IN ({sm})
-            ORDER BY symbol, CASE series WHEN 'EQ' THEN 0 ELSE 1 END""", [day, *syms]) \
-        if inst == "OPTSTK" else pd.DataFrame()
-    px = px.drop_duplicates("symbol", keep="first").set_index("symbol") if len(px) else px
-    by = dict(list(raw.groupby(["symbol", "expiry_date"])))
-    fby = dict(list(fut.groupby("symbol"))) if len(fut) else {}
-    out = {}
-    for s, e in pairs:
-        r = by.get((s, e))
-        if r is None:
+        ["FUTIDX" if inst == "OPTIDX" else "FUTSTK", first, days[-1], *syms])
+    fut["trade_date"], fut["expiry_date"] = pd.to_datetime(fut["trade_date"]), pd.to_datetime(fut["expiry_date"]).dt.date
+    px = {}
+    if inst == "OPTSTK":
+        q = query_dataframe(
+            f"""SELECT symbol, trade_date, close_price c FROM daily_data
+                WHERE trade_date IN ({", ".join("?" * len(days))}) AND symbol IN ({sm})
+                ORDER BY symbol, trade_date, CASE series WHEN 'EQ' THEN 0 ELSE 1 END""", [*days, *syms])
+        q = q.drop_duplicates(["symbol", "trade_date"], keep="first")
+        px = {(s, ob._as_date(t)): float(c) for s, t, c in zip(q["symbol"], q["trade_date"], q["c"]) if pd.notna(c) and c > 0}
+    raw = raw.sort_values("trade_date", kind="stable").reset_index(drop=True)
+    fut = fut.sort_values("trade_date", kind="stable").reset_index(drop=True)
+    by, fby = raw.groupby(["symbol", "expiry_date"]).indices, fut.groupby("symbol").indices
+    chain, rday, fday = _all_chains(raw, by, sessions), raw["trade_date"].to_numpy(), fut["trade_date"].to_numpy()
+    out: dict = {}
+    for (s, e), ds in sorted(todo.items()):
+        c, r = chain.get((s, e)), by.get((s, e))
+        if c is None:
             continue
-        a = adj.get(s)
-        if a and a > (start if isinstance(start, date) else ob._as_date(start)):
-            r = r[r["trade_date"] >= ob._day(a)]
-        today = r[r["trade_date"] == d0]
-        if today.empty or not (today["open_interest"].sum() > 0):
-            continue
-        f = fby.get(s, pd.DataFrame(columns=fut.columns))
-        if a and len(f):
-            f = f[pd.to_datetime(f["trade_date"]) >= ob._day(a)]
-        same = f[[ob._as_date(x) == e for x in f["expiry_date"]]] if len(f) else f
-        lot = ob.contract_lot(r, same) or ob._front_lot(f, day) or ob.infer_lot(today)
-        chain = ob.prepare_chain(r, lot, [x for x in sessions if x >= r["trade_date"].min()])
-        if a:
-            first = chain["trade_date"] == chain["trade_date"].min()
-            chain.loc[first, ["d_oi", "d_px"]] = np.nan
-            chain.loc[first, "is_new"] = False
-        if s in getattr(px, "index", []):
-            q = px.loc[s]
-            spot = pd.DataFrame([[q["o"], q["h"], q["l"], q["c"], q["p"]]], index=[d0],
-                                columns=["open", "high", "low", "close", "prev"]).astype("float64")
-            spot = spot[spot["close"] > 0]
-        else:
-            spot = pd.DataFrame(columns=["open", "high", "low", "close", "prev"])
-        smy = ob.session_summary(chain[chain["trade_date"] == d0], spot, e)
-        if smy.empty:
-            continue
-        now = smy.iloc[-1]
-        live = chain[chain["trade_date"] == d0]
-        has = live.groupby("K")["oi"].sum()
-        ks = has[has > 0].index.tolist()
-        step = ob.listed_step(live["K"], now["spot"], inst == "OPTIDX")
-        g = ob.auto_gap(ob.gap_choices(step, s), step, now["spot"], now["straddle"], s)
-        lad = ob.ladder_strikes(ks, float(now["spot"]) if np.isfinite(now["spot"])
-                                else float(np.median(ks)) if ks else 0.0, g)
-        got = positions_read(dict(day=day, summary=smy, chain=chain, ladder=lad))
-        if got:
-            got["left"] = ob.sessions_left(day, e)
-            out[(s, e)] = got
+        f = fby.get(s, np.array([], dtype=int))
+        for d in sorted(ds):
+            a = max((x for x in moved.get(s, ()) if start[d] < x <= d), default=None)
+            low, t = np.datetime64(max(lo[d], a) if a else lo[d]), np.datetime64(d)
+            cut = lambda y: slice(np.searchsorted(y, low), np.searchsorted(y, t, "right"))   # noqa: B023, E731
+            k = cut(c["day"])
+            rows = lambda: (raw.iloc[r[cut(rday[r])]], fut.iloc[f[cut(fday[f])]])            # noqa: B023, E731
+            got = _positions_on(s, e, d, rows, {n: v[k] for n, v in c.items()}, px.get((s, d), np.nan), bool(a),
+                                inst == "OPTIDX", counts)
+            if got:
+                out.setdefault(d, {})[(s, e)] = got
     return out
+
+
+_APART = 1e7           # above any strike: one contract's strikes never meet another's
+
+
+def _all_chains(raw: pd.DataFrame, by: dict, sessions: list) -> dict:
+    """{(symbol, expiry): its rows with their states, oldest first, as arrays}. ob.prepare_chain run ONCE for all of them:
+    each contract's strikes are moved to a range of their own, and back. In shares: a lot only divides, and every
+    side and share here is a ratio."""
+    num = np.empty(len(raw), dtype="int64")
+    for n, k in enumerate(by.values()):
+        num[k] = n
+    strike = pd.to_numeric(raw["strike_price"], errors="coerce").astype("float64")
+    c = ob.apply_states(ob.prepare_chain(raw.assign(strike_price=strike + num * _APART), 1, sessions))
+    c = c.sort_values("trade_date", kind="stable")
+    K = c["K"].to_numpy(float)
+    n = np.floor(K / _APART).astype("int64")
+    x = {"day": c["trade_date"].to_numpy(), "K": np.round(K - n * _APART, 4), "call": (c["side"] == "CE").to_numpy(),
+         "oi": c["oi"].to_numpy(float), "px": c["px"].to_numpy(float), "lean": c["lean"].to_numpy(),
+         "chg": c["d_oi"].abs().fillna(0.0).to_numpy(float)}
+    at = pd.Series(n).groupby(n).indices
+    return {key: {a: v[at[i]] for a, v in x.items()} for i, key in enumerate(by) if i in at}
+
+
+def _level(c: dict, px: float) -> tuple:
+    """(the options' own forward, its straddle) of one session: ob.forward_level and ob._straddle in plain arrays."""
+    ok = np.isfinite(c["px"])
+    a, b = ok & c["call"], ok & ~c["call"]
+    ks, i, j = np.intersect1d(c["K"][a], c["K"][b], return_indices=True)
+    if not len(ks):
+        return np.nan, np.nan
+    ce, pe = c["px"][a][i], c["px"][b][j]
+    near = np.argsort(np.abs(ks - px) if px and np.isfinite(px) else np.abs(ce - pe), kind="stable")[:7]
+    F = float(np.median(ks[near] + ce[near] - pe[near]))
+    m = int(np.abs(ks - F).argmin())                               # the lower strike on a tie, as _straddle
+    tot = float(ce[m] + pe[m])
+    return F, np.nan if abs(ks[m] - F) > max(0.02 * F, 0.5 * tot) else tot
+
+
+_LOT_VALUE = 1e7       # rupees: no lot was ever worth near one crore (NSE keeps them at some 5 to 20 lakh)
+
+
+def _positions_on(sym: str, exp: date, d: date, rows, c: dict, px: float, cut: bool, index: bool, counts: bool) -> dict:
+    """One contract on one day: `c` (its states, in shares) = the window up to that day, oldest first; `rows()` = the
+    window's raw option and future rows, for the lot. `cut` = the window starts at a change of units, so its first
+    session has nothing to compare with."""
+    t = np.datetime64(d)
+    now = c["day"] == t
+    if not now.any() or not (c["oi"][now].sum() > 0):
+        return {}
+    left = ob.sessions_left(d, exp)
+    F, straddle = _level({k: v[now] for k, v in c.items()}, px)
+    spot = px
+    if not np.isfinite(px) or (np.isfinite(F) and abs(px / F - 1) > ob.SPOT_FUT_TOL and left <= 60):
+        spot = F                                                # as session_summary: no price, or another series' price
+    K, oi = c["K"][now], c["oi"][now]
+    ks = np.unique(K[oi > 0]).tolist()
+    step = ob.listed_step(K, spot, index)
+    g = ob.auto_gap(ob.gap_choices(step, sym), step, spot, straddle, sym)
+    lad = ob.ladder_strikes(ks, float(spot) if np.isfinite(spot) else float(np.median(ks)) if ks else 0.0, g)
+    on = np.isin(c["K"], lad)
+    days = np.unique(c["day"][on])[-FLOW_N:]                    # _flow's arithmetic from here
+    if not len(days):
+        return {}
+    use = on & (c["day"] >= days[0])
+    if cut:                                                     # a new unit: the first session's change is unknown
+        use &= c["day"] > c["day"][0]
+    b5, r5 = float(c["chg"][use & (c["lean"] > 0)].sum()), float(c["chg"][use & (c["lean"] < 0)].sum())
+    held = float(c["oi"][on & now].sum())
+    active = (b5 + r5) / len(days) / held if held > 0 else np.nan
+    f5 = (b5 - r5) / (b5 + r5) if b5 + r5 > 0 else np.nan
+    out = dict(flow5=f5, active=active, n_flow=len(days), left=left)
+    if not counts and np.isfinite(spot) and (b5 + r5) * spot >= FLOW_LOTS * _LOT_VALUE:
+        return dict(stance=stance_of(f5, active), **out)        # over FLOW_LOTS contracts whatever the lot is
+    raw, fut = rows()
+    same = fut[(fut["expiry_date"] == exp).to_numpy(dtype=bool)]
+    lot = float(ob.contract_lot(raw, same) or ob._front_lot(fut, d) or ob.infer_lot(raw[raw["trade_date"].to_numpy() == t]) or 1)
+    b5, r5 = b5 / lot, r5 / lot
+    return dict(stance=stance_of(f5, active, b5 + r5), **out) | (dict(bull5=b5, bear5=r5) if counts else {})
