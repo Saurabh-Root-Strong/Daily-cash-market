@@ -440,13 +440,14 @@ def _render_book_graph(pb: dict, number: str) -> None:
         + ("longs and shorts in contracts (counts before a lot-size change converted to the last day's lot size); "
            if bk.get("key") != "opt" else
            "the bullish side and the bearish side in contracts. In options both sides swell and shrink together "
-           "with every monthly expiry, so which side grows FASTER (the bottom panel) matters more than the levels; ")
-        + "▲▼ mark position peaks and bottoms (a 30% swing in the 5-session median). Third panel: what FII did "
-        "over the last 5 sessions — bars above zero are bullish actions, below zero bearish. Expiring contracts "
+           "with every monthly expiry, so which side grows FASTER (the third panel) matters more than the levels; ")
+        + "▲▼ mark position peaks and bottoms (a 30% swing in the 5-session median). Third panel: "
+        f"{bk['metric']} = {bk['definition']} — watch it climb through green bands and sink through red ones; dotted "
+        "lines mark the Nifty turns. Last panel: what FII did over the last 5 sessions — bars above zero are bullish "
+        "actions, below zero bearish. Expiring contracts "
         "leave the book on every " + ("monthly" if bk.get("key") != "opt" else "weekly and monthly")
-        + " expiry, so part of the unwinding/covering around those dates is settlement, not a decision; dotted lines mark "
-        f"the Nifty turns. Bottom panel: {bk['metric']} = {bk['definition']} "
-        "— watch it climb through green bands and sink through red ones. Swing ends are only known afterwards, "
+        + " expiry, so part of the unwinding/covering around those dates is settlement, not a decision. "
+        "Swing ends are only known afterwards, "
         "so this is a map of what happened, not a signal."
         + (" Weekly option expiries roughly double the day's change in this ratio; each swing's ends are "
            "smoothed over up to 3 sessions so one expiry day cannot flip its tag." if bk.get("key") == "opt" else "")
@@ -847,9 +848,13 @@ def _rgba(hex_: str, a: float) -> str:
     return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{a})"
 
 
+def _pct_text(s: pd.Series) -> list[str]:
+    return ["—" if pd.isna(v) else "0%" if abs(v) < 0.05 else f"{v:+.1f}%" for v in s]
+
+
 def _swing_chart(pb: dict) -> go.Figure:
-    """Top: Nifty over coloured swing bands. Bottom: FII long % with its own
-    heavy-long / heavy-short zones and the reading at every turn.
+    """Top: Nifty over coloured swing bands. Then FII's positions, FII long % with
+    its own heavy-long / heavy-short zones and the reading at every turn, and last what FII did.
 
     Bands are drawn as filled polygons (traces), not layout shapes: Streamlit's
     plotly theme paints an opaque plot background that hides below-layer shapes.
@@ -910,15 +915,16 @@ def _swing_chart(pb: dict) -> go.Figure:
                         specs=[[{}], [{"secondary_y": True}], [{}], [{}]],
                         subplot_titles=("Nifty 50 — each band is one swing, coloured by what FII did during it"
                                         " · ▲▼ turn · <b>●</b> = date the turn was confirmed (3% reversal)",
-                                        pos_title, act_title,
+                                        pos_title,
                                         f"{(pb.get('book') or {}).get('metric', 'FII long %')}  =  "
                                         f"{(pb.get('book') or {}).get('definition', 'FII longs ÷ (longs + shorts) in index futures')}"
-                                        f"   ({(pb.get('book') or {}).get('aside', 'short % = 100 − this')})"))
+                                        f"   ({(pb.get('book') or {}).get('aside', 'short % = 100 − this')})",
+                                        act_title))
     for g in legs:
         s0 = max(pd.Timestamp(g["start"]), x0)
         e0 = pd.Timestamp(g["end"])
         c = SCENCOL[g["scenario"]]
-        for r, (lo, hi), a in ((1, (y_lo, y_hi), 0.22), (3, (a_lo, a_hi), 0.07), (4, (s_lo, s_hi), 0.07)):
+        for r, (lo, hi), a in ((1, (y_lo, y_hi), 0.22), (3, (s_lo, s_hi), 0.07), (4, (a_lo, a_hi), 0.07)):
             fig.add_trace(go.Scatter(x=[s0, s0, e0, e0, s0], y=[lo, hi, hi, lo, lo], fill="toself",
                                      fillcolor=_rgba(c, a), line=dict(width=0), mode="lines",
                                      hoverinfo="skip", showlegend=False), row=r, col=1)
@@ -1084,46 +1090,48 @@ def _swing_chart(pb: dict) -> go.Figure:
                                text=" NSE lot-size cut (Nifty 75→65): earlier counts shown in today’s lots",
                                font=dict(size=9.5, color="rgba(255,255,255,0.6)"), row=2, col=1)
 
-    # ---- middle panel: what FII DID (buildup / unwinding / covering)
+    # ---- last panel (user, 27 Dec 2026: rarely looked at): what FII DID (buildup / unwinding / covering).
+    # Hover numbers are ready-made text: the "+.1f" template format printed the raw decimals
     for k in ("LB", "SC", "SB", "LU"):
         fig.add_trace(go.Bar(x=h["date"], y=bars[k], name=acts[k], marker_color=ACOL[k], marker_line_width=0,
-                             opacity=0.7, hovertemplate=acts[k] + " %{y:+.1f}%<extra></extra>"), row=3, col=1)
+                             opacity=0.7, customdata=_pct_text(bars[k]),
+                             hovertemplate=acts[k] + " %{customdata}<extra></extra>"), row=4, col=1)
     fig.add_trace(go.Scatter(x=h["date"], y=net.rolling(3, min_periods=1).mean().clip(a_lo, a_hi),
                              mode="lines", name="NET",
                              line=dict(color="white", width=2), showlegend=False,
-                             customdata=net, hovertemplate="NET action %{customdata:+.1f}% (line = 3-session average)<extra></extra>"),
-                  row=3, col=1)
-    fig.add_hline(y=0, line_color="rgba(255,255,255,0.35)", line_width=1, row=3, col=1)
+                             customdata=_pct_text(net), hovertemplate="NET action %{customdata} (line = 3-session average)<extra></extra>"),
+                  row=4, col=1)
+    fig.add_hline(y=0, line_color="rgba(255,255,255,0.35)", line_width=1, row=4, col=1)
     for g in closed:
         fig.add_vline(x=pd.Timestamp(g["end"]), line_color=("#ef5350" if g["dir"] > 0 else "#26a69a"),
-                      line_width=1, line_dash="dot", opacity=0.6, row=3, col=1)
+                      line_width=1, line_dash="dot", opacity=0.6, row=4, col=1)
 
-    # ---- bottom panel: FII's own heavy-long / heavy-short zones (trailing year)
+    # ---- third panel: FII's own heavy-long / heavy-short zones (trailing year)
     fig.add_trace(go.Scatter(x=h["date"], y=h["p90"], mode="lines", showlegend=False,
                              line=dict(color="rgba(38,166,154,0.9)", width=1, dash="dash"),
-                             hovertemplate="heavy-long line %{y:.1f}%<extra></extra>"), row=4, col=1)
+                             hovertemplate="heavy-long line %{y:.1f}%<extra></extra>"), row=3, col=1)
     fig.add_trace(go.Scatter(x=h["date"], y=[s_hi] * len(h), mode="lines", showlegend=False,
                              line=dict(width=0), fill="tonexty", fillcolor="rgba(38,166,154,0.10)",
-                             hoverinfo="skip"), row=4, col=1)
+                             hoverinfo="skip"), row=3, col=1)
     fig.add_trace(go.Scatter(x=h["date"], y=[s_lo] * len(h), mode="lines", showlegend=False,
-                             line=dict(width=0), hoverinfo="skip"), row=4, col=1)
+                             line=dict(width=0), hoverinfo="skip"), row=3, col=1)
     fig.add_trace(go.Scatter(x=h["date"], y=h["p10"], mode="lines", showlegend=False,
                              line=dict(color="rgba(239,83,80,0.9)", width=1, dash="dash"),
                              fill="tonexty", fillcolor="rgba(239,83,80,0.10)",
-                             hovertemplate="heavy-short line %{y:.1f}%<extra></extra>"), row=4, col=1)
+                             hovertemplate="heavy-short line %{y:.1f}%<extra></extra>"), row=3, col=1)
     if is_opt:
         # weekly option expiries put a sawtooth in the daily ratio; show it faint and draw
         # the 5-session median as the line to read
         fig.add_trace(go.Scatter(x=h["date"], y=sh, mode="lines", name="daily", showlegend=False,
                                  line=dict(color="rgba(100,181,246,0.35)", width=1),
-                                 hovertemplate="daily %{y:.1f}%<extra></extra>"), row=4, col=1)
+                                 hovertemplate="daily %{y:.1f}%<extra></extra>"), row=3, col=1)
         fig.add_trace(go.Scatter(x=h["date"], y=sh.rolling(5, min_periods=1).median(), mode="lines",
                                  name="FII", showlegend=False, line=dict(color="#64b5f6", width=2.2),
-                                 hovertemplate="5-session median %{y:.1f}%<extra></extra>"), row=4, col=1)
+                                 hovertemplate="5-session median %{y:.1f}%<extra></extra>"), row=3, col=1)
     else:
         fig.add_trace(go.Scatter(x=h["date"], y=sh, mode="lines", name="FII", showlegend=False,
                                  line=dict(color="#64b5f6", width=2),
-                                 hovertemplate="FII %{y:.1f}%<extra></extra>"), row=4, col=1)
+                                 hovertemplate="FII %{y:.1f}%<extra></extra>"), row=3, col=1)
     for g in closed:
         e0 = pd.Timestamp(g["end"])
         top = g["dir"] > 0
@@ -1135,14 +1143,14 @@ def _swing_chart(pb: dict) -> go.Figure:
             marker=dict(symbol="triangle-down" if top else "triangle-up", size=10,
                         color="#ef5350" if top else "#26a69a", line=dict(width=1, color="#111")),
             text=[f"{v:.1f}%" if g["end"] not in crowded else ""], textposition="top center" if top else "bottom center",
-            textfont=dict(size=9.5, color="rgba(255,255,255,0.85)"), hoverinfo="skip"), row=4, col=1)
+            textfont=dict(size=9.5, color="rgba(255,255,255,0.85)"), hoverinfo="skip"), row=3, col=1)
     lx = h["date"].iloc[int(len(h) * 0.02)]
     for y, txt, c in ((h["p90"].dropna().iloc[0] if h["p90"].notna().any() else None,
                        "FII HEAVY-LONG zone (top 10% of its year)", "#26a69a"),
                       (h["p10"].dropna().iloc[0] if h["p10"].notna().any() else None,
                        "FII HEAVY-SHORT zone (bottom 10% of its year)", "#ef5350")):
         if y is not None:
-            fig.add_annotation(x=h.loc[h["p90"].notna(), "date"].iloc[0], y=y, row=4, col=1, xanchor="left", yanchor="bottom" if c == "#26a69a" else "top",
+            fig.add_annotation(x=h.loc[h["p90"].notna(), "date"].iloc[0], y=y, row=3, col=1, xanchor="left", yanchor="bottom" if c == "#26a69a" else "top",
                                showarrow=False, text=txt, font=dict(size=10, color=c))
 
     fig.update_layout(height=1380, margin=dict(l=70, r=20, t=40, b=10), hovermode="x unified",
@@ -1153,7 +1161,7 @@ def _swing_chart(pb: dict) -> go.Figure:
         ann.x, ann.xanchor = 0, "left"
     fig.update_yaxes(title_text="Nifty 50", gridcolor="rgba(255,255,255,0.06)", range=[y_lo, y_hi], row=1, col=1)
     fig.update_yaxes(title_text="FII action", gridcolor="rgba(255,255,255,0.06)", range=[a_lo, a_hi],
-                     ticksuffix="%", zeroline=False, row=3, col=1)
+                     ticksuffix="%", zeroline=False, row=4, col=1)
     fig.update_yaxes(title_text=("Longs (k)" if is_fut else "Contracts (k)"),
                      title_font=dict(color="#26a69a" if is_fut else "rgba(255,255,255,0.8)"),
                      tickfont=dict(color="#26a69a" if is_fut else "rgba(255,255,255,0.8)"),
@@ -1161,7 +1169,7 @@ def _swing_chart(pb: dict) -> go.Figure:
     fig.update_yaxes(title_text=("Shorts (k)" if is_fut else ""), title_font=dict(color="#ef5350"),
                      tickfont=dict(color="#ef5350"), showgrid=False, visible=is_fut, row=2, col=1, secondary_y=True)
     fig.update_yaxes(title_text=(pb.get("book") or {}).get("metric", "FII long %"), gridcolor="rgba(255,255,255,0.06)", range=[s_lo, s_hi],
-                     ticksuffix="%", row=4, col=1)
+                     ticksuffix="%", row=3, col=1)
     fig.update_xaxes(gridcolor="rgba(255,255,255,0.04)", range=[x0, x1])
     return fig
 

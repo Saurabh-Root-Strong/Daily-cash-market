@@ -34,7 +34,7 @@ from src.analytics.futures_stance import LEAN_OI
 from src.analytics.options_stance import FLOW_CUT, FLOW_LOTS
 from src.analytics.player_stance import Z_MIN, Z_WIN
 
-SHOW_WEEKS = 12             # rows in the weekly table (user, 27 Dec 2026); Big Players keeps its own 18
+SHOW_WEEKS = 12             # rows in the weekly table (user, 27 Dec 2026); Big Players has its own (player_weekly)
 NEAR = 0.05                 # strikes within 5% of the index: the widest agreement with 'Positions say'
 DAY_OI = LEAN_OI / 5 ** 0.5   # one day: the weekly 3% scaled to a day (Nifty moves about 2% on a typical one)
 ROLL_DEAD = 0.08            # a settlement week must beat its usual change by more than the usual's own typical miss

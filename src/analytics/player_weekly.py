@@ -39,7 +39,7 @@ from src.analytics.player_legs import LEGS, main_reason, moved
 from src.analytics.player_stance import DEAD, OPT_EXPIRY_DROP, Z_MIN, Z_WIN, build, fut_settled
 
 WINDOW = 13                 # weeks: one quarter
-SHOW_WEEKS = 18             # rows in the weekly table: four months (user, 27 Dec 2026)
+SHOW_WEEKS = 12             # rows in the weekly table by default (user, 27 Dec 2026)
 WEAK, TURN = 0.15, 0.50
 SIZE_WIN, SIZE_MIN = 104, 26
 QUIET = 0.5                 # of the usual swing size

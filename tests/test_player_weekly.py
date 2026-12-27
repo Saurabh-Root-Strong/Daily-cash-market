@@ -216,7 +216,8 @@ def test_days_open_right_under_the_ticked_week():
             at.run()
             assert not at.exception
             return at.session_state["seen"]
-        for first, then in ((3, 7), (0, 17), (17, 0)):
+        last = len(names) - 1
+        for first, then in ((3, 7), (0, last), (last, 0)):
             seen = click(key, [first])
             assert seen[0][1] == first and seen[0][2][-1] == "▾ " + names[first] and seen[1][2][-1] == "Whole week"
             assert [x[2:] for x in seen[0][2] + (seen[2][2] if len(seen) > 2 else [])] == names
@@ -315,7 +316,7 @@ def test_weeks_since_starts_at_the_week_holding_the_date():
 
 
 def test_the_date_box(monkeypatch):
-    """Empty = 18 weeks; a date = from its week; cleared = 18 again; a page date before the pick clears it."""
+    """Empty = 12 weeks; a date = from its week; cleared = 12 again; a page date before the pick clears it."""
     from streamlit.testing.v1 import AppTest
 
     from src.dashboard.cache import queries as q
@@ -338,17 +339,17 @@ def test_the_date_box(monkeypatch):
         st.session_state["n"] = len(out["weeks"])
         assert all(k["end"] in out["days"] for k in out["weeks"])
     at = AppTest.from_function(app).run()
-    assert not at.exception and at.session_state["n"] == 18 and "last 18 weeks" in at.markdown[0].value
+    assert not at.exception and at.session_state["n"] == 12 and "last 12 weeks" in at.markdown[0].value
     at.date_input[0].set_value(last - timedelta(weeks=40)).run()
     assert not at.exception and at.session_state["n"] == 41 and "41 weeks" in at.markdown[0].value
     at.date_input[0].set_value(last).run()
     assert at.session_state["n"] == 1 and "1 week" in at.markdown[0].value
     monkeypatch.setattr(tab, "_test_day", last - timedelta(days=30))
     at.run()
-    assert not at.exception and at.date_input[0].value is None and at.session_state["n"] == 18
+    assert not at.exception and at.date_input[0].value is None and at.session_state["n"] == 12
     at.date_input[0].set_value(last - timedelta(weeks=20)).run()
     at.date_input[0].set_value(None).run()
-    assert not at.exception and at.session_state["n"] == 18
+    assert not at.exception and at.session_state["n"] == 12
 
 
 def test_legs_reach_back_as_far_as_the_weeks(monkeypatch):

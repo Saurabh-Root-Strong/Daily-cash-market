@@ -372,7 +372,7 @@ def weeks_since(weeks: list[dict], since: date) -> list[dict]:
 
 
 def _pick_since(name: str, w: dict, day: date) -> dict:
-    """The date box above the weeks. Empty = the usual last 18 weeks. Returns w with the weeks to show."""
+    """The date box above the weeks. Empty = the usual last SHOW_WEEKS weeks. Returns w with the weeks to show."""
     from src.dashboard.cache.queries import cached_player_weekly
     head = st.empty()
     since = None
