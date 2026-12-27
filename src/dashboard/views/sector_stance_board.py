@@ -338,6 +338,12 @@ def _fno_note(day: date, t: pd.DataFrame) -> list:
                 if pd.Timestamp(day) >= sf.FIRST else
                 ["no futures | options columns: the F&O record starts 03 Jan 2022"])
     out, k = [], {s: len((f["sector"].get(s) or {}).get("members") or {}) for s in t["sector"].astype(str)}
+    if "stance" in t:
+        near = {s: (f["sector"].get(s) or {}).get("near") for s in k}
+        odd = [f"{s} (futures cover {f['cover'][s]:.0%} of its weight)" for s, m in zip(t["sector"].astype(str), t["stance"].astype(str))
+               if {m, near[s]} == {"long", "short"} and s in (f.get("cover") or {})]
+        if odd:
+            out.append("near futures say the opposite of Master stance, which also reads stocks without futures: " + ", ".join(odd))
     thin = [f"{s} ({n})" for s, n in k.items() if sf.MIN_STOCKS <= n < sf.THIN_STOCKS]
     none = [f"{s} ({n})" for s, n in k.items() if n < sf.MIN_STOCKS]
     if thin:

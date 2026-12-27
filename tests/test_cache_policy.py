@@ -85,3 +85,36 @@ def test_walk_forward_backtests_use_the_backtest_ttl(fn):
     assert kw.get("ttl") == "_TTL_BACKTEST", (
         f"{fn} uses ttl={kw.get('ttl')!r}; walk-forward backtests belong on "
         "_TTL_BACKTEST")
+
+
+def test_everything_kept_per_file_date_is_dropped_when_the_file_changes():
+    """`st.cache_resource` has no ttl here: one missing from the lists keeps the old file's numbers until a restart
+    (Sector Performance's 'Next 1-2 days' did)."""
+    from src.dashboard.cache import queries as q
+    kept = {n.name for n in ast.walk(ast.parse(_QUERIES.read_text(encoding="utf-8"))) if isinstance(n, ast.FunctionDef)
+            for d in n.decorator_list if "cache_resource" in ast.dump(d)}
+    assert len(kept) >= 10 and kept <= set().union(*q._BUILT_FROM.values())
+    assert all(hasattr(getattr(q, n), "clear") for v in q._BUILT_FROM.values() for n in v)
+
+
+def test_a_stamp_drops_what_was_built_before_it_is_handed_on(monkeypatch):
+    from datetime import date
+    from src.analytics import futures_stance as fs, sector_stance as sst
+    from src.dashboard.cache import queries as q
+    hits, now, d = [], {"c": "a", "f": "a"}, date(2026, 12, 24)
+    monkeypatch.setattr(q, "_STAMPS", {})
+    monkeypatch.setattr(sst, "file_stamp", lambda _: now["c"])
+    monkeypatch.setattr(fs, "file_stamp", lambda _: now["f"])
+    for v in q._BUILT_FROM.values():
+        for n in v:
+            monkeypatch.setattr(getattr(q, n), "clear", lambda n=n: hits.append(n))
+    go = q.cached_sector_fno_stamp.__wrapped__
+    assert go(d, d) == go(d, d) == "a|a" and hits == []
+    now["f"] = "b"
+    assert go(d, d) == "a|b" and hits == list(q._BUILT_FROM["fno"])
+    hits.clear()
+    go(date(2026, 12, 23), d), go(d, d)                                   # another date is not a correction
+    assert hits == []
+    now["c"] = "c"
+    go(d, d)
+    assert hits == list(q._BUILT_FROM["cash"])

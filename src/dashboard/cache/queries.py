@@ -501,8 +501,32 @@ def cached_stance_model(trade_date: date, latest: date):
 
 @st.cache_data(ttl=_TTL)
 def cached_fno_latest() -> date | None:
-    from src.analytics.futures_stance import latest_session
-    return latest_session()
+    from src.analytics.futures_stance import file_stamp, latest_session
+    d = latest_session()
+    if d is not None:
+        _seen("fno", d, file_stamp(d))
+    return d
+
+
+# What is kept per date and built from the cash file / the F&O file. All of it is dropped the moment either file's stamp
+# is found changed for the same date -- by whoever reads the stamp first, so nothing built from the old file can be
+# saved under the new stamp (the finished-day results below keep it for hours).
+_BUILT_FROM = {
+    "cash": ("cached_sector_stance_panel", "cached_delivery_frames", "cached_cash_lean", "cached_lean_wide",
+             "cached_sub_stance_model", "cached_delivery_model", "cached_sector_stance_board", "cached_sub_stance_board"),
+    "fno": ("cached_stance_panel", "cached_renames", "cached_lean_frame", "cached_lean_wide", "cached_turns_frame",
+            "cached_turn_events", "cached_turn_counts", "cached_stance_model", "cached_lean_model"),
+}
+_STAMPS: dict = {}
+
+
+def _seen(kind: str, day: date, stamp: str) -> str:
+    old = _STAMPS.get((kind, day))
+    _STAMPS[(kind, day)] = stamp
+    if old not in (None, stamp):
+        for n in _BUILT_FROM[kind]:
+            globals()[n].clear()
+    return stamp
 
 
 @st.cache_data(ttl=_TTL, max_entries=30)
@@ -1129,15 +1153,8 @@ def cached_sector_stance_latest() -> date | None:
     from src.analytics.sector_stance import file_stamp, latest_session
     d = latest_session()
     if d is not None:
-        now = file_stamp(d)
-        if _CASH_SEEN.get("stamp", now) != now:
-            cached_sector_stance_panel.clear()
-            cached_delivery_frames.clear()
-        _CASH_SEEN["stamp"] = now
+        _seen("cash", d, file_stamp(d))
     return d
-
-
-_CASH_SEEN: dict = {}
 
 
 @st.cache_resource(max_entries=1, show_spinner="Building every sector and subsector's price from its stocks "
@@ -1383,7 +1400,7 @@ _TTL_EOD = 6 * 3600
 @st.cache_data(ttl=_TTL, max_entries=4, show_spinner=False)
 def cached_sector_fno_stamp(latest: date, fno_latest: date) -> str:
     from src.analytics import futures_stance as fs, sector_stance as sst
-    return f"{sst.file_stamp(latest)}|{fs.file_stamp(fno_latest)}"
+    return f"{_seen('cash', latest, sst.file_stamp(latest))}|{_seen('fno', fno_latest, fs.file_stamp(fno_latest))}"
 
 
 @st.cache_data(ttl=_TTL_EOD, max_entries=8, show_spinner=False)
@@ -1415,6 +1432,7 @@ def cached_sector_fno(trade_date: date, latest: date, fno_latest: date, stamp: s
             "press": {(page[str(r.symbol)], sl): float(v) for r in pr.itertuples()
                       for sl, v in (("near", r.p_near), ("next", r.p_next)) if pd.notna(v)},
             "stock": {(r.symbol, r.slot): (r.stance, r.expiry) for r in rows.itertuples()},
+            "cover": sf.covered(sf.groups(s, trade_date, "sector"), rows.loc[rows["slot"] == "near", "symbol"]),
             "exp": {k: g["expiry"].mode().iloc[0] for k, g in rows.groupby("slot")},
             "fut": dict(zip(rows["symbol"], rows["fut"])), "lost": lost}
 

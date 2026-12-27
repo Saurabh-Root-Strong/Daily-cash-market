@@ -120,10 +120,13 @@ def run_daily_pipeline(write_marker: bool = True) -> int:
 
     # FII/DII daily cash flows — fetch NSE provisional figures.
     try:
-        from src.ingestion.fii_dii_cash_fetcher import run_fii_dii_cash_daily
+        from src.ingestion.fii_dii_cash_fetcher import fill_missing_sessions, run_fii_dii_cash_daily
         n = run_fii_dii_cash_daily()
         if n:
             print(f"FII/DII cash: updated {n} day(s) from NSE")
+        n = fill_missing_sessions()
+        if n:
+            print(f"FII/DII cash: filled {n} missed session(s)")
     except Exception as exc:
         print(f"FII/DII cash fetch failed (non-fatal): {exc}")
 

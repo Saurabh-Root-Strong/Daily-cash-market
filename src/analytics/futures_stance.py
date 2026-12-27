@@ -700,16 +700,27 @@ def latest_session() -> Optional[date]:
 
 
 def file_stamp(day) -> str:
-    """The newest file's identity: its date and its futures row count, so a re-loaded (corrected)
+    """The newest file's identity: its date, row count and open interest, so a re-loaded (corrected)
     file for the same date builds a new panel instead of serving the old one."""
     d = query_dataframe("""SELECT COUNT(*) n, SUM(open_interest) o FROM fno_bhavcopy
                            WHERE trade_date = ? AND instrument IN ('FUTIDX', 'FUTSTK')""", [day])
     n = int(d["n"].iloc[0]) if not d.empty else 0
     o = int(d["o"].iloc[0] or 0) if not d.empty else 0
+    # what a correction changes without adding a row: futures and cash prices of the last weeks (the panel carries the
+    # stocks' cash returns), the newest session's options, the bonus / split list
+    m = query_dataframe(
+        """SELECT (SELECT SUM(CAST(ROUND(close_price * 100) AS BIGINT)) + SUM(contracts) + SUM(open_interest) FROM fno_bhavcopy
+                    WHERE instrument IN ('FUTIDX', 'FUTSTK') AND trade_date BETWEEN ? AND ?) f,
+                  (SELECT COUNT(*) + SUM(CAST(ROUND(close_price * 100) AS BIGINT)) + SUM(CAST(ROUND(prev_close * 100) AS BIGINT))
+                     FROM daily_data WHERE series = 'EQ' AND trade_date BETWEEN ? AND ?) c,
+                  (SELECT COUNT(*) + SUM(open_interest) FROM fno_bhavcopy WHERE trade_date = ?) x,
+                  (SELECT COUNT(*) FROM corp_actions) a""",
+        [pd.Timestamp(day).date() - pd.Timedelta(days=45), day] * 2 + [day])
+    m = "-".join(f"{int(v) % 1_000_000_007}" if pd.notna(v) else "0" for v in m.iloc[0]) if len(m) else "0"
     # every futures row ever loaded too: a backfilled or repaired OLDER date changes this
     t = query_dataframe("SELECT COUNT(*) n FROM fno_bhavcopy WHERE instrument IN ('FUTIDX', 'FUTSTK')", [])
     tot = int(t["n"].iloc[0]) if not t.empty else 0
-    return f"v{SCHEMA}_{pd.Timestamp(day):%Y%m%d}_{n}_{o % 1_000_000:06d}_{tot}"
+    return f"v{SCHEMA}_{pd.Timestamp(day):%Y%m%d}_{n}_{o % 1_000_000:06d}_{tot}_{m}"
 
 
 def get_panel(end: Optional[date] = None) -> pd.DataFrame:

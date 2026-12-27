@@ -981,8 +981,8 @@ def latest_session() -> Optional[date]:
 
 def file_stamp(day) -> str:
     """The data's identity: the newest session and its row count, every EQ row, every delivery figure
-    (loaded after the prices, by an update that adds no row), the taxonomy and segments, the corporate-action list -- a backfill, a re-mapped stock or a new bonus builds a
-    new panel."""
+    (loaded after the prices, by an update that adds no row), the taxonomy and segments, the corporate-action list -- a corrected price, a backfill,
+    a re-mapped stock or a new bonus builds a new panel."""
     q = query_dataframe(
         """SELECT (SELECT COUNT(*) FROM daily_data WHERE series = 'EQ' AND trade_date = ?) n,
                   (SELECT COUNT(*) FROM daily_data WHERE series = 'EQ') tot,
@@ -990,7 +990,10 @@ def file_stamp(day) -> str:
                   (SELECT SUM(hash(symbol || '|' || COALESCE(sector, '') || '|' || COALESCE(industry, '')))
                      % 1000000 FROM v_sector_master) tx,
                   (SELECT COUNT(*) FROM index_data WHERE index_name = ?) b,
-                  (SELECT COUNT(*) FROM daily_data WHERE series = 'EQ' AND deliv_per > 0) dl""", [day, BENCH])
+                  (SELECT COUNT(*) FROM daily_data WHERE series = 'EQ' AND deliv_per > 0) dl,
+                  (SELECT SUM(CAST(ROUND(close_price * 100) AS BIGINT)) + 3 * SUM(CAST(ROUND(prev_close * 100) AS BIGINT))
+                          + 7 * SUM(CAST(ROUND(COALESCE(deliv_per, 0) * 100) AS BIGINT))
+                     FROM daily_data WHERE series = 'EQ') px""", [day, BENCH])
     v = [int(x) if pd.notna(x) else 0 for x in q.iloc[0].tolist()]
     try:
         g = query_dataframe("SELECT SUM(hash(symbol || '|' || COALESCE(segment, ''))) % 1000000 h FROM stock_segments", [])

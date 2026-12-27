@@ -162,15 +162,15 @@ def test_late_delivery_file_drops_the_kept_tables(monkeypatch):
     hits, now = [], ["a"]
     monkeypatch.setattr(sst, "latest_session", lambda: date(2026, 12, 24))
     monkeypatch.setattr(sst, "file_stamp", lambda d: now[0])
-    monkeypatch.setattr(q, "_CASH_SEEN", {})
-    for n in ("cached_sector_stance_panel", "cached_delivery_frames"):
+    monkeypatch.setattr(q, "_STAMPS", {})
+    for n in q._BUILT_FROM["cash"]:
         monkeypatch.setattr(getattr(q, n), "clear", lambda n=n: hits.append(n))
     go = q.cached_sector_stance_latest.__wrapped__
     go(), go()
     assert hits == []
     now[0] = "b"                                                          # delivery loaded after the prices
     go(), go()
-    assert hits == ["cached_sector_stance_panel", "cached_delivery_frames"]
+    assert hits == list(q._BUILT_FROM["cash"])
 
 
 def test_whole_day_without_delivery_says_so(monkeypatch):

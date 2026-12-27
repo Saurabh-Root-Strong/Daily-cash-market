@@ -58,6 +58,13 @@ def groups(stocks: pd.DataFrame, day, level: str = "sector") -> dict:
     return out
 
 
+def covered(groups_: dict, symbols) -> dict:
+    """{row key: share of the row's weight (0-1) in stocks that have futures}. Master stance reads all of the row, the
+    futures columns only this part: Defence, 13 Nov 2026, LONG on two stocks outside F&O while its futures were SHORT."""
+    have = set(symbols)
+    return {k: sum(x for s, x in g.items() if s in have) / sum(g.values()) for k, g in groups_.items() if sum(g.values()) > 0}
+
+
 def _filed(p: pd.DataFrame, names: dict | None) -> pd.DataFrame:
     """Panel rows under the page's stock names; `fut` keeps the panel's own."""
     fut = p["symbol"].astype(str)

@@ -152,6 +152,43 @@ def run_fii_dii_cash_daily() -> int:
     return get_repository().upsert_fii_dii_cash(df)
 
 
+# ── Missed sessions ───────────────────────────────────────────────────────────
+# NSE only serves its latest session, so a night the job did not run stayed missing for good (9 sessions between 28 Jul
+# and 8 Dec 2026), and every "last 5 sessions" of flows silently reached further back.
+
+def missing_sessions() -> list:
+    """Sessions of the last 400 days (Nifty 50 traded) without a cash-flow row, before the newest stored one."""
+    from src.data.repository import query_dataframe
+    d = query_dataframe("""SELECT DISTINCT trade_date d FROM index_data
+                           WHERE index_name = 'Nifty 50' AND trade_date >= CURRENT_DATE - 400
+                             AND trade_date >= (SELECT MIN(trade_date) FROM fii_dii_cash)
+                             AND trade_date < (SELECT MAX(trade_date) FROM fii_dii_cash)
+                             AND trade_date NOT IN (SELECT trade_date FROM fii_dii_cash) ORDER BY 1""", [])
+    return [pd.Timestamp(x).date() for x in d["d"]]
+
+
+def fill_missing_sessions() -> int:
+    """Add the missing sessions, never touching a stored one. The history source is used only if it agrees with NSE's own
+    figures on the last sessions stored from NSE. Returns rows written."""
+    from src.data.repository import query_dataframe
+    need = missing_sessions()
+    if not need:
+        return 0
+    got = fetch_fii_dii_insights_market()
+    if got.empty:
+        return 0
+    got = got.dropna(subset=["fii_net", "dii_net"]).drop_duplicates("trade_date", keep="last")
+    ref = query_dataframe("""SELECT trade_date, fii_net f, dii_net d FROM fii_dii_cash WHERE source = 'NSE'
+                             ORDER BY trade_date DESC LIMIT 60""", [])
+    ref["trade_date"] = pd.to_datetime(ref["trade_date"]).dt.date
+    j = ref.merge(got, on="trade_date")
+    if len(j) < 20 or ((j["f"].astype(float) - j["fii_net"]).abs().gt(1) | (j["d"].astype(float) - j["dii_net"]).abs().gt(1)).any():
+        log.warning("FII/DII history source does not match NSE on %d shared sessions: gaps left open", len(j))
+        return 0
+    add = got[got["trade_date"].isin(need)]
+    return get_repository().upsert_fii_dii_cash(add) if len(add) else 0
+
+
 # ── Full-history backfill: insights.market ────────────────────────────────────
 
 _INSIGHTS_URL = "https://insights.market/api/fii-dii/activity?period=daily&type=overall"

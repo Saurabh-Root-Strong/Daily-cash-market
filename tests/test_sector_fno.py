@@ -149,3 +149,14 @@ def test_pressure_is_the_last_tag_and_absent_when_unread(view):
     assert s["_fnear"][0][-1] == "P60%" and len(s["_fnear"][1]) == 3
     one = sb._with_fno(pd.DataFrame({"sector": ["k"], "name": ["one"]}), "sub", d, sector="IT")
     assert one["_fnear"][0][-1] == "P60%"
+
+
+def test_a_sector_whose_futures_oppose_master_stance_is_named_with_its_cover(view):
+    assert sf.covered({"D": {"A": .4, "B": .2, "X": .4}, "E": {}}, ["A", "B", "Z"]) == {"D": pytest.approx(.6)}
+    view["cover"], t = {"IT": .63}, lambda s: pd.DataFrame({"sector": ["IT", "Textiles"], "stance": [s, "long"]})
+    hit = " / ".join(sb._fno_note(date(2025, 6, 16), t("short")))
+    assert "opposite of Master stance" in hit and "IT (futures cover 63% of its weight)" in hit and "Textiles (futures" not in hit
+    for s in ("long", "flat"):
+        assert "opposite" not in " / ".join(sb._fno_note(date(2025, 6, 16), t(s)))
+    del view["cover"]                                                     # a result kept from before this figure existed
+    assert "opposite" not in " / ".join(sb._fno_note(date(2025, 6, 16), t("short")))
