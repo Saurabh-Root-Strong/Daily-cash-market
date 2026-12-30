@@ -83,6 +83,13 @@ def _is_attach_race(exc: Exception) -> bool:
     return "unique file handle conflict" in str(exc).lower()
 
 
+# DuckDB 1.5.2 returns wrong rows for "ORDER BY trade_date DESC LIMIT n" on a table whose days were re-written: this step
+# picks the blocks to read by row count, and counts the deleted copies too, so it stops before it has n real rows. Found
+# 30 Dec 2026: the last 5 days of fii_dii_cash came back as 29, 28, 24, 23 and 8 Dec. No error, no warning. Date
+# filters (WHERE) are not affected. A setting of the whole database, so every connection of the process has it.
+_ENGINE_GUARD = "SET disabled_optimizers = 'row_group_pruner'"
+
+
 def _open(db_path: str, read_only: bool) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection, retrying transient cross-process lock errors.
 
@@ -93,7 +100,9 @@ def _open(db_path: str, read_only: bool) -> duckdb.DuckDBPyConnection:
     last_exc: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            return duckdb.connect(db_path, read_only=read_only)
+            conn = duckdb.connect(db_path, read_only=read_only)
+            conn.execute(_ENGINE_GUARD)
+            return conn
         except Exception as exc:  # noqa: BLE001 — re-raised below unless it's a lock
             race = _is_attach_race(exc)
             if not race and not _is_lock_error(exc):

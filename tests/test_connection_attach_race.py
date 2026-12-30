@@ -1,4 +1,6 @@
 """connection._open: DuckDB's in-process attach race is retried, real errors are not."""
+from types import SimpleNamespace
+
 import duckdb
 import pytest
 
@@ -7,16 +9,17 @@ from src.data import connection as c
 
 def test_attach_race_is_retried(monkeypatch):
     calls = {"n": 0}
+    conn = SimpleNamespace(execute=lambda sql: None)
 
     def fake(path, read_only=False):
         calls["n"] += 1
         if calls["n"] < 3:
             raise duckdb.BinderException('Binder Error: Unique file handle conflict: Cannot attach "market_data" - '
                                          'the database file "x.duckdb" is already attached by database "market_data"')
-        return "conn"
+        return conn
 
     monkeypatch.setattr(c.duckdb, "connect", fake)
-    assert c._open("x.duckdb", False) == "conn" and calls["n"] == 3
+    assert c._open("x.duckdb", False) is conn and calls["n"] == 3
     # an in-process race is not the nightly job's lock: pages must not say 'update running'
     assert not c.is_lock_error(duckdb.BinderException("Unique file handle conflict: Cannot attach"))
 
