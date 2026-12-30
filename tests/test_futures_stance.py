@@ -42,10 +42,12 @@ def _market(n_days=520, split_on=None, seed=0):
 
 @pytest.fixture
 def panel(monkeypatch):
-    def make(cash=None, drop=None, **kw):
+    def make(cash=None, drop=None, leave=None, **kw):
         raw = _market(**kw)
         if drop is not None:                        # sessions the symbol had no futures
             raw = raw[~raw["trade_date"].isin(drop)]
+        if leave is not None:                       # its last contract: no later month was ever listed
+            raw = raw[(raw["expiry_date"] <= leave) & (raw["trade_date"] <= leave)]
         monkeypatch.setattr(fs, "_raw", lambda end: raw.copy())
         monkeypatch.setattr(fs, "_cash", lambda a, b, ren: None if cash is None else cash.copy())
         units = {("TEST", pd.Timestamp(kw["split_on"]))} if kw.get("split_on") is not None else set()
@@ -68,6 +70,52 @@ def test_returns_never_cross_a_roll(panel):
     far = p[p["slot"] == "far"].sort_values("trade_date")
     # the far slot moves to a contract listed that day: nothing to compare with
     assert far.loc[far["age"] == 0, "ret1"].isna().all()
+
+
+def test_a_month_that_settled_is_not_the_near_month(panel):
+    """29 Dec 2026: the page after that close still showed 'near - 29 Dec - expires today', a contract with no life left."""
+    p = panel()
+    m = p[p["slot"].isin(fs.SLOTS[1:])]
+    assert (m["expiry"] > m["trade_date"]).all() and (m["left"] >= 1).all()
+    over = p[p["slot"] == fs.SETTLED]
+    a = p[p["slot"] == "all"].set_index("trade_date")
+    assert len(over) > 20 and (over["expiry"] == over["trade_date"]).all() and set(over["trade_date"]) == set(a.index[a["settle"]])
+    # its open interest is in that day's total, and only there: the months and it add up to the book every day
+    assert np.allclose(p[p["slot"] != "all"].groupby("trade_date")["oi"].sum(), a["oi"])
+    assert (over["stance"] == "no data").all()
+
+    day = over["trade_date"].iloc[-2]
+    i = a.index.get_loc(day)
+    before, on, after = (fs.board(p, "TEST", d).set_index("slot") for d in a.index[i - 1:i + 2])
+    assert list(on.index) == ["all", "near", "next"] and "far" in before.index and "far" in after.index    # lists a session later
+    assert before.loc["near", "left"] == 1 and before.loc["near", "expiry"] == day                        # its last morning: still near
+    assert on.loc["near", "expiry"] == before.loc["next", "expiry"] == after.loc["near", "expiry"]
+    assert on.loc["near", "d_oi"] < 0 or on.loc["near", "day_word"] == "roll"
+    assert on.loc["all", "changed"][0] == "the old near month settled today" and "expires today" not in on.loc["near", "changed"]
+
+
+def test_a_stock_with_no_month_left_has_no_side(panel):
+    """INOXWIND left F&O on 29 Dec 2026: its ALL MONTHS row still said LONG with nothing open."""
+    p = panel(leave=pd.Timestamp("2024-05-31"))
+    a = p[p["slot"] == "all"].set_index("trade_date")
+    gone = a["expiry"].isna()
+    assert gone.sum() == 1 and gone.iloc[-1] and a["settle"].iloc[-1]
+    assert a["stance"].iloc[-1] == "no data" and (a["stance"].iloc[-30:-1] != "no data").all()
+    q = fs.lean_frame(p).set_index("trade_date")["q5"]                       # nor a read of the next 1-2 days
+    assert q.iloc[-1] == "—" and (q.iloc[-30:-1] != "—").all()
+
+
+def test_the_far_month_keeps_the_expiry_day_move(panel):
+    """No far month is listed on an expiry day; the one that was far until then moved, and its 21-session move must have it."""
+    p = panel()
+    day = p.loc[p["slot"] == fs.SETTLED, "trade_date"].iloc[-2]
+    x = p[p["slot"] == "far"].set_index("trade_date")
+    k = x.index[x.index > day][5]
+    days = np.sort(p["trade_date"].unique())
+    win = days[:list(days).index(np.datetime64(k)) + 1][-fs.MOM_N:]
+    nxt = p[p["slot"] == "next"].set_index("trade_date")["ret1"]
+    want = sum(x["ret1"].get(d) if d in x.index else nxt[d] for d in win if d not in x.index or np.isfinite(x["ret1"].get(d)))
+    assert day in win and x.loc[k, "mom"] == pytest.approx(want)
 
 
 def test_periodic_open_interest_reads_as_usual(panel):
@@ -154,8 +202,8 @@ def test_changed_flags():
     assert fs._changed(_row(slot="far", age=0))[0] == "listed today"
     assert fs._changed(_row(slot="far", age=1))[0] == "listed 1 session ago"
     # the settling month's OI always "moves more than ever": not a flag on its expiry day
-    f = fs._changed(_row(left=0, d_rank=1.0, turn_z=3.0))
-    assert f[0] == "expires today" and not any(x.startswith("open interest") for x in f)
+    f = fs._changed(_row(slot="all", left=0, d_rank=1.0, turn_z=3.0))
+    assert f[0] == "the old near month settled today" and not any(x.startswith("open interest") for x in f)
     assert any(x.startswith("turnover") for x in f)
 
 

@@ -203,8 +203,8 @@ _FNO_HELP = (
     "label lasts, not where price goes. Checked 2023-26 on these sectors: 40% shown → 40 in 100 held, 58% → 57, 72% → 71, "
     "86% → 88. No percentage = futures ■ FLAT, or too few readings. Options have no percentage "
     "of their own.\n\n"
-    "**— :** fewer than 2 of the row's stocks have F&O, or too little history. A stock new to F&O uses its cash returns for the time before. 'settles today' = that month expires "
-    "this session.\n\n"
+    "**— :** fewer than 2 of the row's stocks have F&O, or too little history. A stock new to F&O uses its cash returns for the time before. A month that settled at this close "
+    "is gone: near is the one after it.\n\n"
     "**Description, not a call.** Futures mostly repeat Master stance (2023-26: same label 78% of dates, opposite "
     "side 3%). Options mostly repeat the sector's last 5 sessions (rank correlation 0.69) and did not call the next "
     "1, 2 or 5: LONG sectors did no better than SHORT ones, also where futures and options agreed (68 dates).")

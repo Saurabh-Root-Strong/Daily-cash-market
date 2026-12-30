@@ -48,8 +48,8 @@ def settled(fut: Optional[pd.DataFrame]) -> set:
     """The days on which the monthly stock contracts settled."""
     if fut is None or fut.empty:
         return set()
-    n = fut[fut["slot"] == "near"]
-    x = n["left"].eq(0).groupby(n["trade_date"]).mean()
+    n = fut[fut["slot"] == "all"]
+    x = n["settle"].astype(bool).groupby(n["trade_date"]).mean()
     return {t.date() for t in x.index[x > 0.5]}
 
 

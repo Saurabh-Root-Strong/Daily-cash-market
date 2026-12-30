@@ -77,7 +77,7 @@ def readings(panel: pd.DataFrame, cash: Optional[pd.DataFrame], days, sym: str, 
 
 
 def moves(panel: pd.DataFrame, cash: Optional[pd.DataFrame], days, sym: str, bucket: str, split: str = "size") -> tuple:
-    """({day: near-month move of the bucket that day, as a fraction}, {days its near contract settled})."""
+    """({day: near-month move of the bucket that day, as a fraction}, {days a monthly contract settled})."""
     out, settle = {}, set()
     for mem, w, ds in _same_basket(days, sym, bucket, split):
         p, c = _cut(panel, cash, mem)
@@ -87,9 +87,9 @@ def moves(panel: pd.DataFrame, cash: Optional[pd.DataFrame], days, sym: str, buc
         s = xs.bucket_series(p, mem, "near", bucket, w, c)
         r = dict(zip(s["trade_date"], s["ret1"])) if len(s) else {}
         out |= {d: float(r.get(pd.Timestamp(d), np.nan)) for d in ds}
-        n = p[p["slot"] == "near"]
-        left = n["left"].eq(0).groupby(n["trade_date"]).mean() if len(n) else pd.Series(dtype=float)
-        settle |= {d for d in ds if left.get(pd.Timestamp(d), 0) > 0.5}
+        n = p[p["slot"] == "all"]
+        ended = n["settle"].astype(bool).groupby(n["trade_date"]).mean() if len(n) else pd.Series(dtype=float)
+        settle |= {d for d in ds if ended.get(pd.Timestamp(d), 0) > 0.5}
     return out, settle
 
 

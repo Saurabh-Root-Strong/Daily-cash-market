@@ -39,6 +39,7 @@ def _futures(s):
     for slot, exp in (("near", "2025-08-28"), ("next", "2025-09-30")):
         p.append(s[["symbol", "trade_date"]].assign(slot=slot, expiry=pd.Timestamp(exp), ret1=s["r"], oi_dir=1.0, turn=1.0,
                                                     left=5, stance="long", inst="FUTSTK"))
+    p.append(p[0].assign(slot="all", settle=False))
     return pd.concat(p, ignore_index=True)
 
 

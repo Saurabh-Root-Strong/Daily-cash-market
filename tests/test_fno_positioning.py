@@ -94,6 +94,15 @@ def test_expiry_day_price_is_the_surviving_month(db):
     assert r["all_price_chg_pct"] == 3.0 and r["all_signal"] == "Long Buildup" and r["all_oi_chg_pct"] == 5.0
 
 
+def test_after_the_expiry_close_near_is_the_surviving_month(db):
+    from src.analytics.fno_expiry import get_stock_monthly_expiries
+    a, b, feb = date(2026, 12, 28), DEC, date(2027, 2, 23)
+    store([(d, "S00", e, 100.0, oi) for d, k in ((a, 0), (b, 1)) for e, oi in ((DEC, (1000, 100)[k]), (JAN, (1000, 2000)[k]), (feb, 300))])
+    r = pos(b).loc["S00"]
+    assert (r["near_oi"], r["next_oi"], r["far_oi"], r["fut_oi_total"]) == (2000, 300, 0, 2400) and r["rolling"]
+    assert get_stock_monthly_expiries(a) == [DEC, JAN, feb] and get_stock_monthly_expiries(b) == [JAN, feb]
+
+
 def test_split_is_not_a_build(db):
     from src.data.repository import get_repository
     store(two_days(near1=2000, next1=1000, px1=50.0))

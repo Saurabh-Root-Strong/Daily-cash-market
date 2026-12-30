@@ -194,7 +194,8 @@ def get_fno_positioning_by_symbol(as_of_date: date) -> pd.DataFrame:
     t = t.merge(p[key + ["close_price", "contracts", "open_interest"]]
                 .rename(columns={"close_price": "px0", "contracts": "vol0", "open_interest": "oi0"}),
                 on=key, how="left").sort_values(key)
-    t["rank"] = t.groupby("symbol").cumcount() + 1
+    # near = the nearest month alive after this close: one that settled today is in the totals only
+    t["rank"] = t[t["expiry_date"] > day].groupby("symbol").cumcount() + 1
     ok = (t["contracts"] > 0) & (t["vol0"] > 0) & (t["close_price"] > 0) & (t["px0"] > 0)
     t["d_px"] = (t["close_price"] - t["px0"]).where(ok)
     t["px_pct"] = t["d_px"] / t["px0"].where(ok) * 100
@@ -246,7 +247,7 @@ def get_fno_positioning_by_symbol(as_of_date: date) -> pd.DataFrame:
 
     opt = query_dataframe("""
         WITH near AS (SELECT symbol, MIN(expiry_date) e FROM fno_bhavcopy
-                      WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ? GROUP BY 1)
+                      WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date > ? GROUP BY 1)
         SELECT o.symbol,
                SUM(CASE WHEN o.option_type = 'CE' THEN o.open_interest ELSE 0 END) AS call_oi,
                SUM(CASE WHEN o.option_type = 'PE' THEN o.open_interest ELSE 0 END) AS put_oi
@@ -477,7 +478,7 @@ def get_fno_expiry_breakdown_by_symbol(as_of_date: date) -> pd.DataFrame:
             FROM (
                 SELECT DISTINCT symbol, expiry_date
                 FROM fno_bhavcopy
-                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ?
+                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date > ?
             ) e
         ),
         prev_date AS (
@@ -949,7 +950,7 @@ def get_expiry_opt_trend(as_of_date: date) -> pd.DataFrame:
             SELECT symbol, expiry_date,
                    ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY expiry_date) AS exp_rank
             FROM (SELECT DISTINCT symbol, expiry_date FROM fno_bhavcopy
-                  WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ?) e
+                  WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date > ?) e
         ),
         cyc AS (   -- sessions of the CURRENT cycle only, ending at as_of
             SELECT DISTINCT trade_date FROM fno_bhavcopy
@@ -1173,7 +1174,7 @@ def get_expiry_oi_trend(as_of_date: date, seq_n: int = _SEQ_N) -> pd.DataFrame:
             FROM (
                 SELECT DISTINCT symbol, expiry_date
                 FROM fno_bhavcopy
-                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date >= ?
+                WHERE trade_date = ? AND instrument = 'FUTSTK' AND expiry_date > ?
             ) e
         ),
         win AS (             -- enough sessions to reach back to the cycle start

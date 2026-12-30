@@ -135,13 +135,12 @@ def test_owner_lists_do_not_overlap_and_unknown_is_flagged(monkeypatch):
     assert xs.owner_unknown(date(2026, 12, 21)) == ["NEWBANK"]
 
 
-def test_stock_options_cell_marks_side_settles_and_waits():
+def test_stock_options_cell_marks_side_and_waits():
     from src.dashboard.views import index_performance as ip
     d, e = date(2026, 12, 21), date(2026, 12, 29)
     opts = {"_day": d, ("SBIN", e): {"stance": "bearish"}}
     assert ip._opt_word(None, "SBIN", e, "▼ SHORT") == "…"                       # not read yet
     assert ip._opt_word(opts, "SBIN", e, "▼ SHORT") == "▼ SHORT"
-    assert ip._opt_word(opts, "PNB", d, "■ FLAT") == "— settles today"
     assert ip._opt_word(opts, "PNB", e, "■ FLAT") == "—"                         # no options read
     assert ip._opt_word(opts, "PNB", None, "■ FLAT") == "—"
 
@@ -151,7 +150,6 @@ def test_futures_options_cell_colour_says_agreement():
     t = ip._fo_tags
     assert t("▲ LONG", "▲ LONG") == ["F▲ LONG", "SEP", "O▲ LONG"]                      # same word: still two tags
     assert t("■ FLAT", "▼ SHORT") == ["F■ FLAT", "SEP", "O▼ SHORT"]
-    assert t("▼ SHORT", "— settles today") == ["F▼ SHORT", "SEP", "Osettles today"]
     assert t("— no futures", "…") == ["F— no futures", "SEP", "O…"]
     assert t("??", "??") == ["F—", "SEP", "O—"]
     assert all(x in ip._TAGS for x in t("▲ LONG", "· QUIET"))
@@ -180,12 +178,11 @@ def test_bucket_options_equal_weight_quorum_and_quiet():
     assert xs.bucket_options(pos, mem, None)["word"] == "no data"
 
 
-def test_bucket_options_label_settles_and_fails_soft():
+def test_bucket_options_label_fails_soft():
     from src.dashboard.views import index_performance as ip
     d, e = date(2026, 12, 21), date(2026, 12, 29)
     pos = {"_day": d, **{(s, e): {"flow5": -0.4, "stance": "bearish"} for s in ("A", "B")}}
     assert ip._bucket_opt_label(pos, ("A", "B"), e) == "▼ SHORT"
-    assert ip._bucket_opt_label(pos, ("A", "B"), d) == "— settles today"
     assert ip._bucket_opt_label({"_day": d, "_err": "X"}, ("A", "B"), e) == "—"
     assert ip._bucket_opt_label(pos, ("A", "B"), None) == "—"
 

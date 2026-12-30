@@ -63,6 +63,7 @@ PRESS_MIN_FIT = 2000
 MAX_RET = 0.30          # a futures close 30% from the previous one is a change of units ...
 CONFIRM = 0.05          # ... unless the stock's own cash move that day agrees within this (`_confirmed`)
 SLOTS = ("all", "near", "next", "far")
+SETTLED = "settled"          # the contract that ended at an expiry day's close: a row of that day only
 
 STANCE_CHIP = {"long": "▲ LONG", "short": "▼ SHORT", "flat": "■ FLAT", "no data": "—"}
 
@@ -293,10 +294,20 @@ def _with_cash(a: pd.DataFrame, cash: Optional[pd.DataFrame]) -> pd.DataFrame:
         base.loc[take, "ret1"] = base.loc[take, "_er"]
         base.loc[take, "is_cash"] = 1.0
         base = base.drop(columns="_er")
-    slots = a[["symbol", "slot"]].drop_duplicates()
+    slots = a.loc[a["slot"] != SETTLED, ["symbol", "slot"]].drop_duplicates()
     sd = seed[["symbol", "trade_date", "r"]].merge(slots, on="symbol")
     sd = sd.rename(columns={"r": "ret1"}).assign(pid=-1, is_cash=1.0, f_since=pd.NaT)
     return pd.concat([base, sd[base.columns]], ignore_index=True)
+
+
+def _far_bridge(a: pd.DataFrame) -> pd.DataFrame:
+    """Far-month return rows for the expiry days, on which no far month is listed (the new one starts a session later). The
+    month that was far until that close is the next one now: its return that day belongs to the far series, or the
+    21-session move skips a session every cycle. Read by the stance only (`pid` = -1): the panel gets no such row."""
+    x = a.loc[a["slot"].isin(["next", "far"]), ["symbol", "trade_date", "slot", "ret1"]]
+    x = x.merge(a.loc[a["settle"], ["symbol", "trade_date"]], on=["symbol", "trade_date"])
+    x = x[~x.duplicated(["symbol", "trade_date"], keep=False)]                # both listed: the far month has its own row
+    return x[x["slot"] == "next"].assign(slot="far", pid=-1, is_cash=0.0, f_since=pd.NaT)
 
 
 # ── panel ─────────────────────────────────────────────────────────────────────────────────
@@ -312,7 +323,8 @@ def _confirmed(r: pd.DataFrame, ret: pd.Series, cash: pd.DataFrame) -> np.ndarra
 
 
 def build_panel(end, with_cash: bool = False):
-    """One row per symbol x session x slot ('all', 'near', 'next', 'far'), every reading causal.
+    """One row per symbol x session x slot ('all', 'near', 'next', 'far'), every reading causal; on an expiry day also a
+    'settled' row, the contract that ended at that close.
 
     Columns: symbol, inst, slot, trade_date, expiry, left (sessions to expiry, 0 on the day), age
     (sessions since the contract's first row), ret1, px, turn (Rs Cr), vol (contracts traded),
@@ -360,12 +372,15 @@ def build_panel(end, with_cash: bool = False):
 
     r = _rescale_units(r, known)
 
-    # slot of each month on each session, nearest first (expiry day: the settling month is near)
-    r["k"] = r.groupby(["symbol", "trade_date"])["expiry_date"].rank(method="dense").astype(int) - 1
+    # slot of each month on each session, nearest first, among the months still alive after that close. The file comes
+    # out after the close, so on an expiry day the month that settled is gone: near = the next one. It keeps its own
+    # slot, SETTLED: its last session's open interest is part of that day's total, and nothing else reads it.
+    alive = r["expiry_date"] > r["trade_date"]
+    r["k"] = r[alive].groupby(["symbol", "trade_date"])["expiry_date"].rank(method="dense").sub(1).reindex(r.index).fillna(-1).astype(int)
     cols = ["symbol", "instrument", "trade_date", "i", "expiry_date", "left", "age", "ret1", "px",
             "turn", "contracts", "open_interest", "d_oi", "unit", "oi_raw", "d_oi_raw"]
     m = r[r["k"] <= 2][cols + ["k"]].copy()
-    m["slot"] = m["k"].map({0: "near", 1: "next", 2: "far"})
+    m["slot"] = m["k"].map({-1: SETTLED, 0: "near", 1: "next", 2: "far"})
     m = m.drop(columns="k")
 
     # all months together: positions summed (a month that settled leaves both sides), price = the
@@ -473,7 +488,8 @@ def _derive(a: pd.DataFrame, cash: Optional[pd.DataFrame] = None) -> pd.DataFram
     g = a.groupby(["symbol", "slot"], sort=False)
     # ── the trend stance (rule identical to the commodity board), read on the futures returns and,
     # on sessions the stock had no futures, its own cash returns (`_with_cash`) ──
-    c = _with_cash(a, cash).sort_values(["symbol", "slot", "trade_date"], kind="stable")
+    c = _with_cash(a, cash)
+    c = pd.concat([c, _far_bridge(a)[c.columns]], ignore_index=True).sort_values(["symbol", "slot", "trade_date"], kind="stable")
     c = c.reset_index(drop=True)
     kc = [c["symbol"], c["slot"]]
     gc = c.groupby(["symbol", "slot"], sort=False)
@@ -488,7 +504,10 @@ def _derive(a: pd.DataFrame, cash: Optional[pd.DataFrame] = None) -> pd.DataFram
         a[col] = c[col].reindex(a.index).to_numpy()
     a["stale"] = a["stale"].fillna(False).astype(bool)
     a["cash_n"] = a["cash_n"].fillna(0.0)
-    st = np.where(a["z"].isna() | a["stale"], "no data",
+    # a stock whose last contract settled at this close has left F&O (INOXWIND, 29 Dec 2026): no month is open, so its
+    # ALL MONTHS row has no side either
+    left_fno = (a["slot"] == "all") & a["expiry"].isna()
+    st = np.where(a["z"].isna() | a["stale"] | (a["slot"] == SETTLED) | left_fno, "no data",
                   np.where(a["z"].abs() < DEAD, "flat", np.where(a["z"] > 0, "long", "short")))
     a["stance"] = st
     k = [a["symbol"], a["slot"]]
@@ -685,7 +704,7 @@ def _cache_dir():
     return d
 
 
-SCHEMA = 7      # bump on any change to how the panel is built: a cached file from older code is not reused
+SCHEMA = 10      # bump on any change to how the panel is built: a cached file from older code is not reused
 _KEEP = ["symbol", "inst", "slot", "trade_date", "expiry", "left", "lf", "age", "ret1", "px", "turn", "vol",
          "oi", "d_oi", "oi_raw", "d_oi_raw", "unit", "settle", "stale", "mom", "z", "stance", "vol21", "vol63",
          "cash_n", "f_since", "oi_rel",
@@ -935,6 +954,7 @@ def lean_frame(panel: pd.DataFrame) -> pd.DataFrame:
     rel  the word against the trend stance that day: 'with' / 'against' / 'no trend'
     up2  1 if the next 2 sessions' move was up, 0 if down, NaN until both are on record"""
     a = panel[panel["slot"] == "all"].sort_values(["symbol", "trade_date"])
+    gone = (a["expiry"].isna() & a["settle"].astype(bool)).to_numpy() if "expiry" in a else False     # left F&O at this close
     a = a.reindex(columns=["symbol", "inst", "trade_date", "stance", "ret1", "oi_rel", "oi_raw", "turn", "settle",
                            "vol21"]).copy()                  # vol21 absent (old panel) -> strength blank
     for c in ("symbol", "inst", "stance"):
@@ -958,7 +978,7 @@ def lean_frame(panel: pd.DataFrame) -> pd.DataFrame:
     do = np.sign(a["oi5"].where(a["oi5"].abs() > LEAN_OI, 0.0))
     a["q5"] = np.select([(dp > 0) & (do > 0), (dp < 0) & (do > 0), (dp > 0) & (do < 0), (dp < 0) & (do < 0)],
                         ["long build-up", "short build-up", "short covering", "long unwinding"], "quiet")
-    a.loc[a["r5"].isna() | a["oi5"].isna(), "q5"] = "—"
+    a.loc[a["r5"].isna() | a["oi5"].isna() | gone, "q5"] = "—"        # no contract left: no next 1-2 days to read
     side = a["q5"].map(LEAN_SIDE).fillna(0)
     tr = a["stance"].map({"long": 1, "short": -1}).fillna(0)
     a["rel"] = np.where(tr == 0, "no trend", np.where(side == 0, "no side", np.where(side == tr, "with", "against")))
@@ -1154,6 +1174,8 @@ def _day_word(r, out: pd.DataFrame) -> str:
         return "expiry settlement"
     if r.unit:
         return "units changed"
+    if r.slot == "near" and r.d_oi > 0 and out.loc[out["slot"] == "all", "settle"].any():
+        return "roll"                        # settlement session: what left the old month opened here
     if r.slot in ("near", "next"):
         near = out[out["slot"] == "near"]
         nxt = out[out["slot"] == "next"]
@@ -1172,7 +1194,7 @@ def _changed(r) -> list:
     """The flags for 'What changed today', strongest-measured first."""
     out = []
     if r.left == 0:
-        out.append("the near month settles today" if r.slot == "all" else "expires today")
+        out.append("the old near month settled today")          # only the whole book gets here: see SETTLED
         # settlement: the settling month's open interest always 'moves more than ever' that day
         return out + [f for f in _size_flags(r) if not f.startswith("open interest")]
     elif r.slot == "near" and r.left <= ROLL_SESSIONS:

@@ -126,7 +126,7 @@ def _opt_stats(opts: pd.DataFrame, spot: float) -> dict:
 
 def get_stock_monthly_expiries(trade_date: date) -> list[date]:
     """
-    The 3 nearest monthly FUTSTK expiry dates as of trade_date.
+    The 3 nearest monthly FUTSTK expiry dates after the close of trade_date (a contract that settled that day is over).
     Returns [near_month, next_month, far_month] sorted ascending.
     """
     trade_date = _as_date(trade_date)
@@ -136,7 +136,7 @@ def get_stock_monthly_expiries(trade_date: date) -> list[date]:
         FROM fno_bhavcopy
         WHERE trade_date  = ?
           AND instrument  = 'FUTSTK'
-          AND expiry_date >= ?
+          AND expiry_date > ?
         ORDER BY expiry_date
         LIMIT 3
         """,
@@ -345,7 +345,7 @@ def get_index_full_structure(
         WHERE trade_date  = ?
           AND symbol      = ?
           AND instrument  = 'FUTIDX'
-          AND expiry_date >= ?
+          AND expiry_date > ?
         GROUP BY expiry_date
         """,
         [trade_date, symbol, trade_date],
@@ -361,7 +361,7 @@ def get_index_full_structure(
         WHERE trade_date  = ?
           AND symbol      = ?
           AND instrument  = 'OPTIDX'
-          AND expiry_date >= ?
+          AND expiry_date > ?
           AND open_interest > 0
         """,
         [trade_date, symbol, trade_date],

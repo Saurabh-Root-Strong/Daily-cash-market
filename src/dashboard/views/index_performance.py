@@ -157,7 +157,7 @@ _STK_OPT_HELP = (
     "writers out, put writers in, put buyers out) against those pushing it down. Net share ≥ +15% = BULLISH, ≤ −15% = "
     f"BEARISH, between = BALANCED; QUIET = under {osn.FLOW_LOTS:,} contracts or {osn.FLOW_MIN:.0%} of the book changed "
     "hands. Matched to the futures month by expiry. 'same side' / 'other side' = against this month's futures "
-    "stance. '— settles today' = the contract expires this session (Options Analysis drops it too).\n\n"
+    "stance. A month that settled at this close is gone: near is the one after it.\n\n"
     f"**Measured ({_SK['n_stocks']} liquid stocks, 2023-26):** the word was right to expiry {_SK['stance_hit'][0]:.1%} "
     f"vs {_SK['stance_hit'][1]:.1%} by chance (t {_SK['stance_hit'][2]:+.2f}), 5 sessions on {_SK['stance_hit5'][0]:.1%}. "
     "Options on the OTHER side of a futures trend did not warn of a turn (30,325 stock trend-days). It says who "
@@ -168,7 +168,7 @@ _FO_HELP = (
     "BALANCED = ■ FLAT; · QUIET = too little traded to read.\n\n"
     "Two blocks per cell, first = futures, second = options: green ▲ LONG, red ▼ SHORT, blue ■ FLAT, grey = "
     "QUIET / no read. Two greens = both up, two reds = both down, one of each = they disagree.\n\n"
-    "'— settles today' = the contract expires this session; '…' = options still being read; '— no futures' = the "
+    "A month that settled at this close is gone: near is the one after it. '…' = options still being read; '— no futures' = the "
     "stock had no futures that day.\n\n**Agreement is not a signal:** on index futures, options on the same side "
     f"did not add to the move (t {xs.FO_STUDY['ret5_agree_t']:+.1f} / {xs.FO_STUDY['ret10_agree_t']:+.1f}); on stocks, "
     "options against a futures trend did not warn of a turn (30,325 stock trend-days).\n\n" + _STK_OPT_HELP)
@@ -377,14 +377,13 @@ _TAG_COLOR = {"▲ LONG": fa.UP_BRIGHT, "▼ SHORT": fa.DOWN_BRIGHT, "■ FLAT":
               "SEPH": "#14211c"}
 _TAG_GREY = "rgba(128,128,128,0.10)"     # QUIET / not read: fainter than FLAT
 _TAGS = ([f"F{w}" for w in ("▲ LONG", "▼ SHORT", "■ FLAT", "— no futures", "—")]
-         + [f"O{w}" for w in ("▲ LONG", "▼ SHORT", "■ FLAT", "· QUIET", "—", "settles today", "…")] + ["SEP", "SEPH"])
+         + [f"O{w}" for w in ("▲ LONG", "▼ SHORT", "■ FLAT", "· QUIET", "—", "…")] + ["SEP", "SEPH"])
 
 
 def _fo_tags(fut: str, opt: str) -> list:
     """[futures tag, options tag] for one stock-month; unknown text falls back to '—'."""
     f = f"F{fut}" if f"F{fut}" in _TAGS else "F—"
-    o = str(opt).replace("— settles today", "settles today")
-    return [f, "SEP", f"O{o}" if f"O{o}" in _TAGS else "O—"]
+    return [f, "SEP", f"O{opt}" if f"O{opt}" in _TAGS else "O—"]
 
 
 # pills size to their text: pad LONG / FLAT to SHORT's width (en / thin / hair spaces, both sides so
@@ -642,7 +641,7 @@ _LEVEL_HELP = (
     "Both levels of every row are in the box 'Where the support and resistance come from' under the table.\n\n"
     f"**Rows:** near / next / far = that expiry's own contracts. ALL MONTHS = every contract, futures over the last "
     f"{il.BOOK_N} sessions. Next 1–2 days = every contract, futures over the last {il.SHORT_N} sessions, and only levels "
-    f"within {il.REACH:.0f}× the usual 2-day move. — = under {il.MIN_LOTS} contracts there, or it settles today.\n\n"
+    f"within {il.REACH:.0f}× the usual 2-day move. — = under {il.MIN_LOTS} contracts there.\n\n"
     f"**Tested 2022-26 ({_LS['days']} days, 4 indices): a level holds no better than any other price as far away.** "
     f"Next 1–2 days: resistance touched {_LS['res'][0] * 100:.0f} in 100 (any price that far: {_LS['res'][1] * 100:.0f}), "
     f"closed above {_LS['res'][2] * 100:.0f} ({_LS['res'][3] * 100:.0f}); support touched {_LS['sup'][0] * 100:.0f} "
@@ -959,9 +958,6 @@ def _bucket_notes(t: pd.DataFrame, day: date, sym: str, split: str = "size") -> 
         nd = ", ".join(dict.fromkeys(t.loc[t["stance"] == "no data", "bucket"]))
         notes.append(f"no stance for {nd}: under {xs.QUORUM:.0%} of its stocks had a futures return on enough of the "
                      "sessions the rule reads (several joined F&O later)")
-    near = t[t["slot"] == "near"]
-    if len(near) and int(near["left"].iloc[0]) == 0:
-        notes.append("the near month settles today: from the next session 'near' is the current next month")
     w = _wide(t)
     diff = [r.bucket for r in w.itertuples() if isinstance(r.near_stance, str) and isinstance(r.next_stance, str)
             and r.near_stance != r.next_stance and "no data" not in (r.near_stance, r.next_stance)]
@@ -1170,9 +1166,7 @@ def _opt_word(opts: dict | None, sym: str, exp, fut_cell: str) -> str:
         return "—"
     e = pd.Timestamp(exp).date()
     got = opts.get((sym, e))
-    if got:
-        return _OPT_AS_FUT.get(got["stance"], "—")
-    return "— settles today" if e <= opts.get("_day", e) else "—"
+    return _OPT_AS_FUT.get(got["stance"], "—") if got else "—"
 
 
 def _basket_opts(sym: str, day: date, latest: date) -> dict:
@@ -1210,8 +1204,6 @@ def _bucket_opt_label(pos: dict, mem: tuple, exp, weights: dict | None = None) -
     if exp is None or pd.isna(exp):
         return "—"
     e = pd.Timestamp(exp).date()
-    if e <= pos.get("_day", e):
-        return "— settles today"
     if pos.get("_err"):
         return "—"
     return _OPT_AS_FUT.get(xs.bucket_options(pos, tuple(mem), e, weights)["word"], "—")

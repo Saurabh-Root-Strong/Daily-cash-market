@@ -204,7 +204,9 @@ def _plain_words(b: dict) -> None:
         left = int(t["left"].iloc[0])
         q = b["curve"]
         q = q[q["left"] == left]
-        line = f"**Roll:** {_left(left)} on the {t['expiry'].iloc[0]:%d %b} contract; {n['rolled']:.0%} of positions are already in later months"
+        line = (f"**Roll:** the {t['expiry'].iloc[0]:%d %b} contract settled at this close; {n['rolled']:.0%} of positions "
+                "were already in later months" if left == 0 else f"**Roll:** {_left(left)} on the {t['expiry'].iloc[0]:%d %b} "
+                f"contract; {n['rolled']:.0%} of positions are already in later months")
         if len(q) and q["n"].iloc[0] >= 4:
             lo, mid, hi = (float(q[x].iloc[0]) for x in ("lo", "mid", "hi"))
             word = "faster than usual" if n["rolled"] > hi else "slower than usual" if n["rolled"] < lo else "about normal"
@@ -322,7 +324,8 @@ _ST_HELP = {
              "(scripts/study_lean_strength.py). "
              "ALL MONTHS = every listed month together (the roll moves positions between months, so this "
              "row never mistakes it for closing). near / next / far = each contract on its own, with the sessions "
-             "left to its expiry.",
+             "left to its expiry. A month that settled at this close is gone: near is the one after it, and the new "
+             "far month lists the session after.",
     "Traded value ₹ Cr/day": "Median of the month's own last 21 sessions (fewer if it is younger), so an "
                              "expiry spike or a half-day does not set it. The far month is usually thin: its words "
                              "rest on few trades.",
@@ -378,7 +381,7 @@ _ST_HELP = {
 _JOIN_MONTH = (
     "**ALL MONTHS** = every listed month together (the roll moves positions between months, so this row never "
     "mistakes it for closing). **near / next / far** = each contract on its own, with the sessions left to its "
-    "expiry. **next 1–2 days** = the last 5 sessions of the whole book, price × open interest: new longs / new "
+    "expiry; a month that settled at this close is gone and near is the one after it. **next 1–2 days** = the last 5 sessions of the whole book, price × open interest: new longs / new "
     "shorts (open interest rising) or longs / shorts closing (falling). Tested on NSE 2022-26 it does not call the "
     "next 1-2 days (47-51% either way): what positions did, not what comes next.")
 _JOIN_HELP = (
@@ -558,10 +561,13 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
     sty = sty.map(lambda v: _OI_TINT.get(_oi_lead(v), ""), subset=["What OI says"])
     st.dataframe(sty, hide_index=True, width="stretch", column_config=cfg)
     notes = []
-    if (t["stance"] == "no data").all():
+    al = t[t["slot"] == "all"]
+    left_fno = len(al) > 0 and bool(al["settle"].iloc[0]) and pd.isna(al["expiry"].iloc[0])
+    if left_fno:
+        notes.append("its last contract settled at this close and no later month is listed: the stock has left F&O")
+    elif (t["stance"] == "no data").all():
         notes.append(f"no stance yet: the rule needs about {fs.WARMUP} sessions of price history (futures, or for a "
                      "stock the cash price before it joined F&O) — this symbol has fewer")
-    al = t[t["slot"] == "all"]
     if len(al) and int(al["cash_n"].iloc[0]) > 0 and al["stance"].iloc[0] != "no data":
         since = al["f_since"].iloc[0]
         notes.append(f"in F&O only since {pd.Timestamp(since):%d %b %Y}" if pd.notna(since) else "new to F&O")
@@ -570,6 +576,11 @@ def _stance(b: dict, backtest: bool = False, opts: dict | None = None, opts_help
     far = t[t["slot"] == "far"]
     if len(far) and len(t[t["slot"] == "all"]) and far["stance"].iloc[0] != t.loc[t["slot"] == "all", "stance"].iloc[0]:
         notes.append("the far month reads differently from the whole book — it trades thinly, so its closes lag")
+    if len(al) and bool(al["settle"].iloc[0]) and not left_fno:
+        gone = b["today"]["expiry"].iloc[0] if len(b["today"]) else None
+        head = f"the {gone:%d %b} contract" if gone is not None and gone <= pd.Timestamp(b["day"]) else "the old near month"
+        notes.append(f"{head} settled at this close and is out of the month rows"
+                     + ("" if len(far) else "; the new far month lists next session"))
     if t["stale"].any():
         notes.append("the symbol was out of F&O inside the window: those rows say nothing")
     if b.get("adjusted"):
@@ -883,8 +894,12 @@ def _price_strip(b: dict, h: pd.DataFrame, x) -> None:
 
 def _grid(b: dict, h: pd.DataFrame, days: list, blk: dict, x) -> None:
     a = h[["trade_date", "state", "lean", "d_px", "d_oi", "oi", "vol"]].assign(row="ALL MONTHS", contract="all")
-    m = fb.month_states(b["months"], list(h["trade_date"]))
+    m = fb.month_states(b["months"], list(h["trade_date"]), n=4)
     rows = ["ALL MONTHS"]
+    if len(m):                             # near = the nearest month alive after that close, as in the stance table
+        m = m[m["expiry"] > m["trade_date"]]
+        m = m.assign(rank=m.groupby("trade_date").cumcount())
+        m = m[m["rank"] < 3]
     if len(m):
         m = m[(m["oi"] > 0) | (m["vol"] > 0)]
         if "oi_c" in m:                    # one month's own figures in its OWN lot (revised-lot series)
@@ -1562,6 +1577,8 @@ def _pa_span(where) -> object:
 def _price_action(b: dict, days: list) -> None:
     t = b["today"]
     t = t[(t["oi"] > 0) | (t["vol"] > 0)].sort_values("expiry")
+    if (t["expiry"] > pd.Timestamp(b["day"])).any():          # a month that settled at this close is over
+        t = t[t["expiry"] > pd.Timestamp(b["day"])]
     if t.empty:
         return
     shown = [d for d in days if d in set(b["hist"]["trade_date"])]
@@ -2022,8 +2039,10 @@ def _months(b: dict) -> None:
     st.markdown("#### Month by month, today")
     if "oi_c" in t:
         t = t.assign(oi=t["oi_c"], d_oi=t["d_oi_c"])
+    over = t["expiry"] <= pd.Timestamp(b["day"])                # settled at this close: last, and named so
+    t = pd.concat([t[~over], t[over]])
     v = pd.DataFrame({
-        "Contract": [f"{e:%d %b %Y}" for e in t["expiry"]],
+        "Contract": [f"{e:%d %b %Y}" + (" · settled" if e <= pd.Timestamp(b["day"]) else "") for e in t["expiry"]],
         "Sessions left": [("" if ob.sessions_known(e) else "~") + str(int(n)) for e, n in zip(t["expiry"], t["left"])],
         "Who": [f"{_dot(i)} {_WORD[s]}" for i, s in zip(t["lean"], t["state"])],
         "Close": t["px"], "Change": t["d_px"], "Change %": t["d_px_pct"], "Over spot": t["basis"],

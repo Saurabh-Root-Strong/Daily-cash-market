@@ -49,6 +49,12 @@ def test_expiry_table_on_every_index(index):
     assert not at.exception, "; ".join(str(e.message) for e in at.exception)
     assert any("Expiry by expiry" in m.value for m in at.markdown)
     df = [d for d in at.dataframe if "Positions say" in getattr(d.value, "columns", [])]
+    from src.data.repository import query_dataframe
+    live = query_dataframe("""SELECT COALESCE(SUM(open_interest), 0) o FROM fno_bhavcopy WHERE instrument = 'OPTIDX' AND symbol = ?
+        AND trade_date = (SELECT max(trade_date) FROM fno_bhavcopy WHERE instrument = 'OPTIDX') AND expiry_date > trade_date""", [index])
+    if not live["o"].iloc[0]:                  # Nifty Next 50 after 29 Dec 2026: the page must say so, not draw a dead month
+        assert not df and any("No contract with a session left" in c.value for c in at.caption)
+        return
     assert df, "table missing"
     v = df[0].value
     assert 1 <= len(v) <= 6 and v["Contract"].str.contains("month|week|beyond|1–2 days").all()

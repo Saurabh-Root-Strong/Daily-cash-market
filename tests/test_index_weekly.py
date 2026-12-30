@@ -218,7 +218,7 @@ def test_weeks_since_a_date_start_at_its_week_and_drop_weeks_without_a_side():
 
 def test_open_interest_by_month_follows_the_contract_through_a_settlement():
     d, e = pd.to_datetime(["2026-11-20", "2026-11-23", "2026-11-25"]), pd.to_datetime(["2026-11-23", "2026-12-29", "2027-01-25", "2027-02-23"])
-    rows = [(0, "near", 0, 100), (0, "next", 1, 80), (0, "far", 2, 10), (1, "near", 0, 60), (1, "next", 1, 120), (1, "far", 2, 12),
+    rows = [(0, "near", 0, 100), (0, "next", 1, 80), (0, "far", 2, 10), (1, "settled", 0, 60), (1, "near", 1, 120), (1, "next", 2, 12),
             (2, "near", 1, 125), (2, "next", 2, 14), (2, "far", 3, 2)]
     p = pd.DataFrame([{"trade_date": d[i], "slot": s, "expiry": e[j], "oi": 65. * x} for i, s, j, x in rows]
                      + [{"trade_date": x, "slot": "all", "expiry": e[0], "oi": 9e9} for x in d])
@@ -226,7 +226,8 @@ def test_open_interest_by_month_follows_the_contract_through_a_settlement():
     got = iw.by_month(m, d[0], d[2], 141., 190.)
     assert [(x["month"], x["oi"], x["chg"]) for x in got] == [("near", 125, 45), ("next", 14, 4), ("far", 2, 2), ("settled", 0, -100)]
     assert sum(x["chg"] for x in got) == 141 - 190                         # adds up to the table's own change
-    assert [x["last"] for x in iw.by_month(m, d[0], d[1], 192., 190.)] == [True, False, False]
+    day = iw.by_month(m, d[0], d[1], 192., 190.)                           # expiry day: the month that ended is not "near"
+    assert [(x["month"], x["last"], x["chg"]) for x in day] == [("settled", True, -40), ("near", False, 40), ("next", False, 2)]
     assert iw.by_month(m, d[0], d[2], 151., 190.)[-1] | {} == {"month": "other", "expiry": None, "oi": 10., "last": False, "chg": 10.}
     assert [x["chg"] for x in iw.by_month(m, None, d[0], 190., None)] == [None] * 3 and iw.by_month(m, d[0], pd.Timestamp("2026-11-24"), 1., 1.) == []
 
