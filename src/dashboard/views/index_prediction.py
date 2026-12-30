@@ -475,11 +475,11 @@ def _render_card(pred: IndexPrediction) -> None:
                 <div style="grid-column:1/-1" title="FII net index-futures position, POOLED across all index futures — NSE publishes no per-index split, so the same number shows on every index card with a material FII share.">FII <b style="color:#fff">{fii_emoji} {fii_str}</b>{fii_chg_str}</div>
             </div>
             <div style="margin-top:8px;font-size:0.75em;color:#888;border-top:1px solid #333;padding-top:6px">
-                S: <b style="color:#69f0ae">{_fmt(pred.levels.top_put_strike, 0) if pred.levels.top_put_strike else '—'}</b>
+                S: <b style="color:#69f0ae">{_fmt(pred.levels.support[0][0], 0) if pred.levels and pred.levels.support else '—'}</b>
                 &nbsp;|&nbsp;
                 MP: <b style="color:#FFD600">{_fmt(pred.levels.max_pain, 0) if pred.levels.max_pain else '—'}</b>
                 &nbsp;|&nbsp;
-                R: <b style="color:#ff5252">{_fmt(pred.levels.top_call_strike, 0) if pred.levels.top_call_strike else '—'}</b>{_levels_thin_badge}
+                R: <b style="color:#ff5252">{_fmt(pred.levels.resistance[0][0], 0) if pred.levels and pred.levels.resistance else '—'}</b>{_levels_thin_badge}
             </div>
             {_card_move_line(pred)}
             {regime_html}
@@ -740,7 +740,7 @@ def _render_key_levels(pred: IndexPrediction) -> None:
     # options chain produced no walls — the two level sources are independent.
     if not has_oi_levels and not has_price_sr:
         return
-    _h("Key Levels", "Put wall / call wall = the strikes with the most put / call OI near the money; they tend to follow price. Max pain = where option holders collect least at expiry: no pull measured (48-49% in the last 3 sessions).")
+    _h("Key Levels", "Put wall / call wall = the strike with the most put OI at or under the close / the most call OI at or over it; they tend to follow price. Max pain = where option holders collect least at expiry: no pull measured (48-49% in the last 3 sessions).")
     if not getattr(pred, "opt_chain_liquid", True):
         st.warning(
             "⚠ Thin options chain: near-expiry OI is below the engine's liquidity floor. "
@@ -753,9 +753,9 @@ def _render_key_levels(pred: IndexPrediction) -> None:
         st.markdown(
             f"""<div style="background:#1a3d2e;border-radius:8px;padding:12px;text-align:center">
                 <div style="color:#69f0ae;font-size:0.8em;font-weight:600">SUPPORT (Put Wall)</div>
-                <div style="color:#fff;font-size:1.4em;font-weight:700">{_fmt(lv.top_put_strike, 0) if lv.top_put_strike else '—'}</div>
-                <div style="color:#888;font-size:0.75em">OI: {lv.put_oi_at_top:,}</div>
-                {f'<div style="color:#555;font-size:0.7em">2nd: {lv.second_put_strike:.0f}</div>' if lv.second_put_strike else ''}
+                <div style="color:#fff;font-size:1.4em;font-weight:700">{_fmt(lv.support[0][0], 0) if lv.support else '—'}</div>
+                <div style="color:#888;font-size:0.75em">OI: {lv.support[0][1] if lv.support else 0:,}</div>
+                {f'<div style="color:#555;font-size:0.7em">2nd: {lv.support[1][0]:.0f}</div>' if len(lv.support) > 1 else ''}
             </div>""", unsafe_allow_html=True,
         )
     with c2:
@@ -771,21 +771,21 @@ def _render_key_levels(pred: IndexPrediction) -> None:
         st.markdown(
             f"""<div style="background:#3d1a1a;border-radius:8px;padding:12px;text-align:center">
                 <div style="color:#ff5252;font-size:0.8em;font-weight:600">RESISTANCE (Call Wall)</div>
-                <div style="color:#fff;font-size:1.4em;font-weight:700">{_fmt(lv.top_call_strike, 0) if lv.top_call_strike else '—'}</div>
-                <div style="color:#888;font-size:0.75em">OI: {lv.call_oi_at_top:,}</div>
-                {f'<div style="color:#555;font-size:0.7em">2nd: {lv.second_call_strike:.0f}</div>' if lv.second_call_strike else ''}
+                <div style="color:#fff;font-size:1.4em;font-weight:700">{_fmt(lv.resistance[0][0], 0) if lv.resistance else '—'}</div>
+                <div style="color:#888;font-size:0.75em">OI: {lv.resistance[0][1] if lv.resistance else 0:,}</div>
+                {f'<div style="color:#555;font-size:0.7em">2nd: {lv.resistance[1][0]:.0f}</div>' if len(lv.resistance) > 1 else ''}
             </div>""", unsafe_allow_html=True,
         )
 
     # ── Price-structure S/R (swing-pivot zones from daily OHLC — Signal 6b) ──
     if pred.sr_support or pred.sr_resistance:
-        def _conf(price_lvl, wall1, wall2):
+        def _conf(price_lvl, walls):
             """True when an OI wall sits within 0.6% of the price level (confluence)."""
             if not price_lvl:
                 return False
-            return any(w and abs(w - price_lvl) / price_lvl * 100 <= 0.60 for w in (wall1, wall2))
-        sup_conf = _conf(pred.sr_support, lv.top_put_strike, lv.second_put_strike)
-        res_conf = _conf(pred.sr_resistance, lv.top_call_strike, lv.second_call_strike)
+            return any(w and abs(w - price_lvl) / price_lvl * 100 <= 0.60 for w in walls)
+        sup_conf = _conf(pred.sr_support, [k for k, _ in lv.support])
+        res_conf = _conf(pred.sr_resistance, [k for k, _ in lv.resistance])
         sup_txt = (f"<b style='color:#69f0ae'>{pred.sr_support:,.0f}</b> "
                    f"({pred.sr_support_touches} touches)"
                    + (" · 🤝 on the put wall" if sup_conf else "")

@@ -209,3 +209,15 @@ def test_failed_store_is_reported_not_swallowed(engine_db, monkeypatch):
     assert ok.stored
     monkeypatch.setattr(R.MarketDataRepository, "upsert_prediction", lambda *a: (_ for _ in ()).throw(IOError("locked")))
     assert not ip.get_index_prediction_for(D1, "NIFTY", persist=True).stored
+
+
+def test_support_is_never_above_the_price_nor_resistance_below_it():
+    """Bank Nifty 29 Dec 2026: heaviest put AND call sat at 65,000 with the index at 62,850; the card said "S: 65,000"."""
+    rows = [r("OPTIDX", JAN, 1.0, oi, 1, k, o) for k, o, oi in (
+        (65_000, "PE", 900), (62_000, "PE", 500), (60_000, "PE", 700), (65_000, "CE", 900), (61_000, "CE", 950), (63_000, "CE", 400))]
+    lv = ip._compute_key_levels(pd.DataFrame(rows), 62_850.0)
+    assert lv.top_put_strike == 65_000                                 # the engine's own strike is left as it was
+    assert lv.support == ((60_000.0, 700), (62_000.0, 500))
+    assert lv.resistance == ((65_000.0, 900), (63_000.0, 400))
+    none = ip._compute_key_levels(pd.DataFrame(rows[:1]), 62_850.0)
+    assert none.support == () and none.resistance == ()

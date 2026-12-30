@@ -237,6 +237,11 @@ class IndexKeyLevels:
     second_put_strike: Optional[float] = None
     call_oi_at_top: int = 0
     put_oi_at_top: int = 0
+    # What the page calls support / resistance: the heaviest put strikes at or under the close, the heaviest calls at or
+    # over it, [(strike, OI), ...] biggest first. The `top_*` strikes may sit on the other side of the price: after the
+    # 29 Dec 2026 expiry Bank Nifty's was the 65,000 put with the index at 62,850, printed as "support".
+    support: tuple = ()
+    resistance: tuple = ()
     # Fresh-writing walls: strike with the largest POSITIVE 1-day chg_in_oi above/
     # below spot — TODAY's most-written strikes. Placebo-tested (Jul 2026): their
     # +10pp/+6pp weak-form rejection is generic near-money STRIKE PINNING (an
@@ -1229,6 +1234,9 @@ def _compute_key_levels(opt_near: pd.DataFrame, spot_close: float) -> IndexKeyLe
     if np_.empty: np_ = puts
     tc = nc.nlargest(2); tp = np_.nlargest(2)
 
+    under = puts[(puts.index >= spot_close - band * 3) & (puts.index <= spot_close) & (puts > 0)].nlargest(2)
+    over = calls[(calls.index >= spot_close) & (calls.index <= spot_close + band * 3) & (calls > 0)].nlargest(2)
+
     # Fresh-writing walls (max positive 1-day chg_in_oi above/below spot).
     fresh_c = fresh_p = None
     if "chg_in_oi" in opt_near.columns:
@@ -1240,6 +1248,8 @@ def _compute_key_levels(opt_near: pd.DataFrame, spot_close: float) -> IndexKeyLe
         if len(_fp) and float(_fp.max()) > 0: fresh_p = float(_fp.idxmax())
 
     return IndexKeyLevels(
+        support=tuple((float(x), int(o)) for x, o in under.items()),
+        resistance=tuple((float(x), int(o)) for x, o in over.items()),
         fresh_call_strike=fresh_c,
         fresh_put_strike=fresh_p,
         max_pain=round(max_pain, 0) if max_pain else None,
