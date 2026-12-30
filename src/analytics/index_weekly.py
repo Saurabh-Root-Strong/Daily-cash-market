@@ -58,26 +58,32 @@ o AS (SELECT f.trade_date d, f.expiry_date e, f.strike_price k, f.option_type s,
         AND f.trade_date BETWEEN ? AND ? AND ABS(f.strike_price / x.spot - 1) <= 0.25 GROUP BY 1, 2, 3, 4),
 l AS (SELECT *, LAG(d) OVER w d0, LAG(px) OVER w px0, LAG(v) OVER w v0, LAG(oi) OVER w oi0
       FROM o WINDOW w AS (PARTITION BY e, s, k ORDER BY d)),
-m AS (SELECT l.d, l.s, l.oi, CASE WHEN l.d0 = ses.p THEN l.oi - l.oi0 ELSE l.c END q,
+m AS (SELECT l.d, l.s, l.e, l.oi, CASE WHEN l.d0 = ses.p THEN l.oi - l.oi0 ELSE l.c END q,
              CASE WHEN l.d0 = ses.p AND l.v > 0 AND l.v0 > 0 AND l.px > 0 AND l.px0 > 0 THEN l.px - l.px0 END dp
       FROM l JOIN ses ON ses.d = l.d WHERE l.e > l.d AND ABS(l.k / l.spot - 1) <= ?)
-SELECT d, s,
+SELECT d, e, s,
        SUM(CASE WHEN dp > 0 AND q > 0 THEN q ELSE 0 END) buy_in, SUM(CASE WHEN dp < 0 AND q < 0 THEN -q ELSE 0 END) buy_out,
        SUM(CASE WHEN dp < 0 AND q > 0 THEN q ELSE 0 END) sell_in, SUM(CASE WHEN dp > 0 AND q < 0 THEN -q ELSE 0 END) sell_out
 FROM m WHERE q IS NOT NULL AND GREATEST(oi, oi - q) > 0 AND ABS(q) >= ? * GREATEST(oi, oi - q)
-GROUP BY 1, 2 ORDER BY 1, 2"""
+GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"""
 
 
 def option_flows(symbol: str, start: date, end: date) -> pd.DataFrame:
     """Session x leg (cb, cs, pb, ps: opened minus closed, in shares) and `n` = everything that changed hands."""
+    return flows_by_expiry(symbol, start, end).groupby(level="d").sum()
+
+
+def flows_by_expiry(symbol: str, start: date, end: date) -> pd.DataFrame:
+    """`option_flows` with one row per session and expiry (index d, e)."""
     from src.data.repository import query_dataframe
     r = query_dataframe(_FLOW_SQL, [ob.INDEX_NAME[symbol], start, end, symbol, start, end, NEAR, ob.OI_FLOOR])
     if r is None or r.empty:
-        return pd.DataFrame(columns=[*LEGS, "n"], dtype=float)
-    r["d"] = pd.to_datetime(r["d"])
+        return pd.DataFrame(columns=[*LEGS, "n"], dtype=float,
+                            index=pd.MultiIndex.from_arrays([pd.DatetimeIndex([])] * 2, names=["d", "e"]))
+    r["d"], r["e"] = pd.to_datetime(r["d"]), pd.to_datetime(r["e"])
     r["n"] = r[["buy_in", "buy_out", "sell_in", "sell_out"]].sum(axis=1)
     r["b"], r["w"] = r["buy_in"] - r["buy_out"], r["sell_in"] - r["sell_out"]
-    t = r.pivot(index="d", columns="s", values=["b", "w", "n"]).astype(float).fillna(0.0)
+    t = r.pivot(index=["d", "e"], columns="s", values=["b", "w", "n"]).astype(float).fillna(0.0)
     g = lambda c, s: t[c, s] if (c, s) in t else pd.Series(0.0, index=t.index)                   # noqa: E731
     return pd.DataFrame({"cb": g("b", "CE"), "cs": g("w", "CE"), "pb": g("b", "PE"), "ps": g("w", "PE"),
                          "n": g("n", "CE") + g("n", "PE")})
@@ -132,6 +138,67 @@ def weekly(fut: pd.DataFrame, close: pd.Series, flows: pd.DataFrame, lot: float)
         w["u_" + k] = (w[k] / w["n"].where(w["n"] >= FLOW_LOTS)).shift().rolling(LEG_WIN, min_periods=LEG_MIN).mean()
     w["opt"] = _lean(w)
     return w
+
+
+def contracts(panel: pd.DataFrame, lot: float) -> pd.DataFrame:
+    """Session x expiry: open interest of each futures month, in contracts. `panel` = the index's near, next and far rows."""
+    x = panel[panel["slot"].isin(["near", "next", "far"]) & panel["expiry"].notna()]
+    return x.pivot_table(index="trade_date", columns="expiry", values="oi", aggfunc="max", observed=True) / lot
+
+
+def by_month(m: pd.DataFrame, a, b, total: float | None, before: float | None) -> list[dict]:
+    """Open interest at the close of `b` split by futures month, and each month's change since the close of `a`. Matched by
+    contract, not by near / next: after a settlement the old next month IS the near one, and that is not a rise. A month
+    that settled in between lost all it had. `total`, `before` = all months at b and a, so the changes add up to the
+    table's; what near, next and far leave out (four Midcap days of 2022) is its own line."""
+    if b not in m.index:
+        return []
+    now = m.loc[b].dropna()
+    old = m.loc[a].dropna() if a in m.index else None
+    out = [{"month": k, "expiry": e.date(), "oi": float(now[e]), "last": e.date() == b.date(),
+            "chg": None if old is None else float(now[e] - old.get(e, 0.0))} for k, e in zip(("near", "next", "far"), sorted(now.index))]
+    if old is None:
+        return out
+    gone = [{"month": "settled", "expiry": e.date(), "oi": 0.0, "last": False, "chg": -float(old[e])}
+            for e in sorted(old.index) if e not in now.index]
+    rest = [(total or 0) - now.sum(), (total or 0) - (before or 0) - (now.sum() - old.sum())]
+    other = [{"month": "other", "expiry": None, "oi": float(rest[0]), "last": False, "chg": float(rest[1])}]
+    return out + gone + (other if total is not None and before is not None and max(map(abs, rest)) > 0.5 else [])
+
+
+def monthly_expiries(futures, options) -> set:
+    """Which option expiries are the monthly ones: the futures' own dates; past the last listed future, the month's last
+    expiry. Not 'the last Tuesday': a holiday moved the monthly contract of November 2026 to Monday the 23rd."""
+    fut = {pd.Timestamp(e) for e in futures}
+    held, last = {(e.year, e.month) for e in fut}, {}
+    for e in sorted(pd.Timestamp(e) for e in options):
+        last[e.year, e.month] = e
+    return {e.date() for e in fut} | {e.date() for k, e in last.items() if k not in held}
+
+
+def by_expiry(x: pd.DataFrame, freq: str | None = None) -> dict:
+    """{session, or week when freq="W": [(expiry, bullish minus bearish, all that changed hands), ...]} in shares, nearest
+    expiry first. The rows of one key add up to that session's or week's `share`."""
+    if x.empty:
+        return {}
+    d = x.index.get_level_values("d")
+    g = pd.DataFrame({"net": sum(LEGS[k][1] * x[k] for k in LEGS), "n": x["n"]}).groupby(
+        [d.to_period(freq) if freq else d, x.index.get_level_values("e")]).sum()
+    out = {}
+    for (k, e), net, n in zip(g.index, g["net"].to_numpy(), g["n"].to_numpy()):
+        if n > 0:
+            out.setdefault(k, []).append((e, float(net), float(n)))
+    return out
+
+
+def trades(r: pd.Series, exp: list, lot: float, monthly: set) -> dict | None:
+    """What one row's Options net is made of, in contracts: the four kinds of trade (with their usual part of the net over
+    the past year) and the expiries. None when nothing changed hands."""
+    if not r["n"] > 0:
+        return None
+    return {"n": float(r["n"]),
+            "legs": [{"leg": k, "q": float(r[k]), "usual": pw._v(sign * r["u_" + k])} for k, (_, sign, _, _) in LEGS.items()],
+            "exp": [{"expiry": e.date(), "monthly": e.date() in monthly, "net": net / lot, "n": n / lot} for e, net, n in exp]}
 
 
 def _who(side: pd.Series, chg: pd.Series, dead) -> np.ndarray:
@@ -189,7 +256,8 @@ def reasons(x: pd.DataFrame) -> list:
     return out
 
 
-def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict]) -> dict:
+def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict], exp: dict | None = None, lot: float = 1.0,
+             monthly: set = frozenset()) -> dict:
     """{week end: {"rows": its sessions oldest first, "closed": weekdays without one, "to_come": still ahead}}.
     The open-interest changes of the days add up to the week's."""
     last, out = d.index[-1].date(), {}
@@ -198,12 +266,13 @@ def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict]) -> dict:
         u = w[["u_" + c for c in LEGS]].set_axis(w.index.to_period("W")).reindex(d.index.to_period("W")).set_axis(d.index)
         d = d.assign(**u)
         d["why"] = reasons(d)
+        parts = {i: trades(r, exp.get(i, []), lot, monthly) for i, r in d.iterrows()} if exp is not None else {}
     for k in weeks:
         mon = k["end"] - timedelta(days=k["end"].weekday())
         x = d[(d.index >= pd.Timestamp(mon)) & (d.index <= pd.Timestamp(mon + timedelta(days=6)))]
         rows = [{"day": i.date(), "file": bool(r["file"]), "fut": r["side"], "who": r["who"], "settle": bool(r["settle"]),
                  "after": bool(r["after"]), "opt": r["opt"], "span": 1 if pd.isna(r["span"]) else int(r["span"]),
-                 "why": r["why"] if isinstance(r["why"], str) else None}
+                 "why": r["why"] if isinstance(r["why"], str) else None, "trades": parts.get(i)}
                 | {c: pw._v(r[c]) for c in ("ret", "oi", "oi_chg", "left", "share")} for i, r in x.iterrows()]
         out[k["end"]] = {"rows": rows} | no_session(mon, {r["day"] for r in rows}, k["open"], last)
     return out
@@ -292,14 +361,25 @@ def get_index_weekly(day: date, symbol: str, panel: pd.DataFrame, lot: float | N
     close = pd.Series(c["c"].to_numpy(dtype=float), index=pd.to_datetime(c["trade_date"])) if len(c) else pd.Series(dtype=float)
     if last not in close.index:
         return {"error": f"The index close of {last:%d %b %Y} is not loaded yet, so the weeks cannot be read."}
-    flows = option_flows(symbol, d0.date(), day)
+    fe = flows_by_expiry(symbol, d0.date(), day)
+    flows, wk_exp = fe.groupby(level="d").sum(), by_expiry(fe, "W")
     w, d = (read(f, close, flows, float(lot or 1)) for read in (weekly, daily))
-    rows = []
+    m, rows = contracts(panel[(panel["symbol"] == symbol) & (panel["trade_date"] <= d1)], float(lot or 1)), []
+    monthly = monthly_expiries(m.columns, fe.index.unique("e"))
     for i in range(len(w) - 1, max(len(w) - 1 - weeks, 0), -1):
         r = w.iloc[i]
         side = r["opt"]
         rows.append({"end": w.index[i].date(), "sessions": int(r["sessions"]), "expiry": bool(r["expiry"]),
                      "gap": bool(r["gap"]), "open": i == len(w) - 1 and pw._week_open(w.index[i]),
                      "fut": r["side"], "who": r["who"], "why": reason(w.iloc[[i]], side), "opt": side}
-                    | {k: pw._v(r[k]) for k in ("oi", "oi_chg", "oi_usual", "share", "ret")})
-    return {"weeks": rows, "days": day_rows(d, w, rows)} | {b: trend_now(w, b) for b in ("fut", "opt")}
+                    | {k: pw._v(r[k]) for k in ("oi", "oi_chg", "oi_usual", "share", "ret")}
+                    | {"months": by_month(m, w.index[i - 1], w.index[i], r["oi"], w["oi"].iloc[i - 1]),
+                       "trades": trades(r, wk_exp.get(w.index[i].to_period("W"), []), float(lot or 1), monthly)})
+    days, had = day_rows(d, w, rows, by_expiry(fe), float(lot or 1), monthly), d.index[d["file"]]
+    listed = {e.date() for e in fe.index.unique("e")}
+    for x in (x for v in days.values() for x in v["rows"] if x["file"]):
+        b = pd.Timestamp(x["day"])
+        i = had.get_loc(b)
+        x["last"] = x["day"] in listed             # an option expired that day: it is left out of the day's trades
+        x["months"] = by_month(m, had[i - 1] if i else None, b, d["oi"][b], d["oi"].iloc[d.index.get_loc(had[i - 1])] if i else None)
+    return {"weeks": rows, "days": days} | {b: trend_now(w, b) for b in ("fut", "opt")}

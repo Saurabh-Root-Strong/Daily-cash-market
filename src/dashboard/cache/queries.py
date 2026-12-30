@@ -587,7 +587,7 @@ def cached_index_levels(trade_date: date, symbol: str, lot, lots: dict) -> dict:
 
 @st.cache_data(ttl=_TTL, max_entries=20, show_spinner=False)
 def cached_index_weekly(trade_date: date, symbol: str, lot, latest: date, weeks: int) -> dict:
-    """One index week by week (price + open interest, option trades) and its main trend."""
+    """One index week by week (price + open interest, option trades, and what each is made of) and its main trend."""
     from src.analytics.index_weekly import get_index_weekly
     return get_index_weekly(trade_date, symbol, cached_stance_panel(latest), lot, weeks)
 

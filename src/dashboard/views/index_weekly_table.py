@@ -5,7 +5,10 @@ This file only draws.
 """
 from __future__ import annotations
 
+import html
 import importlib
+import json
+import math
 from datetime import date
 
 import streamlit as st
@@ -37,10 +40,12 @@ W_HELP = {
                               "Every contract has a buyer and a seller, so this is the usual reading of price and open "
                               "interest together, not a count of buyers.",
     "Open interest change": "Futures contracts open at the end of the week minus the week before, all months together, "
-                            "in today's lot size. In an expiry week the settled month drops out, so it often falls.",
+                            "in today's lot size. In an expiry week the settled month drops out, so it often falls.\n\n"
+                            "Point at a number for each month's change.",
     "Usual in expiry": "Expiry weeks only: the change normal for that week, from the last 12 expiries. Other weeks have no "
                        "usual: past cycles did not tell what a normal week does.",
-    "Open interest": "Futures contracts open at the end of the week, all months together.",
+    "Open interest": "Futures contracts open at the end of the week, all months together.\n\nPoint at a number for the "
+                     "near, next and far month.",
     "Options: what happened": "**Side** = which way the week's option trades leaned: ▲ BULLISH, ▼ BEARISH, ■ FLAT under "
                               "15% either way. **Second part** = what was most unusual about it.\n\n"
                               "- BULLISH: more calls bought, more puts sold, fewer calls sold, fewer puts bought\n"
@@ -52,7 +57,8 @@ W_HELP = {
                               "It is this calendar week; 'Options stance' above is the last 5 sessions on the 17 strikes "
                               "nearest the index, so the two can differ.",
     "Options net": "Bullish minus bearish contracts, as a share of all that changed hands that week. +100% = all "
-                   "bullish, −100% = all bearish.",
+                   "bullish, −100% = all bearish.\n\nPoint at a number for the calls and puts bought and sold behind it, and "
+                   "the expiries.",
     "Index": "The index's move over the same week.",
 }
 T_HELP = {
@@ -88,13 +94,15 @@ D_HELP = {
                               "**expiry day** = the monthly contract settles and positions move to the next one, so nobody is "
                               "named. Not on the day after either: the settled month drops out of the count.",
     "Open interest change": "Futures contracts open at the end of the day minus the day before, all months. The days add up to "
-                            "the whole week.",
-    "Open interest": "Futures contracts open at the end of the day, all months together.",
+                            "the whole week.\n\nPoint at a number for each month's change.",
+    "Open interest": "Futures contracts open at the end of the day, all months together.\n\nPoint at a number for the "
+                     "near, next and far month.",
     "Options: what happened": "The same reading as the week, for that day alone. It sat on the same side as the index on "
                               "99% of the days when both took a side (2022-26): it repeats the index's move, it does not confirm "
                               "it.",
     "Options net": "Bullish minus bearish contracts, as a share of all that changed hands that day. Busy days count more in "
-                   "the whole week, so it is not the average of the days.",
+                   "the whole week, so it is not the average of the days.\n\nPoint at a number for the calls and puts "
+                   "bought and sold behind it, and the expiries.",
     "Index": "The index's move that day.",
 }
 
@@ -123,8 +131,13 @@ def _opt(k: dict) -> str:
             + (f" · {k['why']}" if k["why"] else ""))
 
 
+def _cut(x: float) -> int:
+    """Whole %, decimals cut (14.9% must not read as the 15% that makes a side); 0.9999999999999998 is 100."""
+    return int(round(100 * x, 6))
+
+
 def _net(x) -> str:
-    return "—" if x is None else f"{int(100 * x):+d}%"
+    return "—" if x is None else f"{_cut(x):+d}%"
 
 
 def day_table(d: dict, week: dict, short: str) -> list[dict]:
@@ -164,6 +177,145 @@ def day_text(name: str, d: dict, k: dict) -> list[str]:
         if d[key]:
             out.append(f"{word}: " + ", ".join(f"{x:%a %d %b}" for x in d[key]) + ".")
     return out
+
+
+def month_card(r: dict, day: date, since: str) -> str:
+    """The hover card of one row's open interest: near, next and far month, what settled, and the table's own total."""
+    if not r.get("months") or r.get("oi") is None:
+        return ""
+    cell = lambda x, end=True, css="": (f'<td style="padding:2px 0 2px {14 if end else 0}px;'                 # noqa: E731
+                                        f'text-align:{"right" if end else "left"};{css}">{x}</td>')
+    line = lambda name, oi, chg, css="": ("<tr>" + cell(name, False, css) + cell(f"{oi:,.0f}", css=css)        # noqa: E731
+                                          + cell(f"{100 * oi / r['oi']:.0f}%" if r["oi"] else "—", css=css) + cell(_n(chg), css=css) + "</tr>")
+    name = {"near": "Near", "next": "Next", "far": "Far", "settled": "Settled", "other": "Other months"}
+    rows = "".join(line(name[m["month"]] + (f" · {m['expiry']:%d %b %Y}" if m["expiry"] else "")
+                        + (" (last day)" if m["last"] else ""), m["oi"], m["chg"]) for m in r["months"])
+    head = "<tr>" + "".join(cell(x, i > 0, "opacity:.65") for i, x in enumerate(("Futures month", "Open", "Share", since))) + "</tr>"
+    return (f'<div style="font-weight:600;margin-bottom:4px">Open interest, close of {day:%d %b %Y}</div>'
+            f'<table style="border-collapse:collapse">{head}{rows}'
+            + line("All months", r["oi"], r["oi_chg"], "border-top:1px solid #7cc8ff;font-weight:600") + "</table>")
+
+
+def whole(parts: list, total: float) -> list[int]:
+    """Shares as whole % that add up to `total` as the table shows it (`_net` cuts the decimals): each is rounded down, then
+    the ones that lost most get 1 back. So no part is more than 1 off."""
+    x = [round(100 * p, 6) for p in parts]
+    out = [math.floor(v) for v in x]
+    for i in sorted(range(len(x)), key=lambda i: out[i] - x[i])[:max(_cut(total) - sum(out), 0)]:
+        out[i] += 1
+    return out
+
+
+LEG = {"cb": "Calls bought", "cs": "Calls sold", "pb": "Puts bought", "ps": "Puts sold"}
+EXPIRIES = 4                # expiry lines on the card; they held 95% or more of every week's trades since 2024
+
+
+def trade_card(r: dict, title: str, end: date) -> str:
+    """The hover card of one row's Options net: the four kinds of trade, then the same net by expiry. `end` = the row's last day."""
+    t = r.get("trades")
+    if not t:
+        return ""
+    n, net = t["n"], r.get("share")
+    tr = lambda c, css="": f'<tr{css and f" class={css}"}>' + "".join(f"<td>{x}</td>" for x in c) + "</tr>"        # noqa: E731
+    pct = lambda q, tot: [f"{x:+d}%" for x in whole([v / n for v in q], tot)] if net is not None else ["—"] * len(q)  # noqa: E731
+    sign = {"cb": 1, "cs": -1, "pb": -1, "ps": 1}
+    kinds = [sign[x["leg"]] * x["q"] for x in t["legs"]]
+    usual = [x["usual"] for x in t["legs"]]
+    known = None not in usual
+    norm = [f"{x:+d}%" for x in whole(usual, sum(usual))] if known else ["—"] * len(usual)
+    out = tr(("Kind of trade", "Contracts", "Usual part", "Part of net"), "dim")
+    out += "".join(tr((LEG[x["leg"]], _n(x["q"]), u, p)) for x, u, p in zip(t["legs"], norm, pct(kinds, net)))
+    out += tr(("Options net", _n(sum(kinds)), _net(sum(usual)) if known else "—", _net(net)), "sum")
+
+    top = sorted(sorted(t["exp"], key=lambda x: -x["n"])[:EXPIRIES], key=lambda x: x["expiry"])
+    rest = [x for x in t["exp"] if x not in top]
+    if len(rest) == 1:                                    # 'Other expiries (1)' would hide a name for nothing
+        top, rest = sorted(top + rest, key=lambda x: x["expiry"]), []
+    lines = [(f"{x['expiry']:%d %b %Y} · {'monthly' if x['monthly'] else 'weekly'}" + (" (expired)" if x["expiry"] <= end else ""),
+              x["net"], x["n"]) for x in top]
+    if rest:
+        lines.append((f"Other expiries ({len(rest)})", sum(x["net"] for x in rest), sum(x["n"] for x in rest)))
+    out += tr(("By expiry", "Net contracts", "Of all trades", "Part of net"), "dim")
+    if r.get("last"):
+        out += tr((f"{end:%d %b %Y} (last day, not counted)", "—", "—", "—"))
+    out += "".join(tr((a, _n(b), f"{100 * c / n:.0f}%", p)) for (a, b, c), p in zip(lines, pct([x[1] for x in lines], net)))
+    few = "" if net is not None else ". Too few for a %"
+    return (f"<b>{title}</b><table>{out}</table><i>Contracts = opened minus closed. {n:,.0f} changed hands{few}.</i>")
+
+
+# st.dataframe has no hover text for a cell, and draws its cells on a canvas. This reads the column under the mouse from the
+# grid's own column widths (so a resized or scrolled table still works) and the row from its first cell's text (so a sorted one does).
+_HOVER = """<script>
+if (!window.__cellCards) { window.__cellCards = 1;
+  const tip = document.createElement("div");
+  tip.className = "cell-card";
+  tip.style.cssText = "position:fixed;display:none;pointer-events:none;z-index:1000000;background:#1a1c24;color:#fafafa;"
+    + "border:1px solid #4a4e5a;border-radius:8px;padding:9px 12px;font:13px 'Source Sans','Source Sans Pro',sans-serif;"
+    + "font-variant-numeric:tabular-nums;white-space:nowrap;box-shadow:0 4px 16px rgba(0,0,0,.5)";
+  document.body.appendChild(tip);
+  const css = document.createElement("style");
+  css.textContent = ".cell-card > b{font-weight:600}.cell-card > i{font-style:normal;opacity:.65;font-size:12px}"
+    + ".cell-card > b + table{border-collapse:collapse;margin:4px 0}"
+    + ".cell-card > b + table td{padding:2px 0 2px 14px;text-align:right}"
+    + ".cell-card > b + table td:first-child{padding-left:0;text-align:left}"
+    + ".cell-card tr.dim{opacity:.65}.cell-card tr.sum td{border-top:1px solid #7cc8ff;font-weight:600}"
+    + ".cell-card tr.sum + tr.dim td{padding-top:10px !important}";
+  document.head.appendChild(css);
+  const KIND = {"Open interest": 0, "Open interest change": 0, "Options net": 1};      // column -> which of the row's cards
+  const grid = c => {
+    const k = Object.keys(c).find(k => k.startsWith("__reactFiber$"));
+    for (let f = k && c[k], i = 0; f && i < 40; f = f.return, i++) {
+      const p = f.memoizedProps;
+      if (p && Array.isArray(p.columns) && p.columns.length && p.columns[0].width !== undefined) return p;
+    }
+  };
+  const name = k => (k.title || "").replace(/^[\\u2191\\u2193]\\s*/, "");          // a sorted column's title starts with an arrow
+  const card = e => {
+    const df = e.target.closest && e.target.closest('[data-testid="stDataFrame"]');
+    const box = df && df.closest('[data-testid="stVerticalBlock"]');
+    const data = box && box.querySelector(".cell-cards");
+    const c = data && df.querySelector('canvas[data-testid="data-grid-canvas"]'), p = c && grid(c);
+    if (!p) return "";
+    const r = c.getBoundingClientRect(), s = df.querySelector(".dvn-scroller");
+    const x = e.clientX - r.left, y = e.clientY - r.top - 35 + (s ? s.scrollTop : 0);
+    if (x < 0 || y < 0 || e.clientY > r.bottom) return "";
+    let at = 0, hit = null;                                   // frozen columns stay put, the rest scroll under them
+    p.columns.forEach((k, i) => {
+      if (i === (p.freezeColumns || 0)) at -= s ? s.scrollLeft : 0;
+      if (!hit && x >= at && x < at + k.width) hit = k;
+      at += k.width;
+    });
+    if (!hit || !(name(hit) in KIND)) return "";
+    const first = p.columns.findIndex(k => ["Week", "Day"].includes(name(k)));
+    const row = Math.floor(y / 35), cell = c.querySelector(`[id="glide-cell-${first}-${row}"]`);
+    try {                      // scrolled sideways the first cell is no longer on the page: then ask the grid for it
+      const text = cell ? cell.textContent : p.getCellContent([first, row]).displayData;
+      return JSON.parse(data.dataset.cards)[text.replace(/^[\u25b8\u25be] /, "")][KIND[name(hit)]] || "";
+    } catch { return ""; }
+  };
+  document.addEventListener("mousemove", e => {
+    const h = card(e);
+    if (!h) { tip.style.display = "none"; return; }
+    if (tip.__h !== h) { tip.innerHTML = h; tip.__h = h; }
+    tip.style.display = "block";
+    const w = tip.offsetWidth, t = tip.offsetHeight;
+    tip.style.left = Math.max(4, Math.min(e.clientX + 14, innerWidth - w - 8)) + "px";
+    tip.style.top = (e.clientY + 18 + t > innerHeight ? Math.max(4, e.clientY - t - 10) : e.clientY + 18) + "px";
+  }, {passive: true});
+  for (const n of ["scroll", "click", "mouseout"]) document.addEventListener(n, e => {
+    if (n !== "mouseout" || !e.relatedTarget) tip.style.display = "none"; }, true);
+}
+</script>"""
+
+
+def _hover_table(rows: list[dict], cards: list[tuple], *a, extra: str = "", **k) -> None:
+    """The table, with `cards[i]` = (open interest card, options card) shown while the mouse is on that cell of row i."""
+    c = next(iter(rows[0]))
+    text = {r[c].removeprefix("▸ ").removeprefix("▾ "): x for r, x in zip(rows, cards) if any(x)}
+    with st.container(gap=None):
+        _table(rows, *a, **k)
+        st.html(extra + f'<div class="cell-cards" style="height:0" data-cards="{html.escape(json.dumps(text))}"></div>' + _HOVER,
+                unsafe_allow_javascript=True)
 
 
 def week_rows(weeks: list[dict], days: dict, short: str) -> list[dict]:
@@ -317,14 +469,16 @@ def _weeks(sym: str, name: str, v: dict, day, lot, latest) -> None:
     chips = ("Futures: what happened", "Options: what happened")
     wide = {"Week": 245, "Day": 245, "Futures: what happened": 195, "Options: what happened": 245, "Open interest change": 150}
     keys = [k for k, _ in board._keys(prefix, day, cur)]
+    cards = [(month_card(k, k["end"], "Change in the week"), trade_card(k, f"Options net, week to {k['end']:%d %b %Y}", k["end"]))
+             for k in v["weeks"]]
     if cur is None:
-        _table(rows, help_, chips, wide, key=keys[0])
+        _hover_table(rows, cards, help_, chips, wide, key=keys[0])
         st.caption("☑ Tick a week on the left to see what happened on each day of it.")
         return
     n = ids.index(cur) + 1
     k = v["weeks"][n - 1]
     d = v["days"][k["end"]]
-    _table(rows[:n], help_, chips, wide, key=keys[0], tick=n - 1)
+    _hover_table(rows[:n], cards[:n], help_, chips, wide, key=keys[0], tick=n - 1)
     with st.container(border=True):
         # Close sits beside the title: at the far right the table's hover toolbar covers it
         with st.container(horizontal=True, vertical_alignment="center"):
@@ -332,13 +486,14 @@ def _weeks(sym: str, name: str, v: dict, day, lot, latest) -> None:
             st.button("Close", icon=":material/close:", key=f"ip_week_close_{sym}", on_click=board._close,
                       args=(_WEEK, ctx), width="content", help="Fold the days away (or untick the week).")
         days = day_table(d, rows[n - 1], name)
-        with st.container(gap=None):                 # a light blue line sets the whole-week row apart from the days
-            _table(days, D_HELP | {name: D_HELP["Index"]}, chips, wide)
-            st.html(board._lines_above([len(days) - 1], len(days)), unsafe_allow_javascript=True)
+        # a light blue line sets the whole-week row apart from the days
+        _hover_table(days, [(month_card(r, r["day"], "Change that day"), trade_card(r, f"Options net, {r['day']:%a %d %b %Y}", r["day"]))
+                            for r in d["rows"]] + [cards[n - 1]],
+                     D_HELP | {name: D_HELP["Index"]}, chips, wide, extra=board._lines_above([len(days) - 1], len(days)))
         for line in day_text(name, d, k):
             st.markdown(line)
     if n < len(rows):
-        _table(rows[n:], help_, chips, wide, key=keys[1])
+        _hover_table(rows[n:], cards[n:], help_, chips, wide, key=keys[1])
 
 
 def render(sym: str, name: str, day, lot, latest, stance: str | None = None) -> None:

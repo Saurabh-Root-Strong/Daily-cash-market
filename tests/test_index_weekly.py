@@ -214,3 +214,66 @@ def test_weeks_since_a_date_start_at_its_week_and_drop_weeks_without_a_side():
     assert [k["end"] for k in known_weeks(w, date(2026, 12, 13))] == ends[:3]             # a Sunday belongs to its week
     assert [k["end"] for k in known_weeks(w, date(2022, 7, 4))] == ends[:3]
     assert known_weeks([], date(2026, 12, 1)) == []
+
+
+def test_open_interest_by_month_follows_the_contract_through_a_settlement():
+    d, e = pd.to_datetime(["2026-11-20", "2026-11-23", "2026-11-25"]), pd.to_datetime(["2026-11-23", "2026-12-29", "2027-01-25", "2027-02-23"])
+    rows = [(0, "near", 0, 100), (0, "next", 1, 80), (0, "far", 2, 10), (1, "near", 0, 60), (1, "next", 1, 120), (1, "far", 2, 12),
+            (2, "near", 1, 125), (2, "next", 2, 14), (2, "far", 3, 2)]
+    p = pd.DataFrame([{"trade_date": d[i], "slot": s, "expiry": e[j], "oi": 65. * x} for i, s, j, x in rows]
+                     + [{"trade_date": x, "slot": "all", "expiry": e[0], "oi": 9e9} for x in d])
+    m = iw.contracts(p, 65)
+    got = iw.by_month(m, d[0], d[2], 141., 190.)
+    assert [(x["month"], x["oi"], x["chg"]) for x in got] == [("near", 125, 45), ("next", 14, 4), ("far", 2, 2), ("settled", 0, -100)]
+    assert sum(x["chg"] for x in got) == 141 - 190                         # adds up to the table's own change
+    assert [x["last"] for x in iw.by_month(m, d[0], d[1], 192., 190.)] == [True, False, False]
+    assert iw.by_month(m, d[0], d[2], 151., 190.)[-1] | {} == {"month": "other", "expiry": None, "oi": 10., "last": False, "chg": 10.}
+    assert [x["chg"] for x in iw.by_month(m, None, d[0], 190., None)] == [None] * 3 and iw.by_month(m, d[0], pd.Timestamp("2026-11-24"), 1., 1.) == []
+
+    card = tab.month_card({"months": got, "oi": 141., "oi_chg": -49.}, d[2].date(), "Change in the week")
+    assert "Near · 29 Dec 2026" in card and ">89%<" in card and "Settled · 23 Nov 2026" in card and ">-100<" in card and ">-49<" in card
+    assert tab.month_card({"oi": 5.}, d[2].date(), "x") == "" == tab.month_card({"months": got, "oi": None}, d[2].date(), "x")
+
+
+def test_options_card_adds_up_to_options_net():
+    """The kinds and the expiries are the same trades cut two ways, for a week and for each of its days."""
+    fut, close, fl = _data()
+    near = fl * .75
+    fe = pd.concat({pd.Timestamp("2027-01-05"): near, pd.Timestamp("2027-01-25"): fl - near}, names=["e", "d"]).swaplevel().sort_index()
+    w, d = iw.weekly(fut, close, fl, 65), iw.daily(_with_own(fut), close, fl, 65)
+    wk, dy = iw.by_expiry(fe, "W"), iw.by_expiry(fe)
+    for x, exp in ((w.iloc[-1], wk[w.index[-1].to_period("W")]), (d.iloc[-1], dy[d.index[-1]])):
+        t = iw.trades(x if "u_cb" in x else pd.concat([x, w.iloc[-1][["u_" + k for k in iw.LEGS]]]), exp, 65, {date(2027, 1, 25)})
+        net = sum(iw.LEGS[y["leg"]][1] * y["q"] for y in t["legs"])
+        assert np.isclose(net / t["n"], x["share"]) and np.isclose(sum(e["net"] for e in t["exp"]), net)
+        assert np.isclose(sum(e["n"] for e in t["exp"]), t["n"]) and [e["monthly"] for e in t["exp"]] == [False, True]
+    assert iw.by_expiry(fe.iloc[:0]) == {} and iw.trades(pd.Series({"n": np.nan}), [], 65, set()) is None
+
+
+def test_a_monthly_expiry_moved_by_a_holiday_is_still_monthly():
+    opt = pd.to_datetime(["2026-11-10", "2026-11-17", "2026-11-23", "2026-12-01", "2026-12-29", "2027-06-22", "2027-06-29"])
+    assert iw.monthly_expiries(pd.to_datetime(["2026-11-23", "2026-12-29"]), opt) == \
+        {date(2026, 11, 23), date(2026, 12, 29), date(2027, 6, 29)}
+
+
+def test_whole_percents_add_up_to_the_table():
+    g = np.random.default_rng(5)
+    for _ in range(500):
+        x = g.normal(0, .3, g.integers(1, 7))
+        got = tab.whole(list(x), x.sum())
+        assert sum(got) == int(100 * x.sum()) and all(abs(a - 100 * b) <= 1 for a, b in zip(got, x))
+    assert tab.whole([-.637], -.637) == [-63]
+
+
+def test_options_card_words():
+    leg = lambda k, q, u: {"leg": k, "q": q, "usual": u}                                          # noqa: E731
+    exp = [{"expiry": date(2026, 12, 22) + pd.Timedelta(days=7 * i), "monthly": i == 1, "net": 10., "n": 100. - i} for i in range(6)]
+    r = {"share": .06, "trades": {"n": 1000., "legs": [leg("cb", 50., .1), leg("cs", 40., -.2), leg("pb", -20., 0.), leg("ps", 30., .15)], "exp": exp}}
+    c = tab.trade_card(r, "T", date(2026, 12, 28))
+    assert "22 Dec 2026 · weekly (expired)" in c and "29 Dec 2026 · monthly<" in c and "Other expiries (2)" in c
+    assert "<td>Calls sold</td><td>+40</td><td>-20%</td><td>-4%</td>" in c and "<td>Puts bought</td><td>-20</td><td>+0%</td><td>+2%</td>" in c
+    assert "last day, not counted" in tab.trade_card(r | {"last": True}, "T", date(2026, 12, 29))
+    few = tab.trade_card(r | {"share": None}, "T", date(2026, 12, 28))
+    assert "Too few" in few and "<td>+40</td><td>-20%</td><td>—</td>" in few and "<td>+20</td><td>19%</td><td>—</td>" in few
+    assert tab._net(0.9999999999999998) == "+100%" and tab._net(.1499) == "+14%" and tab.whole([1 - 2e-16], 1 - 2e-16) == [100]
+    assert tab.trade_card({"share": .1}, "T", date(2026, 12, 28)) == "" == tab.trade_card({"trades": None}, "T", date(2026, 12, 28))
