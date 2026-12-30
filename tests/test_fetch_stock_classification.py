@@ -92,3 +92,14 @@ def test_etf_detection_word_boundaries():
     assert f._ETF_RE.search("Nippon India ETF Nifty BeES")
     assert not f._ETF_RE.search("Brainbees Solutions Ltd")
     assert not f._ETF_RE.search("SBI Funds Management Ltd")
+
+
+def test_a_halted_stock_with_a_segment_stays_in_the_list(tmp_path, monkeypatch):
+    """LASA stopped trading in Sep 2026 and fell out of the 60-session universe."""
+    import pandas as pd
+    seg = tmp_path / "seg.csv"
+    seg.write_text("# note\nsymbol,segment\nLASA,Animal Health\nSUNPHARMA,x\n", encoding="utf-8")
+    monkeypatch.setattr(f, "SEGMENTS_CSV", seg)
+    got = f._with_segmented(pd.DataFrame({"symbol": ["SUNPHARMA", "ABB"],
+                                          "canonical_sector": ["Pharma", None]}))
+    assert got["symbol"].tolist() == ["ABB", "LASA", "SUNPHARMA"]

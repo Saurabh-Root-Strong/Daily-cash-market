@@ -36,6 +36,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 RAW_DIR  = PROJECT_ROOT / "data" / "classification_raw"
 OUT_CSV  = PROJECT_ROOT / "config" / "stock_classification.csv"
+SEGMENTS_CSV = PROJECT_ROOT / "config" / "stock_segments.csv"   # hand-assigned 5th level
 BASE_URL = "https://www.screener.in/company/{sym}/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -49,13 +50,14 @@ _NAME_RE  = re.compile(r"<title>\s*(.+?)\s+share price", re.S)
 
 def _symbols(universe: str = "master") -> pd.DataFrame:
     """master = every sector_master symbol; all = master ∪ every EQ symbol traded in
-    the last 60 sessions (new listings, SME migrations, renames, small caps)."""
+    the last 60 sessions (new listings, SME migrations, renames, small caps) ∪ every
+    symbol with a hand-assigned segment, so a halted stock keeps its classification."""
     from src.data.repository import query_dataframe
     if universe == "master":
         return query_dataframe(
             "SELECT symbol, sector AS canonical_sector FROM v_sector_master ORDER BY symbol", []
         )
-    return query_dataframe("""
+    df = query_dataframe("""
         WITH recent AS (
             SELECT DISTINCT symbol FROM daily_data
             WHERE series = 'EQ' AND trade_date IN (
@@ -66,6 +68,16 @@ def _symbols(universe: str = "master") -> pd.DataFrame:
         LEFT JOIN v_sector_master m USING (symbol)
         ORDER BY u.symbol
     """, [])
+    return _with_segmented(df)
+
+
+def _with_segmented(df: pd.DataFrame) -> pd.DataFrame:
+    if not SEGMENTS_CSV.exists():
+        return df
+    seg = pd.read_csv(SEGMENTS_CSV, comment="#", dtype=str)["symbol"]
+    extra = pd.DataFrame({"symbol": sorted(set(seg) - set(df["symbol"]))})
+    return (pd.concat([df, extra], ignore_index=True)
+            .sort_values("symbol").reset_index(drop=True))
 
 
 def _cache_path(sym: str) -> Path:
