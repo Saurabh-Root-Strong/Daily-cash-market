@@ -140,7 +140,7 @@ def weekly(fut: pd.DataFrame, close: pd.Series, flows: pd.DataFrame, lot: float)
     w["expiry"] = f["settle"].astype(bool).groupby(wk).any().to_numpy()
     w["gap"] = pd.Series(ends, index=ends).diff().dt.days.gt(11)
     w["close"] = close.reindex(ends).astype(float)
-    w["ret"] = 100 * w["close"].pct_change(fill_method=None)
+    w["ret"], w["pts"] = 100 * w["close"].pct_change(fill_method=None), w["close"].diff()
     w["side"] = pw._side(w["ret"])
     oi, r = f["oi"].reindex(ends).astype(float), roll_usual(f)
     w["oi"], w["oi_chg"] = oi / lot, oi.diff() / lot
@@ -238,7 +238,8 @@ def daily(fut: pd.DataFrame, close: pd.Series, flows: pd.DataFrame, lot: float) 
     f = fut.sort_values("trade_date").set_index("trade_date")
     d = pd.DataFrame(index=close.index.union(f.index))
     d["file"] = d.index.isin(f.index)
-    d["ret"] = 100 * close.reindex(d.index).astype(float).pct_change(fill_method=None)
+    c = close.reindex(d.index).astype(float)
+    d["ret"], d["pts"] = 100 * c.pct_change(fill_method=None), c.diff()
     d["side"] = pw._side(d["ret"], Z_WIN, Z_MIN)
     oi, settle = f["oi"].astype(float), f["settle"].astype(bool)
     chg, after = oi.diff(), settle.shift(fill_value=False)
@@ -295,7 +296,7 @@ def day_rows(d: pd.DataFrame, w: pd.DataFrame, weeks: list[dict], exp: dict | No
         rows = [{"day": i.date(), "file": bool(r["file"]), "fut": r["side"], "who": r["who"], "settle": bool(r["settle"]),
                  "after": bool(r["after"]), "opt": r["opt"], "span": 1 if pd.isna(r["span"]) else int(r["span"]),
                  "why": r["why"] if isinstance(r["why"], str) else None, "trades": parts.get(i)}
-                | {c: pw._v(r[c]) for c in ("ret", "oi", "oi_chg", "left", "share")} for i, r in x.iterrows()]
+                | {c: pw._v(r[c]) for c in ("ret", "pts", "oi", "oi_chg", "left", "share")} for i, r in x.iterrows()]
         out[k["end"]] = {"rows": rows} | no_session(k["from"], k["to"], {r["day"] for r in rows}, k["open"], last)
     return out
 
@@ -385,7 +386,7 @@ def get_index_weekly(day: date, symbol: str, panel: pd.DataFrame, lot: float | N
         rows.append(span | {"end": w.index[i].date(), "sessions": int(r["sessions"]), "expiry": bool(r["expiry"]),
                      "gap": bool(r["gap"]), "open": i == len(w) - 1 and pw._week_open(w.index[i], span["to"]),
                      "fut": r["side"], "who": r["who"], "why": reason(w.iloc[[i]], side), "opt": side}
-                    | {k: pw._v(r[k]) for k in ("oi", "oi_chg", "oi_usual", "share", "ret")}
+                    | {k: pw._v(r[k]) for k in ("oi", "oi_chg", "oi_usual", "share", "ret", "pts")}
                     | {"months": by_month(m, w.index[i - 1], w.index[i], r["oi"], w["oi"].iloc[i - 1]),
                        "trades": trades(r, wk_exp.get(pd.Timestamp(span["to"]), []), float(lot or 1), monthly)})
     days, had = day_rows(d, w, rows, by_expiry(fe), float(lot or 1), monthly), d.index[d["file"]]

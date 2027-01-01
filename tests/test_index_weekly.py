@@ -152,11 +152,12 @@ def test_missing_options_or_close_leave_the_rest_standing():
 
 def test_words():
     k = {"end": date(2026, 12, 24), "sessions": 4, "expiry": False, "gap": False, "open": True, "fut": "down", "who": "new shorts",
-         "why": "calls sold", "opt": "down", "oi": 230462.0, "oi_chg": 18502.0, "oi_usual": None, "share": -.637, "ret": -1.74}
+         "why": "calls sold", "opt": "down", "oi": 230462.0, "oi_chg": 18502.0, "oi_usual": None, "share": -.637, "ret": -1.74, "pts": -431.2}
     days = {k["end"]: {"rows": [{"day": date(2026, 12, x)} for x in (21, 22, 23, 24)]}}
-    r = tab.week_rows([k, k | {"fut": "no data", "who": "", "opt": "quiet", "why": None, "share": None, "ret": None}], days, "Nifty 50")
+    r = tab.week_rows([k, k | {"fut": "no data", "who": "", "opt": "quiet", "why": None, "share": None, "ret": None, "pts": None}], days, "Nifty 50")
     assert r[0]["Futures: what happened"] == "▼ SHORT · new shorts" and r[0]["Options: what happened"] == "▼ BEARISH · calls sold"
-    assert r[0]["Week"] == "21 Dec - 24 Dec | 4 Sessions so far" and r[0]["Options net"] == "-63%" and r[0]["Usual change"] == ""
+    assert r[0][tab.WEEK] == "21 Dec - 24 Dec | 4 Sessions so far" and r[0]["Options net"] == "-63%" and r[0]["Usual change"] == ""
+    assert r[0]["Nifty 50"] == "▼ -431 · -1.7%" and r[1]["Nifty 50"] == "—"
     assert r[1]["Futures: what happened"] == "—" and r[1]["Options: what happened"] == "· too little traded"
     assert tab.tally({"weeks": 10, "side": 7, "who": {"shorts closing": 5, "new longs": 1}}, "up") == \
         "7 of 10 weeks up: shorts closing 5, new longs 1, unclear 1"
@@ -316,3 +317,25 @@ def test_options_card_words():
     assert "Too few" in few and "<td>+40</td><td>-20%</td><td>—</td>" in few and "<td>+20</td><td>19%</td><td>—</td>" in few
     assert tab._net(0.9999999999999998) == "+100%" and tab._net(.1499) == "+14%" and tab.whole([1 - 2e-16], 1 - 2e-16) == [100]
     assert tab.trade_card({"share": .1}, "T", date(2026, 12, 28)) == "" == tab.trade_card({"trades": None}, "T", date(2026, 12, 28))
+
+
+def test_index_move_in_points_has_the_colour_of_its_sign():
+    from src.dashboard.views.player_weekly_table import DOWN, SLATE, UP, _colour
+    got = [tab._points({"pts": p, "ret": r}) for p, r in ((80.4, .31), (-80.4, -.31), (.2, .001), (-1234.6, -2.04))]
+    assert got == ["▲ +80 · +0.3%", "▼ -80 · -0.3%", "■ 0 · 0.0%", "▼ -1,235 · -2.0%"]
+    assert [_colour(x) for x in got] == [UP, DOWN, SLATE, DOWN]
+
+
+def test_usual_change_says_higher_or_lower():
+    k = lambda usual, chg, oi: tab._usual({"oi_usual": usual, "oi_chg": chg, "oi": oi})                          # noqa: E731
+    assert k(10181., 14494., 201523.) == "+10,181 · higher"
+    assert k(-35517., -35061., 187029.) == "-35,517 · same"
+    assert k(-37142., -60000., 158836.) == "-37,142 · far lower"
+    assert k(-37142., None, None) == "-37,142" and k(None, 5., 9.) == ""
+
+
+def test_points_of_the_days_add_up_to_the_week():
+    fut, close, fl = _data()
+    w, wk, days = _read(_with_own(fut), close, fl)
+    for k in wk:
+        assert np.isclose(sum(d["pts"] for d in days[k["end"]]["rows"]), w.loc[pd.Timestamp(k["end"]), "pts"])
