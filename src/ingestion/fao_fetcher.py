@@ -197,8 +197,10 @@ class FAOParticipantFetcher(BaseFetcher):
 def _parse_fao_csv(text: str, trade_date: date, data_type: str) -> pd.DataFrame:
     """Parse one NSE F&O participant CSV into a normalised DataFrame."""
     try:
-        # Row 0 is a title ("Participant wise Open Interest..."), row 1 is the header
-        df = pd.read_csv(io.StringIO(text), skiprows=1)
+        # Row 0 is a title ("Participant wise Open Interest..."), row 1 is the header. A few files come without the
+        # title (OI of 13 Jun 2018): skipping a row there threw the header away and left the day out of the database.
+        first = text.lstrip("\ufeff\r\n ").split("\n", 1)[0].strip().strip('"').lower()
+        df = pd.read_csv(io.StringIO(text), skiprows=0 if re.match(r"client[\s_]*type", first) else 1)
     except Exception as exc:
         raise ParseError(f"Cannot parse F&O CSV: {exc}") from exc
 
