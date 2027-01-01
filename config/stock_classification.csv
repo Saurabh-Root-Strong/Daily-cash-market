@@ -567,7 +567,6 @@ DCBBANK,DCB Bank Ltd,Financial Services,Financial Services,Banks,Private Sector 
 DCI,DC Infotech & Communication Ltd,Information Technology,Information Technology,IT - Hardware,Computers Hardware & Equipments,screener.in (NSE classification),ok,2026-09-28,IT
 DCM,DCM Ltd,Information Technology,Information Technology,IT - Services,IT Enabled Services,screener.in (NSE classification),ok,2026-09-28,
 DCMFINSERV,DCM Financial Services Ltd,Financial Services,Financial Services,Finance,Investment Company,screener.in (NSE classification),ok,2026-09-28,
-DCMNVL,DCM Nouvelle Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Other Textile Products,screener.in (NSE classification),ok,2026-09-28,
 DCMSHRIRAM,DCM Shriram Ltd,Diversified,Diversified,Diversified,Diversified,screener.in (NSE classification),ok,2026-09-25,Chemicals
 DCMSIL,DCM Shriram International Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Other Textile Products,screener.in (NSE classification),ok,2026-09-28,
 DCMSRIND,DCM Shriram Industries Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Agricultural Food & other Products,Sugar,screener.in (NSE classification),ok,2026-09-28,FMCG
@@ -581,7 +580,7 @@ DEEPA,Deepa Jewellers Ltd,Consumer Discretionary,Consumer Durables,Consumer Dura
 DEEPAKFERT,Deepak Fertilisers & Petrochemicals Corp Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Commodity Chemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
 DEEPAKNTR,Deepak Nitrite Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Specialty Chemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
 DEEPINDS,Deep Industries Ltd,Energy,"Oil, Gas & Consumable Fuels",Oil,Oil Equipment & Services,screener.in (NSE classification),ok,2026-09-25,Oil & Gas
-DEFENCBEES,,,,,,,not_on_source,,
+DEFENCBEES,Nippon India Nifty India Defence ETF,,,,,screener.in (fund page),etf,2026-12-31,
 DELHIVERY,Delhivery Ltd,Services,Services,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-09-25,Logistics
 DELPHIFX,Delphi World Money Ltd,Financial Services,Financial Services,Finance,Other Financial Services,screener.in (NSE classification),ok,2026-11-16,
 DELTACORP,Delta Corp Ltd,Consumer Discretionary,Consumer Services,Leisure Services,Amusement Parks/ Other Recreation,screener.in (NSE classification),ok,2026-09-25,Media & Entertainment
@@ -1138,7 +1137,6 @@ JBMA,JBM Auto Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Com
 JENBURPH,Jenburkt Pharmaceuticals Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-28,
 JETFREIGHT,Jet Freight Logistics Ltd,Services,Services,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-09-28,
 JGCHEM,J.G.Chemicals Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Commodity Chemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
-JHS,JHS Svendgaard Laboratories Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Personal Products,Personal Care,screener.in (NSE classification),ok,2026-09-28,
 JINDALPHOT,Jindal Photo Ltd,Financial Services,Financial Services,Finance,Investment Company,screener.in (NSE classification),ok,2026-09-28,
 JINDALPOLY,Jindal Poly Films Ltd,Industrials,Capital Goods,Industrial Products,Packaging,screener.in (NSE classification),ok,2026-09-28,Capital Goods
 JINDALSAW,Jindal Saw Ltd,Industrials,Capital Goods,Industrial Products,Iron & Steel Products,screener.in (NSE classification),ok,2026-09-25,Metals & Mining
@@ -1451,6 +1449,7 @@ MEDICO,Medico Remedies Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology
 MEDPLUS,Medplus Health Services Ltd,Consumer Discretionary,Consumer Services,Retailing,Pharmacy Retail,screener.in (NSE classification),ok,2026-09-25,Pharma & Healthcare
 MEESHO,Meesho Ltd,Consumer Discretionary,Consumer Services,Retailing,E-Retail/ E-Commerce,screener.in (NSE classification),ok,2026-09-25,Consumer Services
 MEGASTAR,Megastar Foods Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Food Products,Other Food Products,screener.in (NSE classification),ok,2026-09-28,
+MEHTAHITEC,Mehta Hitech Industries Ltd,,,Industrial Manufacturing,Industrial Products,screener.in (NSE classification),ok,2026-12-30,
 MEIL,Mangal Electrical Industries Ltd,Industrials,Capital Goods,Electrical Equipment,Other Electrical Equipment,screener.in (NSE classification),ok,2026-09-28,
 MENNPIS,Menon Pistons Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Components,Auto Components & Equipments,screener.in (NSE classification),ok,2026-09-28,
 MENONBE,Menon Bearings Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Components,Auto Components & Equipments,screener.in (NSE classification),ok,2026-09-28,Automobile
@@ -1892,7 +1891,6 @@ REPCOHOME,Repco Home Finance Ltd,Financial Services,Financial Services,Finance,H
 REPL,Rudrabhishek Enterprises Ltd,Industrials,Construction,Construction,Civil Construction,screener.in (NSE classification),ok,2026-09-28,
 REPRO,Repro India Ltd,Consumer Discretionary,"Media, Entertainment & Publication",Printing & Publication,Printing & Publication,screener.in (NSE classification),ok,2026-09-28,
 RESPONIND,Responsive Industries Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,"Furniture, Home Furnishing",screener.in (NSE classification),ok,2026-09-25,Capital Goods
-RETAIL,JHS Svendgaard Retail Ventures Ltd,Consumer Discretionary,Consumer Services,Retailing,Diversified Retail,screener.in (NSE classification),ok,2026-09-28,
 RGL,Renaissance Global Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,"Gems, Jewellery And Watches",screener.in (NSE classification),ok,2026-09-25,Gems & Jewellery
 RHETAN,Rhetan TMT Ltd,Industrials,Capital Goods,Industrial Products,Iron & Steel Products,screener.in (NSE classification),ok,2026-09-25,Metals & Mining
 RHIM,RHI Magnesita India Ltd,Industrials,Capital Goods,Industrial Products,Electrodes & Refractories,screener.in (NSE classification),ok,2026-09-25,Cement & Building Materials
@@ -1936,7 +1934,6 @@ RSWM,RSWM Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Other Textile 
 RSYSTEMS,R Systems International Ltd,Information Technology,Information Technology,IT - Services,IT Enabled Services,screener.in (NSE classification),ok,2026-09-25,IT
 RTNINDIA,RattanIndia Enterprises Ltd,Consumer Discretionary,Consumer Services,Retailing,E-Retail/ E-Commerce,screener.in (NSE classification),ok,2026-09-25,Diversified
 RTNPOWER,RattanIndia Power Ltd,Utilities,Power,Power,Power Generation,screener.in (NSE classification),ok,2026-09-25,Power & Utilities
-RTSPOWR,RTS Power Corporation Ltd,Industrials,Capital Goods,Electrical Equipment,Other Electrical Equipment,screener.in (NSE classification),ok,2026-09-28,
 RUBFILA,Rubfila International Ltd,Industrials,Capital Goods,Industrial Products,Rubber,screener.in (NSE classification),ok,2026-09-28,
 RUBICON,Rubicon Research Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-25,Pharma & Healthcare
 RUBYMILLS,Ruby Mills Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Other Textile Products,screener.in (NSE classification),ok,2026-09-28,
@@ -2019,6 +2016,7 @@ SCILAL,Shipping Corporation of India Land & Assets Ltd,Financial Services,Financ
 SCODATUBES,Scoda Tubes Ltd,Industrials,Capital Goods,Industrial Products,Iron & Steel Products,screener.in (NSE classification),ok,2026-09-28,
 SCPL,Sheetal Cool Products Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Food Products,Dairy Products,screener.in (NSE classification),ok,2026-09-28,FMCG
 SDBL,Som Distilleries & Breweries Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Beverages,Breweries & Distilleries,screener.in (NSE classification),ok,2026-09-28,FMCG
+SDE,Sagar Defence Engineering Ltd,,,,,,unclassified_on_source,2026-12-30,
 SEAMECLTD,SEAMEC Ltd,Services,Services,Transport Services,Shipping,screener.in (NSE classification),ok,2026-09-25,Logistics
 SECMARK,Secmark Consultancy Ltd,Information Technology,Information Technology,IT - Software,Computers - Software & Consulting,screener.in (NSE classification),ok,2026-09-28,
 SECURKLOUD,SecureKloud Technologies Ltd,Information Technology,Information Technology,IT - Services,IT Enabled Services,screener.in (NSE classification),ok,2026-09-28,
@@ -2236,6 +2234,7 @@ SUNTV,Sun TV Network Ltd,Consumer Discretionary,"Media, Entertainment & Publicat
 SUPERHOUSE,Superhouse Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,Leather And Leather Products,screener.in (NSE classification),ok,2026-09-28,
 SUPERSPIN,Super Spinning Mills Ltd,Consumer Discretionary,Textiles,Textiles & Apparels,Other Textile Products,screener.in (NSE classification),ok,2026-11-03,
 SUPRAJIT,Suprajit Engineering Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Components,Auto Components & Equipments,screener.in (NSE classification),ok,2026-09-28,Automobile
+SUPREET,Supreet Chemicals Ltd,,,,,,unclassified_on_source,2026-12-30,
 SUPREME,Supreme Holdings & Hospitality Ltd,Consumer Discretionary,Realty,Realty,"Residential, Commercial Projects",screener.in (NSE classification),ok,2026-09-28,
 SUPREMEIND,Supreme Industries Ltd,Industrials,Capital Goods,Industrial Products,Plastic Products - Industrial,screener.in (NSE classification),ok,2026-09-25,Capital Goods
 SUPREMEINF,Supreme Infrastructure India Ltd,Industrials,Construction,Construction,Civil Construction,screener.in (NSE classification),ok,2026-09-28,
@@ -2305,6 +2304,7 @@ TBOTEK,TBO Tek Ltd,Consumer Discretionary,Consumer Services,Leisure Services,"To
 TBZ,Tribhovandas Bhimji Zaveri Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,"Gems, Jewellery And Watches",screener.in (NSE classification),ok,2026-09-25,Gems & Jewellery
 TCC,TCC Concept Ltd,Consumer Discretionary,Consumer Services,Retailing,Internet & Catalogue Retail,screener.in (NSE classification),ok,2026-09-25,Realty
 TCI,Transport Corporation of India Ltd,Services,Services,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-09-28,Logistics
+TCIEXG,TCI Express Ltd,,,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-12-30,
 TCIEXP,TCI Express Ltd,Services,Services,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-09-28,Logistics
 TCIFINANCE,TCI Finance Ltd,Financial Services,Financial Services,Finance,Non Banking Financial Company (NBFC),screener.in (NSE classification),ok,2026-09-28,
 TCPLPACK,TCPL Packaging Ltd,Industrials,Capital Goods,Industrial Products,Packaging,screener.in (NSE classification),ok,2026-09-28,Capital Goods
@@ -2366,7 +2366,6 @@ TMCV,Tata Motors Ltd,Industrials,Capital Goods,"Agricultural, Commercial & Const
 TMPV,Tata Motors Passenger Vehicles Ltd,Consumer Discretionary,Automobile and Auto Components,Automobiles,Passenger Cars & Utility Vehicles,screener.in (NSE classification),ok,2026-09-25,Automobile
 TNPETRO,Tamil Nadu Petro Products Ltd,Commodities,Chemicals,Chemicals & Petrochemicals,Petrochemicals,screener.in (NSE classification),ok,2026-09-25,Chemicals
 TNPL,Tamil Nadu Newsprint & Papers Ltd,Commodities,Forest Materials,"Paper, Forest & Jute Products",Paper & Paper Products,screener.in (NSE classification),ok,2026-09-28,Diversified
-TNTELE,Tamil Nadu Telecommunications Ltd,Telecommunication,Telecommunication,Telecom -  Equipment & Accessories,Telecom -  Equipment & Accessories,screener.in (NSE classification),ok,2026-09-28,
 TOKYOPLAST,Tokyo Plast International Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,Plastic Products - Consumer,screener.in (NSE classification),ok,2026-09-28,
 TOLINS,Tolins Tyres Ltd,Consumer Discretionary,Automobile and Auto Components,Auto Components,Tyres & Rubber Products,screener.in (NSE classification),ok,2026-09-28,
 TONBO,Tonbo Imaging India Ltd,Industrials,Capital Goods,Aerospace & Defense,Aerospace & Defense,screener.in (NSE classification),ok,2026-10-26,Defence
@@ -2552,7 +2551,6 @@ WABAG,Va Tech Wabag Ltd,Utilities,Utilities,Other Utilities,Water Supply & Manag
 WAKEFIT,Wakefit Innovations Ltd,Consumer Discretionary,Consumer Durables,Consumer Durables,"Furniture, Home Furnishing",screener.in (NSE classification),ok,2026-09-25,Consumer Services
 WALCHANNAG,Walchandnagar Industries Ltd,Industrials,Capital Goods,Industrial Manufacturing,Industrial Products,screener.in (NSE classification),ok,2026-09-25,Capital Goods
 WANBURY,Wanbury Ltd,Healthcare,Healthcare,Pharmaceuticals & Biotechnology,Pharmaceuticals,screener.in (NSE classification),ok,2026-09-28,Pharma & Healthcare
-WARDINMOBI,Wardwizard Innovations & Mobility Ltd,Consumer Discretionary,Automobile and Auto Components,Automobiles,2/3 Wheelers,screener.in (NSE classification),ok,2026-09-28,
 WATERBASE,Waterbase Ltd,Fast Moving Consumer Goods,Fast Moving Consumer Goods,Food Products,Seafood,screener.in (NSE classification),ok,2026-09-28,
 WCIL,Western Carriers (India) Ltd,Services,Services,Transport Services,Logistics Solution Provider,screener.in (NSE classification),ok,2026-09-28,
 WEALTH,Wealth First Portfolio Managers Ltd,Financial Services,Financial Services,Finance,Other Financial Services,screener.in (NSE classification),ok,2026-09-28,
