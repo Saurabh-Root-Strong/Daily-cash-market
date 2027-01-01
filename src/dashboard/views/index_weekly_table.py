@@ -9,41 +9,45 @@ import html
 import importlib
 import json
 import math
-from datetime import date
+from datetime import date, timedelta
 
 import streamlit as st
 
 from src.analytics import index_weekly
 from src.analytics.player_weekly import QUIET, TURN, WEAK, WINDOW
-from src.dashboard.views.player_weekly_table import STAGE, _monday, _table, week_span, weeks_since, weeks_to_read
+from src.dashboard.views.player_weekly_table import STAGE, _table, week_span, weeks_to_read
 
 index_weekly = importlib.reload(index_weekly)      # the running server re-reads src/dashboard only (see player_weekly_table)
 
 SHOW_WEEKS = index_weekly.SHOW_WEEKS
 SIDE = {"fut": {"up": "▲ LONG", "down": "▼ SHORT"}, "opt": {"up": "▲ BULLISH", "down": "▼ BEARISH"}}
 # scripts/study_index_weekly.py, 4 indices, 2022 - 24 Dec 2026: {(book, stage): (swings, % undone in full, % by chance)}
-STUDY = {("fut", "weakening"): (70, 30, 30), ("fut", "turning"): (39, 64, 58)}
+STUDY = {("fut", "weakening"): (73, 32, 30), ("fut", "turning"): (39, 59, 58)}
 STUDY_END = date(2026, 12, 24)
 
 THIN = 1000                 # futures contracts, all months
 W_HELP = {
-    "Week": "First to last trading day of the week, and how many trading days it had. Tick a week to open its days right "
-            "under it. 'expiry' = the monthly contract settled in that week. 'so far' = the week is not over: after 3 sessions the side "
-            "matched the final one only 65% of the time.",
+    "Week": "**From one Nifty expiry to the next: Wednesday to Tuesday** (Friday to Thursday until August 2025, when Nifty "
+            "expired on Thursdays). A holiday on the expiry day moves the expiry to the day before.\n\n"
+            "Shown: first and last trading day, and how many there were. Tick a week to open its days right "
+            "under it. 'monthly expiry' = the monthly contract settled at its end. 'so far' = the week is not over: after 3 sessions the side "
+            "matched the final one only 68% of the time.",
     "Futures: what happened": "**Side** = the index's move that week against its usual weekly move of the past year: "
                               "▲ LONG, ▼ SHORT, small = ■ FLAT.\n\n"
                               "**Second part = who was behind it**, from open interest (all months):\n\n"
                               "- new longs: up, positions opened\n- shorts closing: up, positions closed\n"
                               "- new shorts: down, positions opened\n- longs closing: down, positions closed\n\n"
-                              "Opened / closed = open interest changed by over 3%. In an expiry week the roll moves it anyway, so "
-                              "there it must beat the usual change by over 8%. Nothing after the side = no clear answer.\n\n"
+                              "Opened / closed = open interest changed by over 3%. In the week of a monthly expiry it drops anyway and in "
+                              "the week after it usually rises, so there it must beat the usual change by over "
+                              f"{index_weekly.ROLL_DEAD:.0%}. Nothing after the side = no clear answer.\n\n"
                               "Every contract has a buyer and a seller, so this is the usual reading of price and open "
                               "interest together, not a count of buyers.",
     "Open interest change": "Futures contracts open at the end of the week minus the week before, all months together, "
-                            "in today's lot size. In an expiry week the settled month drops out, so it often falls.\n\n"
+                            "in today's lot size. The monthly contract drops out at its expiry close, so that week it mostly falls.\n\n"
                             "Point at a number for each month's change.",
-    "Usual in expiry": "Expiry weeks only: the change normal for that week, from the last 12 expiries. Other weeks have no "
-                       "usual: past cycles did not tell what a normal week does.",
+    "Usual change": "The change normal for that week, from the last 12 monthly expiries. Only for the week of a monthly expiry "
+                    "(the roll takes positions away) and the week after (they are reopened). Other weeks have no usual: past "
+                    "cycles did not tell what a normal week does.",
     "Open interest": "Futures contracts open at the end of the week, all months together.\n\nPoint at a number for the "
                      "near, next and far month.",
     "Options: what happened": "**Side** = which way the week's option trades leaned: ▲ BULLISH, ▼ BEARISH, ■ FLAT under "
@@ -54,7 +58,7 @@ W_HELP = {
                               "biggest part of option trading, so its plain size would say nothing.\n\n"
                               "Read from each strike within 5% of the index, every session: open interest and premium "
                               "together. Every expiry counts, except a contract on its own last day.\n\n"
-                              "It is this calendar week; 'Options stance' above is the last 5 sessions on the 17 strikes "
+                              "It is this expiry week; 'Options stance' above is the last 5 sessions on the 17 strikes "
                               "nearest the index, so the two can differ.",
     "Options net": "Bullish minus bearish contracts, as a share of all that changed hands that week. +100% = all "
                    "bullish, −100% = all bearish.\n\nPoint at a number for the calls and puts bought and sold behind it, and "
@@ -92,10 +96,12 @@ D_HELP = {
                               "■ FLAT. **Second part** = who was behind it, when open interest changed by over "
                               f"{index_weekly.DAY_OI:.1%} that day.\n\n"
                               "**expiry day** = the monthly contract settles and positions move to the next one, so nobody is "
-                              "named. Not on the day after either: the settled month drops out of the count.",
+                              "named. Not on the day after either: positions are still being reopened, open interest rose on about "
+                              "3 of 4 such days.",
     "Open interest change": "Futures contracts open at the end of the day minus the day before, all months. The days add up to "
                             "the whole week.\n\nPoint at a number for each month's change.",
-    "Open interest": "Futures contracts open at the end of the day, all months together.\n\nPoint at a number for the "
+    "Open interest": "Futures contracts open at the end of the day, all months together. On a monthly expiry day the contract that "
+                     "settled at the close is no longer counted.\n\nPoint at a number for the "
                      "near, next and far month.",
     "Options: what happened": "The same reading as the week, for that day alone. It sat on the same side as the index on "
                               "99% of the days when both took a side (2022-26): it repeats the index's move, it does not confirm "
@@ -171,7 +177,7 @@ def day_text(name: str, d: dict, k: dict) -> list[str]:
     for r in d["rows"]:
         if r["left"] and r["oi_chg"] is not None:
             real = r["oi_chg"] + r["left"]
-            out.append(f"{r['day']:%a %d %b}: {r['left']:,.0f} contracts of the settled month dropped out of open interest. "
+            out.append(f"{r['day']:%a %d %b}: {r['left']:,.0f} contracts of the expiring month settled at the close and dropped out of open interest. "
                        f"Without them it {'rose' if real >= 0 else 'fell'} by {abs(real):,.0f}.")
     for key, word in (("closed", "No trading"), ("to_come", "Still to come")):
         if d[key]:
@@ -188,8 +194,7 @@ def month_card(r: dict, day: date, since: str) -> str:
     line = lambda name, oi, chg, css="": ("<tr>" + cell(name, False, css) + cell(f"{oi:,.0f}", css=css)        # noqa: E731
                                           + cell(f"{100 * oi / r['oi']:.0f}%" if r["oi"] else "—", css=css) + cell(_n(chg), css=css) + "</tr>")
     name = {"near": "Near", "next": "Next", "far": "Far", "settled": "Settled", "other": "Other months"}
-    rows = "".join(line(name[m["month"]] + (f" · {m['expiry']:%d %b %Y}" if m["expiry"] else "")
-                        + (" (last day)" if m["last"] else ""), m["oi"], m["chg"]) for m in r["months"])
+    rows = "".join(line(name[m["month"]] + (f" · {m['expiry']:%d %b %Y}" if m["expiry"] else ""), m["oi"], m["chg"]) for m in r["months"])
     head = "<tr>" + "".join(cell(x, i > 0, "opacity:.65") for i, x in enumerate(("Futures month", "Open", "Share", since))) + "</tr>"
     return (f'<div style="font-weight:600;margin-bottom:4px">Open interest, close of {day:%d %b %Y}</div>'
             f'<table style="border-collapse:collapse">{head}{rows}'
@@ -322,8 +327,8 @@ def week_rows(weeks: list[dict], days: dict, short: str) -> list[dict]:
     out = []
     for k in weeks:
         out.append({
-            "Week": week_span(k, days[k["end"]], k["end"].year != weeks[0]["end"].year) + (" · expiry" if k["expiry"] else ""),
-            "Futures: what happened": _fut(k), "Open interest change": _n(k["oi_chg"]), "Usual in expiry": _n(k["oi_usual"]) if k["oi_usual"] is not None else "",
+            "Week": week_span(k, days[k["end"]], k["end"].year != weeks[0]["end"].year) + (" · monthly expiry" if k["expiry"] else ""),
+            "Futures: what happened": _fut(k), "Open interest change": _n(k["oi_chg"]), "Usual change": _n(k["oi_usual"]) if k["oi_usual"] is not None else "",
             "Open interest": "—" if k["oi"] is None else f"{k['oi']:,.0f}",
             "Options: what happened": _opt(k), "Options net": _net(k["share"]), short: _pct(k["ret"])})
     return out
@@ -407,7 +412,7 @@ _SINCE = "ip_week_since"          # the picked date; one box for all indices, so
 
 def known_weeks(weeks: list[dict], since: date) -> list[dict]:
     """The week holding `since` and every later one, without the oldest weeks that have no side yet."""
-    got = weeks_since(weeks, since)
+    got = [k for k in weeks if k["to"] >= since]
     while got and got[-1]["fut"] == "no data":
         got = got[:-1]
     return got
@@ -433,14 +438,14 @@ def _pick_since(sym: str, name: str, v: dict, day: date, lot, latest) -> dict:
         else:
             try:
                 with st.spinner("Reading the weeks…"):
-                    x = cached_index_weekly(day, sym, lot, latest, weeks_to_read(since, day))
+                    x = cached_index_weekly(day, sym, lot, latest, weeks_to_read(since - timedelta(days=7), day))
                 got = known_weeks(x.get("weeks") or [], since)
             except Exception:                                       # noqa: BLE001 - the usual weeks stand
                 got = []
             if got:
                 v = {"weeks": got, "days": x["days"]}
                 a = x["days"][got[-1]["end"]]["rows"][0]["day"]
-                late = _monday(a) > _monday(since)
+                late = got[-1]["from"] > since
                 c2.caption((f"{name} has no reading before {a:%d %b %Y}." if late else
                             f"From the week holding {since:%a %d %b %Y}.")
                            + f" Clear the box to go back to the last {SHOW_WEEKS} weeks.")
@@ -467,7 +472,7 @@ def _weeks(sym: str, name: str, v: dict, day, lot, latest) -> None:
         x["Week"] = ("▾ " if i == cur else "▸ ") + x["Week"]
     help_ = W_HELP | {name: W_HELP["Index"]}
     chips = ("Futures: what happened", "Options: what happened")
-    wide = {"Week": 245, "Day": 245, "Futures: what happened": 195, "Options: what happened": 245, "Open interest change": 150}
+    wide = {"Week": 300, "Day": 210, "Futures: what happened": 195, "Options: what happened": 245, "Open interest change": 150}
     keys = [k for k, _ in board._keys(prefix, day, cur)]
     cards = [(month_card(k, k["end"], "Change in the week"), trade_card(k, f"Options net, week to {k['end']:%d %b %Y}", k["end"]))
              for k in v["weeks"]]
@@ -519,4 +524,4 @@ def render(sym: str, name: str, day, lot, latest, stance: str | None = None) -> 
                    "few trades here]")
     st.caption("A description, not a call. Tested 2022–2026 on 4 indices: no week label and no trend stage told where the "
                "index went over the next 1 to 8 weeks. Options are not a second opinion: they sat on the same side as the "
-               "index's own move in 96% of the weeks when both took a side." + ("" if lot else " Lot size unknown: positions are in shares."))
+               "index's own move in 97% of the weeks when both took a side." + ("" if lot else " Lot size unknown: positions are in shares."))

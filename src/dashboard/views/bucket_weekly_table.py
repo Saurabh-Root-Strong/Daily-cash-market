@@ -20,11 +20,11 @@ from src.analytics import sector_index as si
 
 MOVE = "Price move"
 _FIRST = {
-    "Week": "First to last trading day, and how many trading days. 'expiry' = the monthly stock contracts settled in that "
-            "week. 'so far' = the week is not over.\n\n**Every column but Price move is the reading at the close of the "
+    "Week": "**From one Nifty expiry to the next: Wednesday to Tuesday** (Friday to Thursday until August 2025). Shown: first "
+            "and last trading day, and how many. 'monthly expiry' = the monthly stock contracts settled in that week. 'so far' = the week is not over.\n\n**Every column but Price move is the reading at the close of the "
             "week's LAST trading day**, exactly as this page showed it that evening. Tick a week to see each day.\n\n"
             "**A description, not a call.** Tested on 234 weeks (2022-26), 4 indices: no side, change of side or week against "
-            "the side told how the bucket did over the next 1, 2 or 4 weeks (24 tests, best t 1.6, bar 3). "
+            "the side told how the bucket did over the next 1, 2 or 4 weeks (24 tests, best t 1.2, bar 3). "
             "scripts/study_bucket_weekly.py.",
     "Day": "One row per trading day: what this page showed after that day's close. The last row is the whole week, as in "
            "the table above.",
@@ -163,7 +163,7 @@ def _filled(slot, key: str, draw, load) -> None:
 
 def known(v: dict, since: date, side=_near) -> dict:
     """`v` from the week holding `since`, without the oldest weeks that have no side yet."""
-    got = [k for k in v["weeks"] if k["end"] >= since - timedelta(days=since.weekday())]
+    got = [k for k in v["weeks"] if k["to"] >= since]
     while got and side(v["read"].get(got[-1]["end"])) in (None, "no data"):
         got.pop()
     return v | {"weeks": got}
@@ -230,13 +230,13 @@ def _since(src, v: dict, head) -> tuple:
             bar = st.empty()
             try:
                 with st.spinner("Reading the weeks…"):
-                    x = known(src.weekly(weeks_to_read(since, day), bar), since, src.side)
+                    x = known(src.weekly(weeks_to_read(since - timedelta(days=7), day), bar), since, src.side)
             except Exception:                                       # noqa: BLE001 - the usual weeks stand
                 x = {"weeks": []}
             bar.empty()
             if x["weeks"]:
                 v, a = x, x["weeks"][-1]["days"][0]
-                late = a - timedelta(days=a.weekday()) > since
+                late = x["weeks"][-1]["from"] > since
                 c2.caption((f"{src.name} has no reading before {a:%d %b %Y}." if late else
                             f"From the week holding {since:%a %d %b %Y}.") + f" Clear the box to go back to the {usual}.")
             else:
@@ -267,7 +267,7 @@ def _weeks(src, v: dict, close: tuple) -> None:
     tag = f"{src.tag}_{src.day:%Y%m%d}"
     state, prefix = f"bweek_{tag}", f"bw_{tag}" + (f"_{len(weeks)}" if since else "")
     names = [week_span(k, {"rows": [{"day": d} for d in k["days"]]}, k["end"].year != weeks[0]["end"].year)
-             + (" · expiry" if k["expiry"] else "") for k in weeks]
+             + (" · monthly expiry" if k["expiry"] else "") for k in weeks]
     pick = ip._resolve(ids, state, prefix)
 
     def draw(slow, live) -> None:

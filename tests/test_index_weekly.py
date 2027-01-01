@@ -5,6 +5,7 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.analytics import index_weekly as iw
 from src.dashboard.views import index_weekly_table as tab
@@ -12,10 +13,10 @@ from src.dashboard.views import index_weekly_table as tab
 
 def _data(weeks=120, seed=3):
     rng = np.random.default_rng(seed)
-    d = pd.bdate_range("2024-01-01", periods=5 * weeks)
+    d = pd.bdate_range("2023-12-29", periods=5 * weeks - 2)   # expiry weeks: Friday to Thursday until 28 Aug 2025, then a short one
     close = pd.Series(20000 * np.exp(np.cumsum(rng.normal(0, .008, len(d)))), index=d)
     fut = pd.DataFrame({"trade_date": d, "oi": 65e5 * np.exp(np.cumsum(rng.normal(0, .02, len(d)))),
-                        "lf": 20 - np.arange(len(d)) % 21, "settle": np.arange(len(d)) % 21 == 20})
+                        "lf": 20 - np.arange(len(d)) % 21, "settle": np.arange(len(d)) % 21 == 20, "gone": 0.0})
     fl = pd.DataFrame(rng.normal(0, 1e6, (len(d), 4)), index=d, columns=list(iw.LEGS))
     fl["n"] = fl.abs().sum(axis=1)
     return fut, close, fl
@@ -38,14 +39,52 @@ def test_who_is_behind_the_week():
     assert last(.0001, .1)["side"] == "flat" and np.isnan(last(.05, .1)["oi_usual"])
 
 
+def test_weeks_run_from_expiry_to_expiry():
+    D = pd.to_datetime
+    got = lambda *x: [f"{y:%Y-%m-%d}" for y in iw.week_to(D(list(x)))]                              # noqa: E731
+    assert got("2026-12-23", "2026-12-29", "2026-12-30", "2027-01-05") == ["2026-12-29"] * 2 + ["2027-01-05"] * 2
+    assert got("2024-01-05", "2024-01-11", "2024-01-12") == ["2024-01-11"] * 2 + ["2024-01-18"]       # Thursday expiries
+    assert got("2025-08-28", "2025-08-29", "2025-09-02", "2025-09-03") == ["2025-08-28"] + ["2025-09-02"] * 2 + ["2025-09-09"]
+    assert iw.bounds(date(2025, 9, 1)) == {"from": date(2025, 8, 29), "to": date(2025, 9, 2)}
+    assert iw.bounds(date(2026, 11, 23)) == {"from": date(2026, 11, 18), "to": date(2026, 11, 24)}     # expiry pulled to Monday
+    assert iw.pw._week_open(pd.Timestamp("2026-12-24"), date(2026, 12, 29))
+    assert not iw.pw._week_open(pd.Timestamp("2026-11-23"), date(2026, 11, 24))                       # Tuesday was a holiday
+
+
+def test_every_nifty_expiry_ends_its_week():
+    from src.data.repository import query_dataframe
+    try:
+        e = query_dataframe("SELECT DISTINCT expiry_date e FROM fno_bhavcopy WHERE symbol = 'NIFTY' AND instrument = 'OPTIDX' "
+                            "AND trade_date = expiry_date AND trade_date BETWEEN '2022-01-01' AND '2026-12-31'")
+        s = query_dataframe("SELECT DISTINCT trade_date d FROM fno_bhavcopy WHERE symbol = 'NIFTY' AND instrument = 'FUTIDX' "
+                            "AND trade_date BETWEEN '2022-01-01' AND '2026-12-31'")
+    except Exception:                                                  # noqa: BLE001
+        pytest.skip("no database")
+    if not len(e):
+        pytest.skip("no F&O on record")
+    d = pd.DatetimeIndex(sorted(pd.to_datetime(s["d"])))
+    ends = set(pd.Series(d, index=d).groupby(iw.week_to(d)).last())
+    # 21 Oct 2025, Diwali: only the evening hour came after the expiry of the 20th
+    assert set(pd.to_datetime(e["e"])) - ends == {pd.Timestamp("2025-10-20")}
+
+
+def test_a_settled_contract_leaves_at_its_own_close():
+    d = pd.to_datetime(["2026-12-28", "2026-12-29", "2026-12-30"])
+    p = pd.DataFrame([(x, "NIFTY", "all", o) for x, o in zip(d, (100., 130., 95.))] + [(d[1], "NIFTY", "settled", 40.)],
+                     columns=["trade_date", "symbol", "slot", "oi"])
+    f = iw.all_months(p, "NIFTY")
+    assert list(f["oi"]) == [100, 90, 95] and list(f["gone"]) == [0, 40, 0]
+    assert len(iw.all_months(p, "NIFTY", date(2026, 12, 29))) == 2
+
+
 def test_the_roll_itself_is_not_news():
-    """Every settlement takes 30% of open interest away: only what differs from that is read."""
+    """Every settlement takes 30% of open interest away, and it comes back after: only what differs from that is read."""
     fut, close, fl = _data()
     n = np.arange(len(fut))
-    fut["oi"] = 65e5 * np.where(n % 21 == 20, 1.0, .7)
+    fut["oi"] = 65e5 * np.where(n % 21 == 20, .7, 1.0)
     w = iw.weekly(fut, close, fl, 65).iloc[40:]
     roll = w[w["oi_usual"].notna()]
-    assert len(roll) > 10 and np.allclose(roll["oi_usual"], roll["oi_chg"]) and (roll["who"] == "").all()
+    assert len(roll) > 15 and roll["expiry"].any() and not roll["expiry"].all() and np.allclose(roll["oi_usual"], roll["oi_chg"]) and (roll["who"] == "").all()
 
 
 def test_option_reason_is_measured_against_the_usual_week():
@@ -117,7 +156,7 @@ def test_words():
     days = {k["end"]: {"rows": [{"day": date(2026, 12, x)} for x in (21, 22, 23, 24)]}}
     r = tab.week_rows([k, k | {"fut": "no data", "who": "", "opt": "quiet", "why": None, "share": None, "ret": None}], days, "Nifty 50")
     assert r[0]["Futures: what happened"] == "▼ SHORT · new shorts" and r[0]["Options: what happened"] == "▼ BEARISH · calls sold"
-    assert r[0]["Week"] == "21 Dec - 24 Dec | 4 Sessions so far" and r[0]["Options net"] == "-63%" and r[0]["Usual in expiry"] == ""
+    assert r[0]["Week"] == "21 Dec - 24 Dec | 4 Sessions so far" and r[0]["Options net"] == "-63%" and r[0]["Usual change"] == ""
     assert r[1]["Futures: what happened"] == "—" and r[1]["Options: what happened"] == "· too little traded"
     assert tab.tally({"weeks": 10, "side": 7, "who": {"shorts closing": 5, "new longs": 1}}, "up") == \
         "7 of 10 weeks up: shorts closing 5, new longs 1, unclear 1"
@@ -132,16 +171,13 @@ def _read(fut, close, fl, n=18):
     """weeks (as get_index_weekly makes them) and their days, without a database"""
     w, d = iw.weekly(fut, close, fl, 65), iw.daily(fut, close, fl, 65)
     wk = [{"end": w.index[i].date(), "open": False, "fut": w["side"].iloc[i], "ret": iw.pw._v(w["ret"].iloc[i]), "gap": False}
-          for i in range(len(w) - 1, len(w) - 1 - n, -1)]
+          | iw.bounds(w.index[i]) for i in range(len(w) - 1, len(w) - 1 - n, -1)]
     return w, wk, iw.day_rows(d, w, wk)
 
 
 def _with_own(fut, drop=0.0):
-    """`d_oi` = opened minus closed; the session after a settlement also loses the settled month."""
-    fut = fut.copy()
-    after = fut["settle"].shift(fill_value=False)
-    fut["d_oi"] = fut["oi"].diff() + np.where(after, drop, 0.0)
-    return fut
+    """`gone` = the contracts that settled at that session's close (`all_months`)."""
+    return fut.assign(gone=np.where(fut["settle"], drop, 0.0))
 
 
 def test_the_days_add_up_to_their_week():
@@ -149,9 +185,11 @@ def test_the_days_add_up_to_their_week():
     w, wk, days = _read(_with_own(fut), close, fl)
     for k in wk:
         x, r = days[k["end"]]["rows"], w.loc[pd.Timestamp(k["end"])]
-        assert len(x) == 5 and np.isclose(sum(d["oi_chg"] for d in x), r["oi_chg"]) and x[-1]["oi"] == r["oi"]
+        short = k["end"] == date(2025, 9, 2)                      # Thursday expiries became Tuesday ones
+        assert len(x) == (3 if short else 5) and np.isclose(sum(d["oi_chg"] for d in x), r["oi_chg"]) and x[-1]["oi"] == r["oi"]
         assert np.isclose(100 * (np.prod([1 + d["ret"] / 100 for d in x]) - 1), r["ret"])
-        assert [d["day"].weekday() for d in x] == [0, 1, 2, 3, 4] and not days[k["end"]]["closed"]
+        want = [4, 0, 1] if short else [2, 3, 4, 0, 1] if k["end"] > date(2025, 9, 2) else [4, 0, 1, 2, 3]
+        assert [d["day"].weekday() for d in x] == want and not days[k["end"]]["closed"]
 
 
 def test_nobody_is_named_on_settlement_or_the_day_after():
@@ -159,7 +197,7 @@ def test_nobody_is_named_on_settlement_or_the_day_after():
     _, _, days = _read(_with_own(fut, 65e4), close, fl, 60)
     rows = [d for x in days.values() for d in x["rows"]]
     assert any(d["settle"] for d in rows) and all(d["who"] == "" for d in rows if d["settle"] or d["after"])
-    assert all(np.isclose(d["left"], 1e4) for d in rows if d["after"]) and all(d["left"] is None for d in rows if not d["after"])
+    assert all(np.isclose(d["left"], 1e4) for d in rows if d["settle"]) and not any(d["left"] for d in rows if not d["settle"])
     assert any(d["who"] for d in rows)
     d = next(x for x in rows if x["settle"])
     t = tab.day_table({"rows": [d]}, tab.week_rows([d | {"end": d["day"], "expiry": True, "oi_usual": None, "gap": False, "open": False}],
@@ -170,10 +208,11 @@ def test_nobody_is_named_on_settlement_or_the_day_after():
 def test_a_holiday_and_a_missing_file_are_told_apart():
     fut, close, fl = _data()
     fut = _with_own(fut)
-    fri = close.index[-1]
-    wed, thu = fri - pd.Timedelta(days=2), fri - pd.Timedelta(days=1)
-    close = close.drop(wed)                                                        # no trading on Wednesday
-    fut, fl = fut[~fut["trade_date"].isin([wed, thu])], fl.drop([wed, thu])        # Thursday traded, its file is missing
+    d = close.index[iw.week_to(close.index) == iw.week_to(close.index[[-6]])[0]]     # a whole week
+    fut, close, fl = fut[fut["trade_date"] <= d[-1]], close[:d[-1]], fl[:d[-1]]
+    wed, thu = d[2], d[3]
+    close = close.drop(wed)                                                        # no trading on the third day
+    fut, fl = fut[~fut["trade_date"].isin([wed, thu])], fl.drop([wed, thu])        # the fourth traded, its file is missing
     _, wk, days = _read(fut, close, fl, 2)
     x = days[wk[0]["end"]]
     assert x["closed"] == [wed.date()] and [d["file"] for d in x["rows"]] == [True, True, False, True]
@@ -195,7 +234,6 @@ def test_day_text():
 def test_reasons_match_the_one_row_rule():
     import numpy as np
     import pandas as pd
-    from src.analytics import index_weekly as iw
     g = np.random.default_rng(3)
     x = pd.DataFrame(g.normal(size=(300, 4)), columns=list(iw.LEGS))
     x["n"] = np.where(np.arange(300) % 17 == 0, 0.0, 8.0)
@@ -208,10 +246,10 @@ def test_reasons_match_the_one_row_rule():
 def test_weeks_since_a_date_start_at_its_week_and_drop_weeks_without_a_side():
     from datetime import date
     from src.dashboard.views.index_weekly_table import known_weeks
-    ends = [date(2026, 12, 24), date(2026, 12, 18), date(2026, 12, 11), date(2026, 12, 4)]
-    w = [{"end": e, "fut": s} for e, s in zip(ends, ["down", "no data", "up", "no data"])]
+    ends = [date(2026, 12, 29), date(2026, 12, 22), date(2026, 12, 15), date(2026, 12, 8)]
+    w = [iw.bounds(e) | {"end": e, "fut": s} for e, s in zip(ends, ["down", "no data", "up", "no data"])]
     assert [k["end"] for k in known_weeks(w, date(2026, 12, 16))] == ends[:1]             # nothing older is known here
-    assert [k["end"] for k in known_weeks(w, date(2026, 12, 13))] == ends[:3]             # a Sunday belongs to its week
+    assert [k["end"] for k in known_weeks(w, date(2026, 12, 15))] == ends[:3]             # a Tuesday belongs to the week it ends
     assert [k["end"] for k in known_weeks(w, date(2022, 7, 4))] == ends[:3]
     assert known_weeks([], date(2026, 12, 1)) == []
 
@@ -226,9 +264,9 @@ def test_open_interest_by_month_follows_the_contract_through_a_settlement():
     got = iw.by_month(m, d[0], d[2], 141., 190.)
     assert [(x["month"], x["oi"], x["chg"]) for x in got] == [("near", 125, 45), ("next", 14, 4), ("far", 2, 2), ("settled", 0, -100)]
     assert sum(x["chg"] for x in got) == 141 - 190                         # adds up to the table's own change
-    day = iw.by_month(m, d[0], d[1], 192., 190.)                           # expiry day: the month that ended is not "near"
-    assert [(x["month"], x["last"], x["chg"]) for x in day] == [("settled", True, -40), ("near", False, 40), ("next", False, 2)]
-    assert iw.by_month(m, d[0], d[2], 151., 190.)[-1] | {} == {"month": "other", "expiry": None, "oi": 10., "last": False, "chg": 10.}
+    day = iw.by_month(m, d[0], d[1], 132., 190.)                           # expiry day: the month that ended is gone at its close
+    assert [(x["month"], x["oi"], x["chg"]) for x in day] == [("near", 120, 40), ("next", 12, 2), ("settled", 0, -100)]
+    assert iw.by_month(m, d[0], d[2], 151., 190.)[-1] | {} == {"month": "other", "expiry": None, "oi": 10., "chg": 10.}
     assert [x["chg"] for x in iw.by_month(m, None, d[0], 190., None)] == [None] * 3 and iw.by_month(m, d[0], pd.Timestamp("2026-11-24"), 1., 1.) == []
 
     card = tab.month_card({"months": got, "oi": 141., "oi_chg": -49.}, d[2].date(), "Change in the week")
@@ -242,8 +280,8 @@ def test_options_card_adds_up_to_options_net():
     near = fl * .75
     fe = pd.concat({pd.Timestamp("2027-01-05"): near, pd.Timestamp("2027-01-25"): fl - near}, names=["e", "d"]).swaplevel().sort_index()
     w, d = iw.weekly(fut, close, fl, 65), iw.daily(_with_own(fut), close, fl, 65)
-    wk, dy = iw.by_expiry(fe, "W"), iw.by_expiry(fe)
-    for x, exp in ((w.iloc[-1], wk[w.index[-1].to_period("W")]), (d.iloc[-1], dy[d.index[-1]])):
+    wk, dy = iw.by_expiry(fe, weeks=True), iw.by_expiry(fe)
+    for x, exp in ((w.iloc[-1], wk[iw.week_to(w.index[-1:])[0]]), (d.iloc[-1], dy[d.index[-1]])):
         t = iw.trades(x if "u_cb" in x else pd.concat([x, w.iloc[-1][["u_" + k for k in iw.LEGS]]]), exp, 65, {date(2027, 1, 25)})
         net = sum(iw.LEGS[y["leg"]][1] * y["q"] for y in t["legs"])
         assert np.isclose(net / t["n"], x["share"]) and np.isclose(sum(e["net"] for e in t["exp"]), net)

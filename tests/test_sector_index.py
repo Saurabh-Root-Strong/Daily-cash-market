@@ -216,3 +216,18 @@ def test_sector_rows_run_long_to_short_futures_first_then_options():
     assert got[:2] == [8, 5]                                   # same words: higher pressure first
     rows.at[8, "Next futures | options"] = _fo_tags(L, S)
     assert _sector_order(rows, [.5] * 9)[:2] == [5, 8]         # then the next month's pair
+
+
+def test_lines_part_the_near_futures_sides(monkeypatch):
+    from src.dashboard.views import index_performance as ip
+    drawn = []
+    monkeypatch.setattr(ip, "_draw", lambda *a, **k: None)
+    monkeypatch.setattr(ip.st, "html", lambda x, **k: drawn.append(x.count("height:2px")))
+    L, F, S = "▲ LONG", "■ FLAT", "▼ SHORT"
+
+    def rows(*near):
+        return pd.DataFrame({"Near futures | options": [ip._fo_tags(x, L) for x in near]})
+    ip._sector_draw(rows(L, L, F, S, S, "settles today", "—"))
+    assert drawn == [3]                                        # the rows without a side are one group
+    ip._sector_draw(rows(S, S))                                # one side only (a piece under an open sector)
+    assert drawn == [3]

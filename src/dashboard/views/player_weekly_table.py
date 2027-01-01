@@ -5,17 +5,19 @@ built, or being taken apart? Rules and measured worth: src/analytics/player_week
 from __future__ import annotations
 
 import importlib
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 import streamlit as st
 
-from src.analytics import player_legs, player_weekly
+from src.analytics import player_legs, player_traded, player_weekly
+from src.analytics.expiry_week import week_to
 
-# the running server re-reads src/dashboard only: pull these two in again whenever this view reloads, or an
-# edit there stays invisible until a restart (27 Dec 2026). Both are plain functions and constants, no state.
+# the running server re-reads src/dashboard only: pull these in again whenever this view reloads, or an
+# edit there stays invisible until a restart (27 Dec 2026). All are plain functions and constants, no state.
+importlib.reload(player_traded)                 # before player_weekly, which imports from it
 player_legs, player_weekly = importlib.reload(player_legs), importlib.reload(player_weekly)
-main_reason, moved = player_legs.main_reason, player_legs.moved
+moved = player_legs.moved
 SHOW_WEEKS, CHANCE, ODDS_PLAYERS = player_weekly.SHOW_WEEKS, player_weekly.CHANCE, player_weekly.ODDS_PLAYERS
 TURN, WEAK, WINDOW = player_weekly.TURN, player_weekly.WEAK, player_weekly.WINDOW
 
@@ -57,25 +59,37 @@ T_HELP = {
     "Weeks since peak": "Weeks since the position was at its most extreme.",
 }
 W_HELP = {
-    "Week": "First to last trading day of the week, and how many trading days it had. Holidays are left out. "
+    "Week": "**A week runs from one Nifty expiry to the next: Wednesday to Tuesday.** Up to 28 Aug 2025 Nifty expired on "
+            "Thursdays, so those weeks run Friday to Thursday.\n\n"
+            "Shown: first and last trading day, and how many there were. Holidays are left out. 'so far' = the week is "
+            "not over: after 2 sessions its label matches the finished week's only about half the time, after 4 "
+            "about two times in three (options: more often). "
             "Weeks of an earlier year carry their year. Tick a "
             "week to open its days right under it.",
     "Futures: what they did": "Net change against the usual weekly change of the past year; small = FLAT. New longs / "
-                              "new shorts = opening, longs / shorts closing = exiting. In a monthly-expiry week "
+                              "new shorts = opening, longs / shorts closing = exiting. In a week that ends with the monthly expiry "
                               "contracts that expired cannot be told from closing, so only the side is given.\n\n"
-                              "**EXPIRY, NO SIDE** = the change came only from contracts expiring; on the trading days "
+                              "**EXPIRY, NO SIDE** = the change came only from monthly contracts expiring; on the trading days "
                               "they went the other way. Tick the week to see it.",
     "Longs": "Change in long contracts over the week.",
     "Shorts": "Change in short contracts over the week. Minus = shorts were cut.",
-    "Net change": "Longs added minus shorts added. Plus = buying, minus = selling. ≈ = NSE changed the lot size "
-                  "that week, so it is approximate.",
+    "Net change": "Longs added minus shorts added = Traded + Expired. Plus = buying, minus = selling. ≈ = NSE changed "
+                  "the lot size that week, so it is approximate.",
+    "Traded": "Index futures they really bought minus sold that week, from NSE's file of contracts traded.\n\n"
+              "**In a monthly expiry week, do not read it as their view:** part of it only replaces contracts that "
+              "expired. That is why the label does not follow it.",
+    "Expired": "The part of the net change nobody traded: contracts that left by themselves at a monthly expiry. "
+               "Plus = more shorts than longs expired, minus = more longs than shorts.\n\n"
+               "**Example:** Net change +19,453 = Traded -29,714 + Expired +49,167. It looks like buying, but they sold; "
+               "the plus is old shorts expiring.\n\n"
+               "'lot size' = NSE changed the lot size. 'NSE files differ' = no expiry, the two files just disagree.",
     "Net position": "Longs minus shorts at the end of the week.",
     "Options": "BULLISH or BEARISH on index options, then the biggest reason for it that week.\n\n"
                "- BULLISH: more calls bought, more puts sold, fewer calls sold, fewer puts bought\n"
                "- BEARISH: more calls sold, more puts bought, fewer calls bought, fewer puts sold\n\n"
-               "More / fewer = as a share of the whole market's open contracts, so weekly expiry does not fake it.\n\n"
-               "It compares the average of the last 5 sessions with the week before, which removes expiry jumps but "
-               "makes it slow: about half of what it shows can belong to the week before.",
+               "Contracts really added or cut on the week's trading days, against their usual week. "
+               "More / fewer in the reason = than in their average week of the past year (a week not over yet: the biggest part so far). The evenings on "
+               "which options expired are left out: positions vanish there without anyone trading.",
     "Nifty": "Nifty's move over the same week. It moves WITH FII positions, not after them.",
 }
 
@@ -118,15 +132,26 @@ D_HELP = {
     "Longs": "Change in long contracts that day.",
     "Shorts": "Change in short contracts that day. Minus = shorts were cut.",
     "Net change": "Longs added minus shorts added. The days add up to the whole week. ≈ = NSE changed the lot size.",
+    "Traded": "Index futures they really bought minus sold that day. On an expiry day part of it may only replace "
+              "contracts that expired.",
+    "Expired": "Contracts that left by themselves at an expiry, without a trade. Plus = more shorts than longs expired. "
+               "Traded + Expired = Net change.",
     "Net position": "Longs minus shorts at the end of the day.",
     "Options": "Contracts really added or cut on index options that day, against their usual day; then the biggest "
                "reason.\n\n"
                "**EXPIRY DAY** = the day's expiring options left the book (it shrinks by a third or more), which "
                "moves the numbers without anyone trading, so no side is given.\n\n"
-               "The whole-week row compares 5-session averages of their market share, so it can differ from the "
-               "single days.",
+               "The whole-week row adds up the days, expiry days left out, and compares the sum with their usual week.",
     "Nifty": "Nifty's move that day.",
 }
+
+
+def _left(r: dict) -> str:
+    """The Expired cell: a plain number only when an index expiry explains it."""
+    x = r.get("expired")
+    if x is None or not r["left"]:
+        return "—"
+    return f"{x:+,.0f}" + {"lot": " · lot size", "files": " · NSE files differ"}.get(r["left"], "")
 
 
 def day_table(d: dict, week: dict, small_opt: bool) -> list[dict]:
@@ -145,7 +170,8 @@ def day_table(d: dict, week: dict, small_opt: bool) -> list[dict]:
             row |= {"Day": row["Day"] + (f" · {r['span']} sessions' change" if r["span"] > 1 else ""),
                     "Futures: what they did": fut + (f" · {r['how']}" if r["how"] else ""),
                     "Longs": n(r["long_chg"], r["lot"]), "Shorts": n(r["short_chg"], r["lot"]),
-                    "Net change": n(r["net_chg"], r["lot"]), "Net position": n(r["net"]),
+                    "Net change": n(r["net_chg"], r["lot"]), "Traded": n(r.get("traded"), r["lot"]),
+                    "Expired": _left(r), "Net position": n(r["net"]),
                     "Options": "· too small" if small_opt else opt + (f" · {r['why']}" if r["why"] else "")}
         out.append(row)
     total = {c: week[c] for c in D_HELP if c != "Day"}
@@ -164,7 +190,9 @@ def day_text(name: str, d: dict, k: dict) -> list[str]:
         head = f"Biggest {verb} day: {top['day']:%a %d %b}" if top["fut"] != "expiry" else \
             f"Biggest change: {top['day']:%a %d %b}, the monthly expiry"
         out.append(f"**{head}**, {top['net_chg']:+,.0f} of the week's {net:+,.0f}"
-                   + (". " if top["fut"] != "expiry" else "; part of that is contracts that simply expired. ")
+                   + (". " if top["fut"] != "expiry" else "; part of that is contracts that simply expired. "
+                      if top.get("expired") is None else
+                      f": {top['traded']:+,.0f} traded and {top['expired']:+,.0f} contracts that simply expired. ")
                    + f"{name} was a net {'buyer' if net > 0 else 'seller'} on {same} of {len(real)} "
                    + ("days" if len(real) == len(days) else "other days")
                    + (", and other days took part of it back." if abs(top["net_chg"]) > abs(net) else "."))
@@ -214,27 +242,21 @@ def week_span(k: dict, d: dict, year: bool = False) -> str:
             + (" · data gap before" if k["gap"] else ""))
 
 
-def week_rows(weeks: list[dict], days: dict, small_opt: bool, legs: dict | None = None) -> list[dict]:
+def week_rows(weeks: list[dict], days: dict, small_opt: bool) -> list[dict]:
     def n(x, lot=""):
         return "—" if x is None else f"{'≈ ' if lot else ''}{x:+,.0f}"
-    opt_legs = (legs or {}).get("opt")
 
-    def why(k):
-        side = k["opt"]
-        if opt_legs is None or side not in ("up", "down"):
-            return ""
-        r = main_reason(moved(opt_legs, "opt", k.get("prev"), k["end"]), side)
-        return f" · {r}" if r else ""
     out = []
     for k in weeks:
         fut = {"up": "▲ BUYING", "down": "▼ SELLING", "flat": "■ FLAT", "expiry": "· EXPIRY, NO SIDE"}.get(k["fut"], "—")
-        fut += f" · {k['how']}" if k["how"] else " · expiry week" if k["expiry"] and fut[0] in "▲▼■" else ""
+        fut += f" · {k['how']}" if k["how"] else " · monthly expiry" if k["expiry"] and fut[0] in "▲▼■" else ""
         out.append({
             "Week": week_span(k, days[k["end"]], k["end"].year != weeks[0]["end"].year),
             "Futures: what they did": fut, "Longs": n(k["long_chg"], k["lot"]), "Shorts": n(k["short_chg"], k["lot"]),
-            "Net change": n(k["net_chg"], k["lot"]), "Net position": n(k["net"]),
+            "Net change": n(k["net_chg"], k["lot"]), "Traded": n(k.get("traded"), k["lot"]), "Expired": _left(k),
+            "Net position": n(k["net"]),
             "Options": "· too small" if small_opt else
-                       {"up": "▲ BULLISH", "down": "▼ BEARISH", "flat": "■ FLAT"}.get(k["opt"], "—") + why(k),
+                       {"up": "▲ BULLISH", "down": "▼ BEARISH", "flat": "■ FLAT"}.get(k["opt"], "—") + (f" · {k['why']}" if k["why"] else ""),
             "Nifty": "—" if k["nifty"] is None else _move(k["nifty"])})
     return out
 
@@ -252,6 +274,15 @@ def _nature(parts: list[dict], side: str) -> str | None:
     return MOSTLY[push[0]["what"]] if push and push[0]["size"] >= 2 / 3 * sum(x["size"] for x in push) else None
 
 
+def _near_cut(back: float) -> str:
+    """Said when the stage hangs on a hair: ending the week a day later is enough to change the word."""
+    cut = next((x for x in (WEAK, TURN) if abs(back - x) <= 0.03), None)
+    if cut is None:
+        return ""
+    a, b = ("STILL BUILDING", "WEAKENING") if cut == WEAK else ("WEAKENING", "TURNING")
+    return f" That is close to the {cut:.0%} line between {a} and {b}: one ordinary day can change the word."
+
+
 def weekly_text(name: str, w: dict, legs: dict | None = None) -> list[str]:
     """The futures trend in plain words, with how often such a stage went all the way."""
     t = w["fut"]
@@ -267,9 +298,9 @@ def weekly_text(name: str, w: dict, legs: dict | None = None) -> list[str]:
     out = f"**{name} {did} a net {size} contracts from {t['start']:%d %b} to {t['peak']:%d %b}."
     if t["stage"] == "building":
         tail = "." if t["back"] < 0.005 else f": only {t['back']:.0%} {undo} so far."
-        return [out + f"**{kind} That build is still standing{tail}"]
+        return [out + f"**{kind} That build is still standing{tail}{_near_cut(t['back'])}"]
     back = _nature(undone, "down" if t["side"] == "up" else "up")
-    out += f"**{kind} **Since then {t['back']:.0%} has been {undo}**" + (f": {back}." if back else ".")
+    out += f"**{kind} **Since then {t['back']:.0%} has been {undo}**" + (f": {back}." if back else ".") + _near_cut(t["back"])
     k = t.get("odds") if name in ODDS_PLAYERS else None
     if k:
         out += (f" When {name} reached this stage before ({k[0]} finished cases since 2018), the whole move was undone "
@@ -318,13 +349,14 @@ _WEEK = "bp_open_week"          # ((player, session), week end) of the open week
 def _weeks(name: str, w: dict, small: bool, legs: dict, day: date) -> None:
     """The weeks; a ticked one opens its days right under its own row, like the sector and index tables."""
     from src.dashboard.views import sector_stance_board as board
-    rows = week_rows(w["weeks"], w["days"], small, legs)
+    rows = week_rows(w["weeks"], w["days"], small)
     ids = [f"{k['end']:%Y%m%d}" for k in w["weeks"]]
     # player and session are in both: an open week must never carry over to another player's or date's numbers
     ctx, prefix = (name, day), f"bp_week_{name}"
     cur = board._resolve(ids, day, _WEEK, prefix, ctx)
     chips = ("Futures: what they did", "Options")
-    wide = {"Futures: what they did": 205, "Options": 225, "Week": 240, "Day": 240}
+    wide = {"Futures: what they did": 205, "Options": 225, "Week": 240, "Day": 210,
+            "Longs": 80, "Shorts": 80, "Net change": 95, "Traded": 85, "Net position": 100, "Nifty": 70}    # no sideways scroll
     for i, x in zip(ids, rows):
         x["Week"] = ("▾ " if i == cur else "▸ ") + x["Week"]
     keys = [k for k, _ in board._keys(prefix, day, cur)]
@@ -356,19 +388,16 @@ FIRST_WEEK = date(2018, 7, 2)     # NSE's files start in January 2018; the label
 _SINCE = "bp_week_since"          # the picked date; one box for all players, so changing player keeps the range
 
 
-def _monday(d: date) -> date:
-    return d - timedelta(days=d.weekday())
-
-
 def weeks_to_read(since: date, day: date) -> int:
-    """Enough weeks to reach `since`, in whole years: moving the date inside a year needs no new read."""
-    n = (_monday(day) - _monday(since)).days // 7 + 1
+    """Enough expiry weeks to reach `since`, in whole years: moving the date inside a year needs no new read."""
+    a, b = week_to([pd.Timestamp(since), pd.Timestamp(day)])
+    n = -(-(b - a).days // 7) + 1                               # rounded up: the week of 2 Sep 2025 was a short one
     return -(-n // 52) * 52
 
 
 def weeks_since(weeks: list[dict], since: date) -> list[dict]:
     """The week holding `since` and every later one."""
-    return [k for k in weeks if k["end"] >= _monday(since)]
+    return [k for k in weeks if k["to"] >= since]
 
 
 def _pick_since(name: str, w: dict, day: date) -> dict:

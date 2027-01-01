@@ -1426,6 +1426,17 @@ def _sector_order(rows: pd.DataFrame, pressure: list) -> list:
     return sorted(range(len(rows)), key=key)
 
 
+def _sector_draw(rows: pd.DataFrame, *a, **k) -> None:
+    """The table with a thin light blue line where the near futures side changes (LONG, FLAT, SHORT, no read)."""
+    from src.dashboard.views import sector_stance_board as board        # it imports this module
+    side = [_SIDE.get(x[0][1:], 3) for x in rows["Near futures | options"]]
+    with st.container(gap=None):                 # no gap: the lines are placed from the table's bottom edge
+        _draw(rows, *a, **k)
+        lines = board._side_lines(side, len(rows))
+        if lines:
+            st.html(lines, unsafe_allow_javascript=True)
+
+
 def _sector_board(day: date, latest: date, back: bool = False) -> None:
     st.markdown("#### F&O sectors — each sector index read through its F&O stocks")
     t, metas = cached_sector_overview(day, latest)
@@ -1484,7 +1495,7 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
     if st.session_state.get(_SEC_OPEN) is None:   # the options read takes seconds the first time: futures at once
         with ph.container():
             out = cells(None)
-            _draw(out.iloc[_sector_order(out, press)], _SEC_HELP, None)
+            _sector_draw(out.iloc[_sector_order(out, press)], _SEC_HELP, None)
     with st.spinner(f"Reading {len(allm)} stocks' options…"):
         pos = _positions(day, latest, allm, es) if es else {"_day": day}
     rows = cells(pos)
@@ -1500,7 +1511,8 @@ def _sector_board(day: date, latest: date, back: bool = False) -> None:
         for c in [c for c in rows if c in (ND, DLV) or c.endswith("futures | options")]:
             rows.at[i, c] = _ticked(rows.at[i, c])
     with ph.container():
-        _split(rows, codes, pick, prefix, _SEC_HELP, lambda c: _sector_open(c, day, latest, back))
+        _split(rows, codes, pick, prefix, _SEC_HELP, lambda c: _sector_open(c, day, latest, back),
+               draw=_sector_draw)
     notes = []
     off = [f"{si.name(c)} ({m['error']})" for c, m in metas.items() if m.get("error")]
     if off:

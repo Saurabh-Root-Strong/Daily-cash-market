@@ -151,23 +151,29 @@ def detail_rows(r: dict) -> list[dict]:
          "Options stance": OPT.get(o["stance"], "—"), OPT_HP: _held(o), "Net futures change": chg(TREND_N)}]
 
 
+def _agree(who: str, book: str, words: dict, short: str, normal: str) -> str | None:
+    """One book, last 5 sessions against the normal view. Each book on its own: until 31 Dec 2026 both were merged, and
+    futures FLAT / SELLING with options BEARISH twice read "both reads point the same way"."""
+    name = {"fut": "Futures", "opt": "Options"}[book]
+    if "too small" in (short, normal):
+        return None
+    if not {short, normal} <= {"up", "down", "flat"}:
+        return f"**{name}:** not enough complete history on this date to compare the two reads."
+    s, n = (words[x].split(" ", 1)[-1] for x in (short, normal))
+    if short == normal:
+        return f"**{name}: no side in either read.**" if short == "flat" else f"**{name}: both reads say {n}.**"
+    if normal == "flat":
+        return f"**{name}:** {s} over the last 5 sessions, but not enough to give the normal view a side."
+    if short == "flat":
+        return f"**{name}:** {n} in the normal view, but nothing clear in the last 5 sessions."
+    return f"**{name}: the last 5 sessions go against the normal view:** {s} now, {n} over the longer time, so {who} is undoing part of it."
+
+
 def detail_text(r: dict) -> list[str]:
     """Plain words under the detail: do the two reads agree, and what Nifty did after this one before."""
-    side = {"bullish": 1, "less bearish": 1, "bearish": -1, "less bullish": -1}
-    s, n = r["short_view"], r["view"]
-    who = r["name"]
-    out = []
-    if "no data" in (s, n):
-        out.append("Not enough complete history on this date to compare the two reads.")
-    elif s in side and n in side:
-        out.append("**Both reads point the same way.**" if side[s] == side[n] else
-                   f"**The last 5 sessions go against the normal view:** {who} is undoing part of it.")
-    elif s == "mixed" or n == "mixed":
-        out.append("**No single side:** futures and options point opposite ways in at least one of the two reads.")
-    else:
-        quiet = "last 5 sessions show" if s == "no change" else "normal view shows"
-        out.append(f"**Only one read has a side:** the {quiet} no clear change." if s != n else
-                   "**Neither read has a side.**")
+    out = [_agree(r["name"], b, words, r[b]["short"]["stance"], r[b]["stance"])
+           for b, words in (("fut", FUT), ("opt", OPT))]
+    out, who = [x for x in out if x], r["name"]
     k = r.get("nifty")
     if k and r["fut"]["short"]["stance"] in FUT:
         did = {"up": "buying", "down": "selling", "flat": "flat"}[r["fut"]["short"]["stance"]]

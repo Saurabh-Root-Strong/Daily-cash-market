@@ -1112,7 +1112,8 @@ def cached_player_stance(as_of: date) -> dict:
 @st.cache_data(ttl=_TTL, show_spinner=False)
 def cached_player_weekly(as_of: date, weeks: int) -> dict:
     """Each player's position week by week and day by day, and whether its main trend is building or being undone.
-    Expiry days and contracts that only expired get no side."""
+    Weeks run from one Nifty expiry to the next; options = contracts traded outside expiry evenings, the reason = against their usual week. Expiry days and contracts that only expired get no side.
+    Each net change is split into traded and expired (player_traded.py)."""
     from src.analytics.player_weekly import get_player_weekly
     return get_player_weekly(as_of, weeks)
 

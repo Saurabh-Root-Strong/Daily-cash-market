@@ -3,7 +3,7 @@ Do the bucket week rows (bucket_weekly.py) say anything about the next 1, 2 or 4
 July 2022 - 24 Dec 2026, each bucket against its own average. t: one number per week (buckets share the market),
 corrected for overlapping weeks. Members before 31 Mar 2026 are a later list, which can only flatter the numbers.
 
-Result, 27 Dec 2026: 24 tests, best |t| 1.6, signs differ between halves. The side is the same a week later 75% of the time.
+Result, 31 Dec 2026, weeks from expiry to expiry: 24 tests, best |t| 1.2, signs differ between halves. The side is the same a week later 75% of the time.
 """
 import logging
 import sys

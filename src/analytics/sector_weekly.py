@@ -128,7 +128,8 @@ def weeks(panel: pd.DataFrame, day: date, n: int = SHOW_WEEKS, settle: Optional[
     ret = {d: float(r.get(pd.Timestamp(d), np.nan)) for w in wk for d in w}
     rows = []
     for i, w in enumerate(wk):
-        k = {"end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1])), "gap": False,
+        mon = w[0] - timedelta(days=w[0].weekday())             # this page's weeks: Monday to Sunday
+        k = {"from": mon, "to": mon + timedelta(days=6), "end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1])), "gap": False,
              "expiry": any(d in (settle or ()) for d in w), "ret": total([ret[d] for d in w])}
-        rows.append(k | iw.no_session(w[0] - timedelta(days=w[0].weekday()), set(w), k["open"], w[-1]))
+        rows.append(k | iw.no_session(k["from"], k["to"], set(w), k["open"], w[-1]))
     return rows, ret

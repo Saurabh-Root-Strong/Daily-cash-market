@@ -19,7 +19,7 @@ MOVE = box.MOVE
 FLAGS = "What changed today"
 FIRST_DAY = date(2018, 8, 1)               # the page's own back date starts here: before it no label exists
 _FIRST = {
-    "Week": "First to last trading day, and how many trading days. 'expiry' = the monthly stock contracts settled in that "
+    "Week": "First to last trading day, and how many trading days (calendar weeks). 'monthly expiry' = the monthly stock contracts settled in that "
             "week. 'so far' = the week is not over.\n\n**Every column but Price move is the reading at the close of the "
             "week's LAST trading day**, exactly as this page showed it that evening. Tick a week to see each day.\n\n"
             "Which stocks belong to the row is today's list on every date; their weights are each day's own.\n\n"

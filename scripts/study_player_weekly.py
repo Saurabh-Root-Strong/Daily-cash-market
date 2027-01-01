@@ -38,7 +38,7 @@ def shuffled(v: np.ndarray, n: int = 150) -> dict:
     return out
 
 
-def main(as_of=date(2026, 12, 24)):
+def main(as_of=date(2026, 12, 31)):
     wide, px, exp = _load(as_of)
     fr = build(wide, exp)
     o, c = px["open_val"].to_numpy(), px["close_val"].to_numpy()

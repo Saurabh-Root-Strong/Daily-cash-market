@@ -206,14 +206,22 @@ def test_detail_second_row_equals_the_main_table(board):
 
 
 @pytest.mark.parametrize("s,n,want", [
-    ("bearish", "bearish", "same way"), ("less bullish", "bearish", "same way"), ("bullish", "bearish", "against"),
-    ("mixed", "bearish", "No single side"), ("no change", "bearish", "last 5 sessions show"),
-    ("bearish", "no change", "normal view shows"), ("no change", "no change", "Neither"),
-    ("no data", "no data", "Not enough")])
+    ("down", "down", "both reads say SELLING"), ("up", "down", "go against"), ("flat", "down", "nothing clear in the last 5"),
+    ("up", "flat", "not enough to give"), ("flat", "flat", "no side in either"), ("no data", "up", "not enough complete history")])
 def test_detail_text(s, n, want):
     from src.dashboard.views.player_stance_table import detail_text
-    r = {"name": "FII", "short_view": s, "view": n, "nifty": None}
-    assert want in detail_text(r)[0]
+    r = {"name": "FII", "nifty": None, "fut": {"short": {"stance": s}, "stance": n},
+         "opt": {"short": {"stance": "too small"}, "stance": "too small"}}
+    (line,) = detail_text(r)
+    assert want in line
+
+
+def test_futures_and_options_are_compared_on_their_own():
+    """31 Dec 2026: futures FLAT then SELLING, options BEARISH twice, read "both reads point the same way"."""
+    from src.dashboard.views.player_stance_table import detail_text
+    a, b = detail_text({"name": "FII", "nifty": None, "fut": {"short": {"stance": "flat"}, "stance": "down"},
+                        "opt": {"short": {"stance": "down"}, "stance": "down"}})
+    assert "SELLING in the normal view, but nothing clear" in a and b == "**Options: both reads say BEARISH.**"
 
 
 def test_page_order_table_then_fii_futures_then_fii_options(monkeypatch):

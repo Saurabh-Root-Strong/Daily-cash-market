@@ -4,7 +4,8 @@ one week day by day.
 
 Every row is what the page's own bucket row said after that session's close: same basket (the one in force that
 day), same rule, same pressure model, one builder (index_stance.series_row). A week's row is its LAST session's
-reading, so a back date set to that day shows the same row. The week's price move is the only sum.
+reading, so a back date set to that day shows the same row. Weeks run from expiry to expiry (index_weekly.week_to),
+as in the index's own table. The week's price move is the only sum.
 Options and delivery are read per day by queries.py (options_stance.positions_days, delivery_stance).
 Only data up to a row's own day is in that row (tests/test_bucket_weekly.py).
 """
@@ -43,7 +44,7 @@ def sessions(panel: pd.DataFrame, day: date, weeks: int = SHOW_WEEKS) -> list:
     d = panel.loc[(panel["symbol"] == "NIFTY") & (panel["slot"] == "all") & (panel["trade_date"] <= pd.Timestamp(day))
                   & (panel["trade_date"] > pd.Timestamp(day) - timedelta(days=7 * weeks + 7)), "trade_date"]
     d = pd.DatetimeIndex(sorted(d.unique()))
-    got = [[x.date() for x in g] for _, g in pd.Series(d, index=d).groupby(d.to_period("W"))]
+    got = [[x.date() for x in g] for _, g in pd.Series(d, index=d).groupby(iw.week_to(d))]
     return got[::-1][:weeks]
 
 
@@ -109,8 +110,8 @@ def get_bucket_weekly(day: date, sym: str, bucket: str, split: str, panel: pd.Da
     ret, settle = moves(panel, cash, alld, sym, bucket, split)
     rows = []
     for i, w in enumerate(wk):
-        k = {"end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1])), "gap": False,
+        s = iw.bounds(w[-1])
+        k = s | {"end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1]), s["to"]), "gap": False,
              "expiry": any(d in settle for d in w), "ret": total([ret.get(d) for d in w])}
-        mon = w[0] - timedelta(days=w[0].weekday())
-        rows.append(k | iw.no_session(mon, set(w), k["open"], w[-1]))
+        rows.append(k | iw.no_session(s["from"], s["to"], set(w), k["open"], w[-1]))
     return {"weeks": rows, "ret": ret, "read": readings(panel, cash, [k["end"] for k in rows], sym, bucket, split)}

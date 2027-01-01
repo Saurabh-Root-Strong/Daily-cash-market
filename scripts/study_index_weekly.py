@@ -31,13 +31,12 @@ AHEAD = (1, 2, 4, 8)
 
 def frames(end: date) -> dict:
     p = fs.get_panel(end)
-    p = p[(p["slot"] == "all") & p["symbol"].isin(SYMS) & (p["trade_date"] <= pd.Timestamp(end))].copy()
     out = {}
     for s in SYMS:
         c = query_dataframe("SELECT trade_date, MAX(close_val) c FROM index_data WHERE index_name = ? AND trade_date >= "
                             "'2022-01-01' AND trade_date <= ? GROUP BY 1 ORDER BY 1", [ob.INDEX_NAME[s], end])
         close = pd.Series(c["c"].to_numpy(float), index=pd.to_datetime(c["trade_date"]))
-        out[s] = iw.weekly(p[p["symbol"] == s], close, iw.option_flows(s, date(2022, 1, 3), end), 1.0)
+        out[s] = iw.weekly(iw.all_months(p, s, end), close, iw.option_flows(s, date(2022, 1, 3), end), 1.0)
     return out
 
 
@@ -79,7 +78,7 @@ def report(name: str, ev: pd.DataFrame, W: dict) -> list[float]:
         for s, g in ev.groupby("sym"):
             f = 100 * (W[s]["close"].shift(-h) / W[s]["close"] - 1)
             x = f.reindex(g["week"])
-            got.append(pd.DataFrame({"p": g["week"].dt.to_period("W").to_numpy(),
+            got.append(pd.DataFrame({"p": iw.week_to(g["week"]).to_numpy(),
                                      "x": (x - f.mean()).to_numpy() * g["side"].to_numpy()}))
         x = pd.concat(got).dropna().groupby("p")["x"].mean()
         t = x.mean() / (x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 5 else np.nan
@@ -97,8 +96,7 @@ def days(end: date) -> None:
         c = query_dataframe("SELECT trade_date, MAX(close_val) c FROM index_data WHERE index_name = ? AND trade_date >= "
                             "'2022-01-01' AND trade_date <= ? GROUP BY 1 ORDER BY 1", [ob.INDEX_NAME[s], end])
         close = pd.Series(c["c"].to_numpy(float), index=pd.to_datetime(c["trade_date"]))
-        f = p[(p["slot"] == "all") & (p["symbol"] == s) & (p["trade_date"] <= pd.Timestamp(end))]
-        d = iw.daily(f, close, iw.option_flows(s, date(2022, 1, 3), end), 1.0)
+        d = iw.daily(iw.all_months(p, s, end), close, iw.option_flows(s, date(2022, 1, 3), end), 1.0)
         for h in (1, 2, 5):
             x = 100 * (close.shift(-h) / close - 1).reindex(d.index)
             d[f"f{h}"] = x - x.mean()

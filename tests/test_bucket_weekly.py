@@ -53,16 +53,19 @@ def test_weeks_and_moves(data):
     p, c = data
     v = bw.get_bucket_weekly(date(2026, 12, 24), "NIFTY", "Top 10", "size", p, c)
     w = {k["end"]: k for k in v["weeks"]}
-    assert len(w) == bw.SHOW_WEEKS == 12 and not v["weeks"][0]["open"]                 # Friday 25 Dec was a holiday
-    assert v["weeks"][0]["closed"] == [date(2026, 12, 25)] and w[date(2026, 11, 8)]["days"][-1] == date(2026, 11, 8)
-    assert w[date(2026, 11, 27)]["expiry"] and not w[date(2026, 12, 18)]["expiry"]
+    assert len(w) == bw.SHOW_WEEKS == 12 and v["weeks"][0]["open"]
+    assert v["weeks"][0]["days"] == [date(2026, 12, 23), date(2026, 12, 24)] and v["weeks"][0]["closed"] == [date(2026, 12, 25)]
+    assert v["weeks"][0]["to_come"] == [date(2026, 12, 28), date(2026, 12, 29)]
+    assert date(2026, 11, 8) in w[date(2026, 11, 9)]["days"]                                  # a Sunday session
+    assert w[date(2026, 11, 23)]["expiry"] and not w[date(2026, 12, 22)]["expiry"]              # Tuesday 24 Nov was a holiday
     mem = xs.basket(date(2026, 12, 24))["buckets"]["Top 10"]
     s = xs.bucket_series(p[p["symbol"].isin(mem)], mem, "near").set_index("trade_date")["ret1"]
     for k in v["weeks"]:
         x = s[(s.index >= pd.Timestamp(k["days"][0])) & (s.index <= pd.Timestamp(k["end"]))]
         assert np.isclose(k["ret"], (1 + x).prod() - 1)
     mid = bw.get_bucket_weekly(date(2026, 12, 16), "NIFTY", "Top 10", "size", p, c, 1)["weeks"][0]
-    assert mid["open"] and mid["to_come"] == [date(2026, 12, 17), date(2026, 12, 18)]
+    assert mid["open"] and mid["days"] == [date(2026, 12, 16)]
+    assert mid["to_come"] == [date(2026, 12, d) for d in (17, 18, 21, 22)]
 
 
 def test_total_and_a_bucket_that_did_not_exist():
@@ -116,8 +119,8 @@ def test_two_boxes_one_bucket_at_a_time(monkeypatch):
 
 
 def test_known_starts_at_the_week_of_the_date_and_drops_unread_weeks():
-    ends = [date(2022, 7, 15), date(2022, 7, 8), date(2022, 7, 1)]
-    v = {"weeks": [{"end": d} for d in ends], "read": {ends[0]: {"near": {"stance": "flat"}}, ends[1]: {"near": {"stance": "long"}},
+    ends = [date(2022, 7, 14), date(2022, 7, 7), date(2022, 6, 30)]
+    v = {"weeks": [bw.iw.bounds(d) | {"end": d} for d in ends], "read": {ends[0]: {"near": {"stance": "flat"}}, ends[1]: {"near": {"stance": "long"}},
                                                        ends[2]: {"near": {"stance": "no data"}}}}
     assert [k["end"] for k in bt.known(v, date(2022, 7, 6))["weeks"]] == ends[:2]                  # a Wednesday: its week
     assert [k["end"] for k in bt.known(v, date(2022, 6, 1))["weeks"]] == ends[:2] and len(v["weeks"]) == 3

@@ -7,7 +7,9 @@ Big positions are opened and closed over weeks, so one session says little. For 
     options  = bullish minus bearish side, % of all open index-option contracts, 5-session sums
                (raw option contracts are mostly weekly settlement: see player_stance.py)
 
-read at the last session of each calendar week. The "main trend" runs from a start to a peak. It begins as the
+read at the last session of each week. A week runs from one Nifty expiry to the next (expiry_week.py: Wednesday to
+Tuesday, Friday to Thursday up to 28 Aug 2025; Monday to Sunday until 31 Dec 2026), so a week holds one weekly expiry,
+at its end, and every week end is read just after the settled contracts have left. The "main trend" runs from a start to a peak. It begins as the
 largest swing of the last WINDOW weeks and then HOLDS (`anchored_frame`):
 
     new extreme        the peak moves up to it
@@ -35,8 +37,10 @@ import numpy as np
 import pandas as pd
 
 from src.analytics.big_players import OPT_LOT_STEPS, PLAYER_ORDER, _flow_state, _load, _lot_adjust, lot_change
-from src.analytics.player_legs import LEGS, main_reason, moved
+from src.analytics.expiry_week import bounds, no_session, week_to
+from src.analytics.player_legs import LEGS
 from src.analytics.player_stance import DEAD, OPT_EXPIRY_DROP, Z_MIN, Z_WIN, build, fut_settled
+from src.analytics.player_traded import load_traded, split
 
 WINDOW = 13                 # weeks: one quarter
 SHOW_WEEKS = 12             # rows in the weekly table by default (user, 27 Dec 2026)
@@ -44,10 +48,10 @@ WEAK, TURN = 0.15, 0.50
 SIZE_WIN, SIZE_MIN = 104, 26
 QUIET = 0.5                 # of the usual swing size
 WK_WIN, WK_MIN = 52, 26     # a week's change is judged against the past year of weekly changes
-# scripts/study_player_weekly.py, 27 Dec 2026. How often a stage goes on to undo the whole move is counted live, on
+# scripts/study_player_weekly.py, 31 Dec 2026, on expiry weeks. How often a stage goes on to undo the whole move is counted live, on
 # weeks up to the day read (`odds`); CHANCE is the same count on the players' own weekly changes in shuffled order.
-# WEAKENING is above it in all six books (42-50 against 31-33, p 0.01-0.08; the players mirror each other, so not six
-# separate proofs). TURNING is not clearly above it (56-69 against 58-62).
+# WEAKENING is above it for futures (46-52 against 32-33, p 0.00-0.04; the players mirror each other, so not three
+# separate proofs), not clearly for options (38-40 against 32-33). TURNING is not above it (52-69 against 59-63).
 CHANCE = {"weakening": 33, "turning": 61}
 ODDS_PLAYERS, ODDS_MIN = ("FII", "Pro", "Client"), 20
 HOW = {"LB": ("up", "new longs"), "SC": ("up", "shorts closing"),
@@ -55,9 +59,9 @@ HOW = {"LB": ("up", "new longs"), "SC": ("up", "shorts closing"),
 
 
 def week_ends(idx: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """Last session of each Monday-Sunday week (a holiday week simply has fewer sessions)."""
+    """Last session of each expiry week (a holiday week simply has fewer sessions)."""
     s = pd.Series(idx, index=idx)
-    return pd.DatetimeIndex(s.groupby(idx.to_period("W")).last().to_numpy())
+    return pd.DatetimeIndex(s.groupby(week_to(idx)).last().to_numpy())
 
 
 def trend_frame(v: pd.Series) -> pd.DataFrame:
@@ -152,16 +156,18 @@ def _levels(wide: dict, fr: dict, p: str) -> dict:
     return {"fut": net, "opt": fr[p, "opt"]["share"]}
 
 
-def _week_open(last: pd.Timestamp) -> bool:
-    """True when a session is still to come in last's week. Held sessions decide where they are known: the
+def _week_open(last: pd.Timestamp, to: date | None = None) -> bool:
+    """True when a session is still to come in last's week, which ends on `to` (none = its Sunday). Held sessions decide where they are known: the
     holiday file misses 22 holidays of 2021-24. The calendar is public beforehand, so this is not look-ahead."""
     from src.analytics.options_board import _holidays, _session_days
     d = last.date()
+    to = to or d + timedelta(days=6 - d.weekday())
     later = [x for x in _session_days() if x > d]
     if later:
-        return min(later) <= d + timedelta(days=6 - d.weekday())
+        return min(later) <= to
     off = _holidays()
-    return any((d + timedelta(days=k)) not in off for k in range(1, 5 - d.weekday()))
+    ahead = [d + timedelta(days=k) for k in range(1, (to - d).days + 1)]
+    return any(x.weekday() < 5 and x not in off for x in ahead)
 
 
 def _side(chg: pd.Series, win: int = WK_WIN, least: int = WK_MIN) -> pd.Series:
@@ -170,11 +176,38 @@ def _side(chg: pd.Series, win: int = WK_WIN, least: int = WK_MIN) -> pd.Series:
     return pd.Series(np.select([z.isna(), z > DEAD, z < -DEAD], ["no data", "up", "down"], "flat"), index=chg.index)
 
 
-def weekly_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: str, n: int = SHOW_WEEKS) -> list[dict]:
+def option_trades(wide: dict, ok: pd.Series) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
+    """(sessions x (player, leg): contracts in the lot size of the last day, size: the market's usual open book,
+    settled: expiring options left the book that evening, which moves every count without a trade)."""
+    legs = pd.concat({q: pd.DataFrame({c: _lot_adjust(wide[q][c], OPT_LOT_STEPS).where(ok) for c in LEGS["opt"]})
+                      for q in PLAYER_ORDER}, axis=1)
+    longs = ["opt_idx_call_long", "opt_idx_put_long"]
+    size = sum(legs[q][longs].sum(axis=1, min_count=2) for q in PLAYER_ORDER).rolling(21, min_periods=5).mean()
+    book = sum(wide[q][longs].sum(axis=1, min_count=2) for q in PLAYER_ORDER)
+    return legs, size, 100 * book.pct_change(fill_method=None) <= OPT_EXPIRY_DROP
+
+
+def _pushed(parts: pd.Series, side: str) -> str | None:
+    """The biggest reason for the side, from each option leg's change."""
+    s = {"up": 1, "down": -1}.get(side, 0)
+    got = [(abs(v), up if v > 0 else down) for k, v in parts.items()
+           for sign, up, down in [LEGS["opt"][k]] if sign * s * v > 0]
+    return max(got)[1] if got else None
+
+
+def weekly_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: str, n: int = SHOW_WEEKS,
+                files: dict | None = None) -> list[dict]:
     """The last n weeks, newest first. A week is read at its last session with a complete futures file.
+    `files` = load_traded's answer: splits each net change into traded and expired (player_traded.py).
 
     fut = "expiry" (no side): the week's side came only from contracts expiring; on its trading days the player went
-    the other way (45% of Pro's expiry weeks with a side since 2018, 26% of FII's)."""
+    the other way (46% of Pro's monthly-expiry weeks with a side since 2018, 29% of FII's).
+
+    opt = contracts really added or cut on the week's trading days (bullish minus bearish legs, as in day_rows), the
+    evenings on which options settled left out, against the player's usual week. Until 31 Dec 2026 it was the change of
+    the 5-session share: the one evening after a monthly expiry pulls FII's share down, so its monthly-expiry weeks
+    read BEARISH 49 / BULLISH 27 and the weeks after 33 / 47. In contracts: 41 / 40 and 43 / 40. The share also carried
+    over part of the week before."""
     w, ok = wide[p], fr[p, "fut"]["ok"]
     ends = week_ends(ok.index[ok])
     if len(ends) < 2:
@@ -184,10 +217,16 @@ def weekly_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p
     settled = fut_settled(wide, ok, exp)
     daily = (_lot_adjust(w["fut_idx_long"]) - _lot_adjust(w["fut_idx_short"])).where(ok).dropna().diff()
     traded = daily.mask(settled.reindex(daily.index), 0.0).cumsum().reindex(ends).diff()
-    opt = fr[p, "opt"]["share"].reindex(ends)
-    fut_side, opt_side = _side(net.diff()), _side(opt.diff())
+    legs, size, off = option_trades(wide, fr[p, "opt"]["ok"])
+    moves = legs[p].ffill().diff().div(size.ffill(), axis=0).mask(off, 0.0)
+    moves = moves.groupby(week_to(moves.index)).sum(min_count=1).reindex(week_to(ends)).set_axis(ends)
+    flow = sum(sign * moves[c] for c, (sign, _, _) in LEGS["opt"].items())
+    fut_side, opt_side = _side(net.diff()), _side(flow)
+    # why: each leg against its own usual week. Positions open all week long and selling leads, so the plain biggest leg
+    # was "more calls sold" / "more puts sold" in nearly every week
+    odd = moves - moves.rolling(WK_WIN, min_periods=WK_MIN).mean()
     nifty = 100 * px["close_val"].reindex(ends).pct_change(fill_method=None)
-    count = pd.Series(1, index=fr[p, "fut"].index).groupby(fr[p, "fut"].index.to_period("W")).sum()
+    count = pd.Series(1, index=ok.index).groupby(week_to(ok.index)).sum().reindex(week_to(ends))   # a week with no file has no row
     out = []
     for i in range(len(ends) - 1, max(len(ends) - 1 - n, 0), -1):
         a, b = ends[i - 1], ends[i]
@@ -198,19 +237,24 @@ def weekly_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p
         if not expiry and side in ("up", "down"):
             s, word = HOW.get(_flow_state(L.iloc[i] - L.iloc[i - 1], S.iloc[i] - S.iloc[i - 1]), (None, None))
             how = word if s == side else None
-        out.append({"open": i == len(ends) - 1 and _week_open(b), "prev": a.date(), "end": b.date(), "sessions": int(count.iloc[i]), "expiry": expiry,
+        span = bounds(b)
+        is_open = i == len(ends) - 1 and _week_open(b, span["to"])
+        why = None if is_open else _pushed(odd.iloc[i], opt_side.iloc[i])       # two sessions are "fewer" than any full week
+        out.append({**span, "open": is_open, "prev": a.date(), "end": b.date(), "sessions": int(count.iloc[i]), "expiry": expiry,
                     "gap": (b - a).days > 11, "lot": lot_change(a, b),
                     "long_chg": _v(L.iloc[i] - L.iloc[i - 1]), "short_chg": _v(S.iloc[i] - S.iloc[i - 1]),
                     "net_chg": _v(net.iloc[i] - net.iloc[i - 1]), "net": _v(net.iloc[i]),
-                    "fut": side, "how": how, "opt": opt_side.iloc[i], "nifty": _v(nifty.iloc[i])})
+                    "fut": side, "how": how, "opt": opt_side.iloc[i], "why": why or _pushed(moves.iloc[i], opt_side.iloc[i]), "nifty": _v(nifty.iloc[i])}
+                   | split(files, p, a, b, _v(net.iloc[i] - net.iloc[i - 1])))
     return out
 
 
-def day_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: str, weeks: list[dict]) -> dict:
+def day_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: str, weeks: list[dict],
+             files: dict | None = None) -> dict:
     """{week end: the week's sessions, oldest first}. The futures changes of a week add up to its weekly row.
 
     Options are the contracts really added or cut that day (bullish minus bearish legs), against the player's usual
-    day. Not the change of its share, as in the weekly row: after each weekly expiry the whole market's book refills,
+    day. Not the change of its share: after each weekly expiry the whole market's book refills,
     which shrinks a big bearish share by arithmetic. FII read BULLISH on 67% of days and BEARISH on 15% (2025-26);
     in contracts it is 41 / 39. 23 Dec 2026: +2,361 contracts, nothing, read BULLISH. On an expiry day (once a week)
     the settled contracts leave the book, so no side is given (`opt` = expiry)."""
@@ -221,21 +265,16 @@ def day_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: s
     dl, ds, dn = L.diff(), S.diff(), net.diff()
     monthly = fut_settled(wide, ok, exp).reindex(good)
     fut = _side(dn.mask(monthly), Z_WIN, Z_MIN)                 # an expiry day must not stretch the usual size
-    o_ok = fr[p, "opt"]["ok"]
-    legs = pd.DataFrame({c: _lot_adjust(wide[p][c], OPT_LOT_STEPS).where(o_ok) for c in LEGS["opt"]})
-    size = sum(_lot_adjust(wide[q][c], OPT_LOT_STEPS) for q in PLAYER_ORDER
-               for c in ("opt_idx_call_long", "opt_idx_put_long")).where(o_ok).rolling(21, min_periods=5).mean()
-    book = sum(wide[q][["opt_idx_call_long", "opt_idx_put_long"]].sum(axis=1, min_count=2) for q in PLAYER_ORDER)
-    settled = 100 * book.pct_change(fill_method=None) <= OPT_EXPIRY_DROP
+    legs, size, settled = option_trades(wide, fr[p, "opt"]["ok"])
+    legs = legs[p]
     d_opt = sum(sign * legs[c] for c, (sign, _, _) in LEGS["opt"].items()).diff()
     opt = _side((d_opt / size).mask(settled), Z_WIN, Z_MIN)
     nifty = 100 * px["close_val"].pct_change(fill_method=None)
     pos = {d: i for i, d in enumerate(px.index)}
     out = {}
     for k in weeks:
-        mon = k["end"] - timedelta(days=k["end"].weekday())
         rows = []
-        for d in px.index[(px.index >= pd.Timestamp(mon)) & (px.index <= pd.Timestamp(mon + timedelta(days=6)))]:
+        for d in px.index[(px.index >= pd.Timestamp(k["from"])) & (px.index <= pd.Timestamp(k["to"]))]:
             r = {"day": d.date(), "nifty": _v(nifty[d]), "file": bool(d in good)}
             if r["file"]:
                 i = good.get_loc(d)
@@ -247,18 +286,13 @@ def day_rows(wide: dict, fr: dict, px: pd.DataFrame, exp: pd.DatetimeIndex, p: s
                     s, word = HOW.get(_flow_state(dl[d], ds[d]), (None, None))
                     how = word if s == side else None
                 o = "expiry" if settled.get(d, False) else opt.get(d, "no data")
-                why = main_reason(moved(legs, "opt", legs.index[legs.index.get_loc(d) - 1], d), o) if o in ("up", "down") else None
+                why = _pushed(legs.loc[d] - legs.iloc[legs.index.get_loc(d) - 1], o)
                 r |= {"long_chg": _v(dl[d]), "short_chg": _v(ds[d]), "net_chg": _v(dn[d]), "net": _v(net[d]),
                       "fut": side, "how": how, "opt": o, "why": why, "lot": lot_change(a, d) if a is not None else "",
                       "span": pos[d] - pos[a] if a is not None else 1}     # 2+ = the day before had no usable file
+                r |= split(files, p, a, d, r["net_chg"])
             rows.append(r)
-        held = {r["day"] for r in rows}
-        shut = [mon + timedelta(days=j) for j in range(5) if mon + timedelta(days=j) not in held]
-        last = px.index[-1].date()
-        from src.analytics.options_board import _holidays
-        off = _holidays()
-        out[k["end"]] = {"rows": rows, "closed": [x for x in shut if not k["open"] or x <= last or x in off],
-                         "to_come": [x for x in shut if k["open"] and x > last and x not in off]}
+        out[k["end"]] = {"rows": rows} | no_session(k["from"], k["to"], {r["day"] for r in rows}, k["open"], px.index[-1].date())
     return out
 
 
@@ -299,12 +333,22 @@ def get_player_weekly(as_of: date, weeks: int = SHOW_WEEKS) -> dict:
     fr = build(wide, exp)
     if not len(fr["FII", "fut"]):
         return {"error": "No participant rows on a Nifty session."}
+    ok = fr["FII", "fut"]["ok"]
+    settled = fut_settled(wide, ok, exp)
+    # a big fall of the book is an expiry only on the day itself or the session after it: 31 Mar 2021, four sessions
+    # after one, was NSE's year-end file and not contracts expiring
+    on = pd.Series(settled.index.isin(exp), index=settled.index)
+    settled &= on | on.shift(fill_value=False)
+    try:
+        files = load_traded(as_of, px.index, ok.index[-1], settled.index[settled].union(exp))
+    except Exception:                                       # noqa: BLE001
+        files = None                                        # the two columns read "—"; the rest does not need them
     out = {}
     for p in PLAYER_ORDER:
         lv = _levels(wide, fr, p)
         now = {b: trend_now(lv[b]) for b in lv}
         if "start" in now["fut"]:
             now["fut"]["lot"] = lot_change(pd.Timestamp(now["fut"]["start"]), fr[p, "fut"].index[-1])
-        rows = weekly_rows(wide, fr, px, exp, p, weeks)
-        out[p] = now | {"weeks": rows, "days": day_rows(wide, fr, px, exp, p, rows)}
+        rows = weekly_rows(wide, fr, px, exp, p, weeks, files)
+        out[p] = now | {"weeks": rows, "days": day_rows(wide, fr, px, exp, p, rows, files)}
     return out

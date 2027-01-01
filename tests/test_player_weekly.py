@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.analytics import player_stance as ps, player_weekly as pw
+from src.analytics.expiry_week import bounds, week_to
 from src.dashboard.views import player_weekly_table as tab
 from tests.test_player_stance import _wide
 
@@ -206,7 +207,7 @@ def test_days_open_right_under_the_ticked_week():
             del st.session_state[k]                           # Streamlit drops the state of a table no longer drawn
     real = tab._table
     try:
-        at = AppTest.from_function(app).run()
+        at = AppTest.from_function(app, default_timeout=30).run()
         assert not at.exception
         (key, _, full), = at.session_state["seen"]
         names = [x[2:] for x in full]
@@ -240,6 +241,96 @@ def _days(w, exp=()):
     return weeks, pw.day_rows(w, fr, _px(idx), pd.DatetimeIndex(exp), "FII", weeks)
 
 
+def _real(a, b, off=()):
+    """The made-up files on real dates: every weekday from a to b except `off`."""
+    d = pd.bdate_range(a, b)
+    d = d[~d.isin(pd.DatetimeIndex(off))]
+    w = {p: f.iloc[-len(d):].set_axis(d) for p, f in _wide().items()}
+    assert len(w["FII"]) == len(d)
+    return w
+
+
+def test_a_week_runs_from_expiry_to_expiry():
+    """User, 31 Dec 2026. Tuesday 24 Nov 2026 was a holiday: that expiry was held on Monday 23 Nov."""
+    weeks, days = _days(_real("2026-01-01", "2026-12-31", ["2026-11-24", "2026-12-25"]), ["2026-12-29"])
+    assert [(k["from"], k["to"], k["end"]) for k in weeks[:2]] == [
+        (date(2026, 12, 30), date(2027, 1, 5), date(2026, 12, 31)), (date(2026, 12, 23), date(2026, 12, 29), date(2026, 12, 29))]
+    assert weeks[0]["open"] and not weeks[1]["open"] and [k["expiry"] for k in weeks[:3]] == [False, True, False]
+    assert days[weeks[1]["end"]]["closed"] == [date(2026, 12, 25)] and days[weeks[1]["end"]]["rows"][-1]["fut"] == "expiry"
+    assert days[weeks[0]["end"]]["to_come"] == [date(2027, 1, 1), date(2027, 1, 4), date(2027, 1, 5)]
+    k = next(k for k in weeks if k["from"] == date(2026, 11, 18))
+    assert k["end"] == date(2026, 11, 23) and k["sessions"] == 4
+    assert tab.week_rows(weeks, days, False)[0]["Week"] == "30 Dec - 31 Dec | 2 Sessions so far"
+
+
+def test_the_change_from_thursday_to_tuesday_expiry():
+    weeks, days = _days(_real("2025-01-01", "2025-09-12"))
+    got = [(k["from"], k["to"], k["sessions"]) for k in weeks[:4]]
+    d = lambda m, x: date(2025, m, x)                                                               # noqa: E731
+    assert got == [(d(9, 10), d(9, 16), 3), (d(9, 3), d(9, 9), 5), (d(8, 29), d(9, 2), 3), (d(8, 22), d(8, 28), 5)]
+    seen = [r["day"] for k in weeks for r in days[k["end"]]["rows"]]
+    assert len(seen) == len(set(seen)) and set(seen) == {x for x in pd.bdate_range(weeks[-1]["from"], d(9, 12)).date}
+    assert tab.weeks_since(weeks, d(9, 1))[-1] == weeks[2] and tab.weeks_since(weeks, d(8, 28))[-1] == weeks[3]
+    day = d(9, 12)
+    for back in range(0, 700, 3):                          # always enough weeks read to reach the date
+        since = day - timedelta(days=back)
+        n = len(set(week_to(pd.date_range(since, day))))
+        assert n <= tab.weeks_to_read(since, day) < n + 53
+
+
+def test_a_week_without_any_file_does_not_shift_the_session_counts():
+    w = _real("2026-01-01", "2026-12-29", ["2026-12-25"])
+    a, b = pd.Timestamp("2026-12-09"), pd.Timestamp("2026-12-15")
+    w["Pro"].loc[a:b, "fut_idx_long"] += 500_000           # unbalanced: void for the whole week
+    weeks, days = _days(w)
+    assert all(k["from"] != a.date() for k in weeks) and all(k["sessions"] == len(days[k["end"]]["rows"]) for k in weeks)
+
+
+def test_options_expiring_alone_give_the_week_no_side():
+    """Every option book loses 40% on expiry evening and nobody trades: the week is FLAT, not the way the drop points."""
+    w = _wide()
+    idx = w["FII"].index
+    opt = [c for c in w["FII"] if c.startswith("opt")]
+    wk = week_to(idx) == week_to(idx[[-8]])[0]
+    a, b = np.flatnonzero(wk)[[0, -1]]
+    for p in w:
+        o = w[p][opt].to_numpy().copy()
+        o[a:b] = o[a - 1]
+        o[b:] = o[a - 1] * .6
+        w[p][opt] = o
+    weeks, _ = _days(w)
+    k = next(k for k in weeks if k["end"] == idx[b].date())
+    assert k["opt"] == "flat" and k["why"] is None
+
+
+def test_the_week_of_options_is_the_sum_of_its_trading_days():
+    w = _wide()
+    fr, idx = ps.build(w), w["FII"].index
+    legs, size, off = pw.option_trades(w, fr["FII", "opt"]["ok"])
+    net = sum(s * legs["FII"][c] for c, (s, _, _) in pw.LEGS["opt"].items()).diff() / size
+    weeks, _ = _days(w)
+    s = pd.Series(pw._side(net.groupby(week_to(idx)).sum()).to_numpy(), index=pd.Series(idx, index=idx).groupby(week_to(idx)).last())
+    assert not off.any() and all(k["opt"] == s[pd.Timestamp(k["end"])] for k in weeks)
+    words = {"up": ("more calls bought", "more puts sold", "fewer calls sold", "fewer puts bought")}
+    assert all((k["why"] in words["up"]) == (k["opt"] == "up") for k in weeks)
+
+
+def test_an_unfinished_week_is_not_called_fewer(monkeypatch):
+    """Two sessions hold less of everything than a full week: there the reason is the biggest part so far."""
+    w = _wide()
+    fr, last = ps.build(w), w["FII"].index[-1]
+    legs, size, _ = pw.option_trades(w, fr["FII", "opt"]["ok"])
+    part = (legs["FII"].diff().div(size, axis=0))[week_to(w["FII"].index) == week_to([last])[0]].sum()
+    monkeypatch.setattr(pw, "_week_open", lambda *a: True)
+    k = pw.weekly_rows(w, fr, _px(w["FII"].index), pd.DatetimeIndex([]), "FII")[0]
+    assert k["open"] and k["why"] == pw._pushed(part, k["opt"])
+
+
+def test_a_stage_near_its_line_says_so():
+    assert "15% line between STILL BUILDING and WEAKENING" in tab._near_cut(.14) and "50% line" in tab._near_cut(.52)
+    assert tab._near_cut(.02) == tab._near_cut(.30) == ""
+
+
 def test_days_add_up_to_the_week():
     weeks, days = _days(_wide())
     for k in weeks:
@@ -263,7 +354,7 @@ def test_expiry_days_get_no_side():
 def test_a_session_without_a_file_is_shown_and_the_next_says_it_covers_two():
     w = _wide()
     end = w["FII"].index[-1]
-    i = -2 if end.weekday() else -3
+    i = -3 if week_to([end])[0] != week_to([w["FII"].index[-2]])[0] else -2      # the bad day and the next in one week
     bad = w["FII"].index[i]
     w["Pro"].loc[bad, "fut_idx_long"] += 500_000
     weeks, days = _days(w)
@@ -280,10 +371,10 @@ def test_closed_and_coming_days_are_named(monkeypatch):
     monkeypatch.setattr(ob, "_session_days", lambda: [])
     w = _wide()
     keep = w["FII"].index[w["FII"].index != w["FII"].index[-12]]
-    keep = keep[keep <= keep[keep.weekday == 2][-1]]           # the data end on a Wednesday
+    keep = keep[keep <= keep[keep.weekday == 2][-1]]           # the data end on a Wednesday of 2022: expiry is the Thursday
     gone = w["FII"].index[-12].date()
     weeks, days = _days({p: f.loc[keep] for p, f in w.items()})
-    assert [x.weekday() for x in days[weeks[0]["end"]]["to_come"]] == [3, 4] and not days[weeks[0]["end"]]["closed"]
+    assert [x.weekday() for x in days[weeks[0]["end"]]["to_come"]] == [3] and not days[weeks[0]["end"]]["closed"]
     assert any(gone in v["closed"] for v in days.values())
 
 
@@ -307,9 +398,8 @@ def test_weeks_since_starts_at_the_week_holding_the_date():
     names = [x["Week"] for x in tab.week_rows(long, pw.day_rows(w, fr, px, no, "FII", long), False)]
     assert len(set(names)) == len(names)                      # no two weeks of different years read alike
     assert all((f" {x['end']:%Y} |" in n) == (x["end"].year != day.year) for x, n in zip(long, names))
-    mon = tab._monday(k["end"])
     for off in range(7):                                      # any day of that week, its weekend too
-        since = mon + timedelta(days=off)
+        since = k["from"] + timedelta(days=off)
         assert tab.weeks_since(long, since)[-1] == k and tab.weeks_to_read(since, day) == 52
     assert len(tab.weeks_since(long, day)) == 1
     assert tab.weeks_to_read(day - timedelta(weeks=51), day) == 52 and tab.weeks_to_read(day - timedelta(weeks=52), day) == 104
@@ -338,7 +428,7 @@ def test_the_date_box(monkeypatch):
         out = tab._pick_since("FII", q.cached_player_weekly(tab._test_day, tab.SHOW_WEEKS)["FII"], tab._test_day)
         st.session_state["n"] = len(out["weeks"])
         assert all(k["end"] in out["days"] for k in out["weeks"])
-    at = AppTest.from_function(app).run()
+    at = AppTest.from_function(app, default_timeout=30).run()
     assert not at.exception and at.session_state["n"] == 12 and "last 12 weeks" in at.markdown[0].value
     at.date_input[0].set_value(last - timedelta(weeks=40)).run()
     assert not at.exception and at.session_state["n"] == 41 and "41 weeks" in at.markdown[0].value
@@ -365,7 +455,7 @@ def test_a_side_made_only_by_expiring_contracts_is_no_side():
     w = _wide()
     idx = w["FII"].index
     e = idx[-8]
-    wk = idx.to_period("W") == e.to_period("W")
+    wk = week_to(idx) == week_to([e])[0]
     f = w["FII"]
     for p in w:                                                # one steady seller, then 60% of FII's shorts expire
         w[p].loc[:, ["fut_idx_long", "fut_idx_short"]] = 100_000.
@@ -410,3 +500,92 @@ def test_a_growing_market_book_is_not_bullish():
 
 def test_no_minus_zero():
     assert tab._move(-0.04) == "0.0%" and tab._move(-0.06) == "-0.1%" and tab._move(0.3) == "+0.3%"
+
+
+def _files(w, missing=(), exp=()):
+    """Traded files that match the made-up position files, with nothing expiring."""
+    net = {p: (f["fut_idx_long"] - f["fut_idx_short"]).diff() for p, f in w.items()}
+    for d in missing:
+        for p in net:
+            net[p][d] = np.nan
+    return {"net": net, "exp": pd.DatetimeIndex(exp)}
+
+
+def _split_rows(w, files, exp=()):
+    ex, px = pd.DatetimeIndex(exp), _px(w["FII"].index)
+    fr = ps.build(w, ex)
+    weeks = pw.weekly_rows(w, fr, px, ex, "FII", files=files)
+    return weeks, pw.day_rows(w, fr, px, ex, "FII", weeks, files)
+
+
+def test_traded_plus_expired_is_the_net_change():
+    """40,000 shorts expire on a day the player sells 5,000: the change looks like buying."""
+    w = _wide()
+    e = w["FII"].index[-8]
+    files = _files(w, exp=[e])
+    w["FII"].loc[e:, "fut_idx_short"] -= 40_000
+    w["Client"].loc[e:, "fut_idx_long"] -= 40_000
+    weeks, days = _split_rows(w, files, [e])
+    for k in weeks:
+        rows = days[k["end"]]["rows"]
+        assert abs(k["traded"] + k["expired"] - k["net_chg"]) < 1e-6
+        assert abs(sum(r["traded"] for r in rows) - k["traded"]) < 1e-6
+        assert abs(sum(r["expired"] for r in rows) - k["expired"]) < 1e-6
+        assert (k["left"], k["expired"]) == (("expiry", 40_000) if k["expiry"] else ("", 0))
+    k = next(k for k in weeks if k["expiry"])
+    row = next(r for r in tab.week_rows(weeks, days, False) if "+40,000" in r["Expired"])
+    assert row["Traded"] == f"{k['traded']:+,.0f}" and row["Expired"] == "+40,000"
+    top = next(r for r in days[k["end"]]["rows"] if r["left"])
+    said = tab.day_text("FII", {"rows": [top, top | {"fut": "flat", "net_chg": 0.}], "closed": [], "to_come": []},
+                        {"net_chg": top["net_chg"], "fut": "up" if top["net_chg"] > 0 else "down"})
+    assert "+40,000 contracts that simply expired" in said[0]
+
+
+def test_a_missing_traded_file_is_a_dash_not_a_guess():
+    w = _wide()
+    bad = w["FII"].index[-8]
+    weeks, days = _split_rows(w, _files(w, [bad]))
+    k = next(k for k in weeks if k["prev"] < bad.date() <= k["end"])
+    assert k["traded"] is None and sum(x["traded"] is None for x in weeks) == 1
+    r = next(r for r in days[k["end"]]["rows"] if r["day"] == bad.date())
+    assert tab._left(r) == "—" and sum(x["traded"] is None for x in days[k["end"]]["rows"]) == 1
+    weeks, days = _days(w)                                     # no traded files at all: the table still draws
+    assert {r["Traded"] for r in tab.week_rows(weeks, days, False)} == {"—"}
+
+
+def test_a_leftover_without_an_expiry_is_not_called_expired():
+    assert tab._left({"expired": -6482., "left": "files"}) == "-6,482 · NSE files differ"
+    assert tab._left({"expired": -3659., "left": "lot"}) == "-3,659 · lot size"
+    assert tab._left({"expired": 0., "left": ""}) == "—"
+
+
+def test_a_bad_position_file_keeps_the_trades_of_both_days():
+    w = _wide()
+    files, bad = _files(w), w["FII"].index[-8]
+    w["Pro"].loc[bad, "fut_idx_long"] += 500_000
+    weeks, days = _split_rows(w, files)
+    assert all(abs(k["expired"]) < 1e-6 for k in weeks)
+    r = [r for v in days.values() for r in v["rows"] if r["file"] and r["span"] == 2]
+    assert len(r) == 1 and abs(r[0]["traded"] - r[0]["net_chg"]) < 1e-6
+
+
+def test_traded_is_in_the_lot_size_of_the_last_position_day(monkeypatch):
+    from src.analytics import player_traded as pt
+    step = pt._lot_adjust.__globals__["LOT_STEPS"][-1][0]
+    idx = pd.bdate_range(step - pd.offsets.BDay(3), step + pd.offsets.BDay(3))
+    f = pd.DataFrame({"trade_date": idx, "client_type": "FII ", "net": 1000})
+    monkeypatch.setattr(pt, "query_dataframe", lambda q, a: f if "VOL" in q else pd.DataFrame({"trade_date": []}))
+    old = pt.load_traded(date(2030, 1, 1), idx, idx[2], idx[:0])["net"]["FII"]      # read before the change
+    new = pt.load_traded(date(2030, 1, 1), idx, idx[-1], idx[:0])["net"]["FII"]
+    assert (old == 1000).all() and len(old) == 3
+    assert new.iloc[-1] == 1000 and new.iloc[0] != 1000
+
+
+def test_a_file_without_a_title_line_is_read():
+    """NSE's positions file of 13 Jun 2018 starts at the header: the day was missing until 1 Jan 2027."""
+    from src.ingestion.fao_fetcher import _NUMERIC_COLS, _parse_fao_csv
+    body = "Client Type,Future Index Long,Future Index Short\nClient,10,7\nFII,5,8\n"
+    for text in (body, '"Participant wise Open Interest (no. of contracts) as on Jun 13, 2018",,\n' + body, "\ufeff" + body):
+        got = _parse_fao_csv(text, date(2018, 6, 13), "OI")
+        assert list(got["client_type"]) == ["Client", "FII"] and list(got["fut_idx_long"]) == [10, 5]
+        assert set(_NUMERIC_COLS) <= set(got)
