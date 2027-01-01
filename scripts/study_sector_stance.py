@@ -75,6 +75,12 @@ def fwd(a, col, h, compound=True):
     return out
 
 
+def _taught(live, y):
+    """Rows whose outcome was known by 1 January of `y`, from the last PRESS_YEARS years, as the page's own fit."""
+    t = pd.Timestamp(f"{y}-01-01")
+    return (live.trade_date < t - pd.Timedelta(days=16)) & (live.trade_date > t - pd.DateOffset(years=ss.PRESS_YEARS))
+
+
 def section0(a):
     print("0. CONSTRUCTION")
     cov = query_dataframe("""SELECT EXTRACT(year FROM d.trade_date) yr,
@@ -218,7 +224,7 @@ def main():
     sets = {"full": F, "with_breadth": F + ["bback"], "head": ["lhead"]}
     scored = []
     for y in sorted(live.trade_date.dt.year.unique()):
-        tr = live[(live.trade_date < pd.Timestamp(f"{y}-01-01") - pd.Timedelta(days=16)) & live.surv.notna()]
+        tr = live[_taught(live, y) & live.surv.notna()]
         te = live[(live.trade_date.dt.year == y) & live.surv.notna()].copy()
         if len(tr) < ss.PRESS_MIN_FIT or te.empty:
             continue
@@ -250,6 +256,9 @@ def main():
             m = sc[b == w]
             if len(m):
                 print(f"    {w:<14} {m[col].mean():.2f} / {m.surv.mean():.2f} / {m.left.median():.0f} / {len(m)}")
+    for a0, b0 in ((2020, 2023), (2024, 2026)):
+        x = sc[sc.trade_date.dt.year.between(a0, b0)]
+        print(f"  {a0}-{b0}: said {x.p_full.mean():.2f} held {x.surv.mean():.2f}")
     q = pd.qcut(sc.p_full, 5, labels=False)
     d = sc.stance.map({"long": 1, "short": -1})
     tab = pd.DataFrame({"pred": sc.p_full.groupby(q).mean(), "actual": sc.surv.groupby(q).mean(),
@@ -326,8 +335,23 @@ def section5(a):
             lambda x: pd.Series(np.roll(x.values, rng.integers(60, len(x) - 60)), index=x.index))
         pl.append(daily(sh.astype(bool), 10)[0].mean())
     pl = np.array(pl)
+    nse_highs()
     print(f"  placebo (200 circular shifts within sector): mean {pl.mean()*100:+.3f}% max {pl.max()*100:+.3f}% "
           f"real {real*100:+.3f}% share >= real {np.mean(pl >= real):.3f}")
+
+
+def nse_highs(h=10):
+    """The same flag on NSE's own sector indices since 2013: no map of ours, no survivors' list."""
+    names = ["Nifty Auto", "Nifty Bank", "Nifty FMCG", "Nifty IT", "Nifty Media", "Nifty Metal", "Nifty Pharma",
+             "Nifty Realty", "Nifty Energy", "Nifty Infrastructure", "Nifty Financial Services", "Nifty PSU Bank",
+             "Nifty Private Bank", "Nifty Commodities", "Nifty Consumer Durables", "Nifty Oil & Gas"]
+    x = query_dataframe(f"""SELECT index_name, trade_date, close_val FROM index_data WHERE trade_date >= '2013-01-01'
+                            AND index_name IN ({', '.join('?' * len(names))})""", names)
+    c = x.drop_duplicates(["index_name", "trade_date"]).pivot(index="trade_date", columns="index_name", values="close_val")
+    hi = c > c.shift().rolling(252, min_periods=200).max()
+    f = c.shift(-h) / c - 1
+    d = (f.where(hi).mean(axis=1) - f.where(~hi & c.notna()).mean(axis=1)).dropna()
+    print(f"  NSE's own {c.shape[1]} sector indices, 52w high minus the others, h={h}: {d.mean()*100:+.2f}% t {nw_t(d, h+5):+.2f} days {len(d)}")
 
 
 def section6(sp):
@@ -350,7 +374,7 @@ def section6(sp):
     print(f"  readable long/short rows {len(live):,}; groups {a.sector.nunique()}")
     sc = []
     for y in range(2020, 2027):
-        tr = live[(live.trade_date < pd.Timestamp(f"{y}-01-01") - pd.Timedelta(days=16)) & (live.nm >= ss.SUB_MIN_FIT_NAMES)]
+        tr = live[_taught(live, y) & (live.nm >= ss.SUB_MIN_FIT_NAMES)]
         te = live[live.trade_date.dt.year == y].copy()
         b = ss.logit_fit(tr[F].values, tr.surv.values)
         te["p"] = 1 / (1 + np.exp(-np.column_stack([np.ones(len(te)), te[F].values]) @ b))
@@ -396,7 +420,7 @@ def _sub_models(sp):
     live = pf[pf.stance.isin(["long", "short"]) & pf[F].notna().all(axis=1) & pf.surv.notna()
               & (pf.nm >= ss.SUB_MIN_FIT_NAMES)]
     return {y: ss.logit_fit(*(lambda tr: (tr[F].values, tr.surv.values))(
-        live[live.trade_date < pd.Timestamp(f"{y}-01-01") - pd.Timedelta(days=16)])) for y in range(2020, 2027)}
+        live[_taught(live, y)])) for y in range(2020, 2027)}
 
 
 def section7(p, s, sp):

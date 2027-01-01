@@ -52,15 +52,17 @@ _HELP = {
     "Sector": "The 24 canonical sectors (the same map as Sector Rotation). Rows run LONG first (strongest "
               "pressure on top), then SHORT, then FLAT. Each sector's price is BUILT from its stocks: each "
               "stock's adjusted daily return (splits, bonuses, demergers taken out), weighted by its median "
-              "turnover over the 21 sessions before today, no stock above 20% of the sector, stocks under "
-              "₹1 Cr/day left out. Checked against NSE's own sector indices: daily correlation 0.82–0.97, same "
-              "label 71–87% of days, opposite side 0.1–4%.",
+              "turnover over the 21 sessions before today (or over its last year, if that is smaller: a burst of "
+              "trading does not make a small company lead its sector), no stock above 20% of the sector, stocks under "
+              "₹1 Cr/day left out. Checked against NSE's own sector indices: daily correlation 0.83–0.97, same "
+              "label 72–88% of days, opposite side 0.1–4%.",
     "Traded value ₹ Cr/day": "Median daily turnover of every stock in the sector over the last 21 sessions "
                              "(an expiry or block-deal spike does not set it).",
     "Master stance": "The commodity board's rule, unchanged: the sector's 21-session move, z-scored against its "
-                    "own trailing year; beyond ±0.25σ it is LONG or SHORT, inside it FLAT. DESCRIPTION, NOT "
+                    "own trailing year; beyond ±0.25σ it is LONG or SHORT, inside it FLAT. So it says better or worse than "
+                    "the sector's own USUAL month: one SHORT in nine shows while price is slightly up. DESCRIPTION, NOT "
                     f"ADVICE: following it sector by sector 2018-26 earned +{_V['excess_10'][0]:.0f}%/yr over the "
-                    f"same exposure at t +{_V['excess_10'][1]:.1f} (nothing), and swung from −24% to +34% a year. "
+                    f"same exposure at t +{_V['excess_10'][1]:.1f} (nothing), and swung from −23% to +34% a year. "
                     "The colour is the side, not a verdict.",
     "Stance held for": "Sessions the current label has stood, and the session it appeared. A LONG → FLAT → LONG "
                        "path is two runs. '>' = the run reaches the start of the record. Labels change about "
@@ -75,27 +77,32 @@ _HELP = {
         f"| holding | 65–80% | {_PB['holding'][1]*100:.0f} in 100 | about {_PB['holding'][2]} |\n"
         f"| fading | 50–65% | {_PB['fading'][1]*100:.0f} in 100 | about {_PB['fading'][2]} |\n"
         f"| near the flip | under 50% | {_PB['near the flip'][1]*100:.0f} in 100 | about {_PB['near the flip'][2]} |\n\n"
+        "**Read it as plus or minus 5**: labels last longer in trending markets and end sooner in choppy ones. On average "
+        "it said 62% and 66% held in 2020-23, but 65% and 60% held in 2024-26.\n\n"
         f"**Not a buy / sell signal**: firm labels did not move further (2018-26, unseen years, AUC "
         f"{sst.PRESS_STUDY['auc']:.2f})."),
     "Since the flip": "What the sector has done since the label appeared, signed by the side: 'working' = the "
                       "move went the stance's way. A record, not evidence about what comes next.",
-    "What changed today": "Flags against the sector's own history. ★ 52-WEEK HIGH is the one MEASURED flag: a "
+    "What changed today": "Flags against the sector's own history. ★ 52-WEEK HIGH tested best, and is still weak: a "
                           f"sector closing at a 52-week high beat the other sectors by +{_CS['hi52_10'][0]:.2f}% "
                           f"over the next 10 sessions (t +{_CS['hi52_10'][1]:.1f}, {_CS['hi52_10'][2]:,} times, "
                           f"positive {_CS['hi52_years_pos']} years, 2019 the exception; +{_CS['hi52_net']:.2f}% "
-                          "after a 0.2% round trip). The rest are description: turnover, volatility, broad "
+                          "after a 0.2% round trip), but on NSE's own sector indices since 2013 the same flag gave only "
+                          "+0.21% (t +1.3), which can be luck. Not a reason to buy. The rest are description: turnover, volatility, broad "
                           "rally / fall and delivery-share days told nothing about the next week's size or side.",
     "vs market": "The same rule on the sector's return MINUS the Nifty 500's: leading / in line / lagging, the "
                  "gap over 21 sessions in percentage points, and how long it has led or lagged. A leading sector "
                  f"kept a slight edge: leading minus lagging +{_V['lead_minus_lag_10'][0]:.2f}% over the next "
-                 f"10 sessions (t +{_V['lead_minus_lag_10'][1]:.1f}), weaker at a month, negative in 2019 and 2026, "
+                 f"10 sessions (t +{_V['lead_minus_lag_10'][1]:.1f}), weaker at a month, negative in 2019, "
                  "before costs — and the label changes every ~4 sessions. The Nifty 500 leans to large caps: a "
                  "sector of mid and small caps lags it whenever small caps lag.",
     "Breadth": "Share of the sector's traded stocks whose own 21-session move is on the stance's side (FLAT: "
                "share rising). Low breadth under a strong stance = a few stocks carry it. Description: added "
                "nothing to Pressure when tested.",
     "Driven by": "The stock that added most to the sector's 21-session move in the stance's direction "
-                 "(weight × return, session by session), in percentage points of the sector's move.",
+                 "(weight × return, session by session), in percentage points of the sector's move. 'without X' = the "
+                 "same rule with that one stock taken out, shown when the label would change, or when one stock made "
+                 "half the move or more.",
     "21-session move": "Sum of the sector's daily returns over the last 21 sessions — the stance's raw input.",
     "Signal strength": "The same move in standard deviations of the sector's own last year. ±0.25σ is the FLAT "
                        "band.",
@@ -127,7 +134,7 @@ _SUB_HELP = {
                  "A RECORD, NOT A FORECAST: a subsector leading its sector, minus one lagging it, did "
                  f"{_SS['lead_lag_10'][0]:+.2f}% over the next 10 sessions (t {_SS['lead_lag_10'][1]:+.1f}).",
     "Breadth": _HELP["Breadth"] + " Under 3 stocks it is not a share: the names are listed instead.",
-    "Driven by": _HELP["Driven by"],
+    "Driven by": _HELP["Driven by"].split(" 'without X'")[0],
     "21-session move": _HELP["21-session move"],
     "Signal strength": _HELP["Signal strength"],
     "Stocks": "Stocks that counted today (traded, ₹1 Cr/day or more); for 1-3 stocks, their names. A single-stock "
@@ -169,7 +176,7 @@ _STK_HELP = {
                 f"{_K['lead_5'][0]:+.2f}% over the next 5 sessions (t {_K['lead_5'][1]:+.1f}), {_K['lead_10'][0]:+.2f}% "
                 f"over 10, negative {_K['years_neg']} years, also in ₹50 Cr/day+ stocks -- small, under a delivery "
                 "round trip, but a stock that ran ahead has tended to give some back. No colour on purpose.",
-    "Weight in subsector": "Its share of the subsector's move today: trailing turnover weight, capped at 20%. 'not "
+    "Weight in subsector": "Its share of the subsector's move today: trailing turnover weight (21 sessions or the year, the smaller), capped at 20%. 'not "
                            "counted' = under ₹1 Cr/day or no readable return today.",
     "Today": "The stock's adjusted return this session.",
     "21-session move": "Sum of the stock's daily returns over the last 21 sessions — the stance's raw input.",
@@ -230,8 +237,8 @@ def _nd_help(level: str, own: str, direction: str) -> str:
 
 
 _HELP[ip.ND] = _nd_help(
-    "sector", "the sector's", "Tested 2018-26: LONG sectors beat SHORT ones by 0.07% over the next 2 sessions (t +1.4, "
-    "nothing). Where Master stance agrees, by 0.15% the next session (t +3.9), but two thirds of that is gone at the "
+    "sector", "the sector's", "Tested 2018-26: LONG sectors beat SHORT ones by 0.12% over the next 2 sessions (t +2.7), "
+    "under trading costs. Where Master stance agrees, by 0.15% the next session (t +4.1), but two thirds of that is gone at the "
     "next open and the rest is under trading costs.")
 _SUB_HELP[ip.ND] = _nd_help(
     "sub", "the subsector's", "Tested 2018-26 against its own sector: LONG minus SHORT +0.03% over the next 2 sessions "
@@ -372,7 +379,7 @@ def _stock_cells(r) -> dict:
     flags = [x for x in flags if x != "single stock" and not x.startswith("thin basket")]
     if not r.liquid:
         flags.append(f"illiquid (₹{r.w0:.1f} Cr/day): not counted in the subsector" if np.isfinite(r.w0)
-                     else "new: not counted in the subsector yet")
+                     else "new, or back after a long break: not counted in the subsector yet")
     if r.stance == "no data":
         flags.append(f"listed {r.listed} sessions: a stance needs {sst.Z_MIN}")
     w = r.w_sub
@@ -396,6 +403,26 @@ def _stock_cells(r) -> dict:
             "21-session move": c["21-session move"],
             "Delivery %": f"{r.deliv_today:.0%}" if np.isfinite(r.deliv_today) else "—",
             "Signal strength": c["Signal strength"]}
+
+
+def _without(r) -> str:
+    """' · without CUPID −6.0%, still ▼ SHORT' when one stock decides a LONG / SHORT label or made half its move."""
+    who = getattr(r, "alone", None)
+    if not isinstance(who, str) or r.stance not in ("long", "short"):
+        return ""
+    lab = sst.STANCE_CHIP.get(r.alone_label, "—")
+    return f" · without {who} {r.alone_mom * 100:+.1f}%, {'' if r.alone_flips else 'still '}{lab}"
+
+
+def _alone_note(t: pd.DataFrame) -> list:
+    """The LONG / SHORT sectors whose label, or most of whose move, is one stock."""
+    if "alone" not in t:
+        return []
+    x = [r for r in t.itertuples() if isinstance(r.alone, str) and r.stance in ("long", "short")]
+    turn = [f"{r.sector} ({r.alone}: {sst.STANCE_CHIP.get(r.alone_label, '—')} without it)" for r in x if r.alone_flips]
+    half = [f"{r.sector} ({r.alone} {r.alone_pts * 100:+.1f} of {r.mom * 100:+.1f} points)" for r in x if not r.alone_flips]
+    return (["the label rests on one stock: " + ", ".join(turn)] if turn else []) + (
+        ["one stock made half the move or more: " + ", ".join(half)] if half else [])
 
 
 def _cells(r, level: str = "sector") -> dict:
@@ -444,7 +471,7 @@ def _cells(r, level: str = "sector") -> dict:
         drv = "the stock itself"
     else:
         drv = (f"{sym} {pts * 100:+.1f} of {r.mom * 100:+.1f} pts"
-               if sym and np.isfinite(pts) and np.isfinite(r.mom) else "—")
+               if sym and np.isfinite(pts) and np.isfinite(r.mom) else "—") + _without(r)
     stocks = f"{r.n} · {', '.join(mem)}" if 0 < r.n <= 3 and mem else str(r.n)
     name = r.name if sub else r.sector
     if sub and r.thin and mem:               # a 1-2 stock row IS those stocks: say so in the name
@@ -1007,7 +1034,7 @@ def render_board(selected_date: date) -> None:
     t = _with_fno(t, "sector", d0.date())
     with main.container():
         _tick_table(t, names, _SEL, "sp_tbl", d0.date(), "sector", _under_sector(_SEL, names, d0.date(), latest))
-    notes = _fno_note(d0.date(), t)
+    notes = _alone_note(t) + _fno_note(d0.date(), t)
     thin = t[t["thin"]]
     if len(thin):
         notes.append("thin basket (fewer than 5 traded stocks most days): " + ", ".join(thin["sector"]))
@@ -1016,8 +1043,10 @@ def render_board(selected_date: date) -> None:
     st.caption(
         "**Description of each sector, not a call.** The stance is the commodity board's trend rule; on NSE "
         "sectors 2018-26 following it earned nothing. **Pressure** is measured: how LONG the label tends to last "
-        f"(AUC {sst.PRESS_STUDY['auc']:.2f}), not how far the sector goes. **★ 52-week high** is the one measured "
-        "direction: such sectors went on to beat the OTHER sectors over the next two weeks. Membership is today's "
+        f"(AUC {sst.PRESS_STUDY['auc']:.2f}), not how far the sector goes. **★ 52-week high**: such "
+        "sectors did a little better than the others over the next two weeks, but on NSE's own sector indices the same "
+        "test is within luck. **Sectors move together**: 20 SHORT sectors are about 2–3 separate readings, not 20, and "
+        "many SHORTs have not meant a falling market next. Membership is today's "
         "map applied to the past (a company that delisted before it was mapped is missing from its sector's "
         "history). Hover a column title for its definition and the numbers behind it.")
 

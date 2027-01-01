@@ -18,11 +18,16 @@ price is BUILT from its stocks. Traps that walks into, each handled here:
    small to respect the cap (under 1/W_CAP names) is equal weight.
 3. TODAY'S TURNOVER IS NOT A WEIGHT. A block deal or a result-day spike would put a stock's own
    news into the sector's move the day it happens. The weight is the stock's median turnover over
-   the 21 sessions BEFORE today.
+   the 21 sessions BEFORE today, or over the year before it where that is smaller: a small company in
+   a burst of trading had taken over its sector (CUPID, Dec 2026: 17% of FMCG, more than ITC, and two
+   thirds of its fall). Against NSE's own sector indices the same label then shows 79% of days since
+   mid-2022 instead of 77%, better in 11 of 12 sectors.
 4. ILLIQUID NAMES. Under LIQ_MIN (Rs Cr/day, trailing median) a stock's close is a handful of
    trades: it does not vote in the move. It still counts in the sector's traded value.
 5. A STOCK BACK AFTER A GAP (suspension, a spell in BE / trade-for-trade). Its first return books
-   the whole gap in one session; that return is dropped.
+   the whole gap in one session; that return is dropped. After more than GAP_NEW missing sessions its
+   turnover from before the gap is dropped too (MTARTECH, Oct 2026: 20% of Capital Goods on Rs 1,146
+   Cr/day while it traded 100): it counts again once W_MIN new sessions are on record, as a listing does.
 6. RENAMES. The cash file keeps the name of the day (ZOMATO -> ETERNAL, LTI -> LTIM -> LTM), the
    sector master holds today's name: NSE's symbol-change list plus the renames the cash file itself
    shows (`_printed_changes`) chain old to new, or the old name falls out of its sector for the years
@@ -50,12 +55,15 @@ Z_WIN, Z_MIN = 252, 126
 DEAD = 0.25             # |z| under this = FLAT
 WARMUP = MOM_MIN + Z_MIN
 W_WIN, W_MIN = 21, 5    # trailing sessions behind a stock's weight
+W_YEAR = 252            # ... and the longer look a burst of trading is held to: the smaller of the two counts
+GAP_NEW = 10            # missing more sessions than this, a stock starts its turnover record again
 W_CAP = 0.20            # most of a sector one stock may carry
 LIQ_MIN = 1.0           # Rs Cr/day (trailing median): under it a stock does not vote in the move
 MAX_RET = 0.35          # an adjusted close-to-close beyond this must have opened inside ADJ_JUMP to be a move
 MIN_NAMES = 5           # fewer voting stocks than this = a thin basket
 PRESS_H = 10
 PRESS_MIN_FIT = 2000
+PRESS_YEARS = 2         # the fit learns from the last two years only, see PRESSURE below
 RANK_N, RANK_MIN = 120, 40
 EXCLUDE = ("ETF", "Others")
 BENCH = "Nifty 500"
@@ -223,7 +231,8 @@ def build_stocks(end) -> pd.DataFrame:
     """One row per stock x session of every stock mapped to a real sector.
 
     Columns: symbol, sector, sub (subsector), trade_date, i (session number), r (adjusted return,
-    NaN where it cannot be read), turn (Rs Cr), deliv_per, w0 (trailing median turnover), vote
+    NaN where it cannot be read), turn (Rs Cr), deliv_per, w0 (trailing median turnover), wb (w0, or the
+    year's median where smaller: what the weights are made of), vote
     (stock counts in its group's move today), w / w_sub (capped weight inside its sector / its
     subsector today, 0 if not voting), mom21 (the stock's own 21-session move)."""
     r = _raw(end)
@@ -259,20 +268,22 @@ def build_stocks(end) -> pd.DataFrame:
     r.loc[(r["r"].abs() >= MAX_RET) & ~(r["gap"].abs() <= ADJ_JUMP), "r"] = np.nan
     r = r.drop(columns="gap")
     g = r.groupby("symbol", sort=False)
-    # weight: median turnover over the W_WIN sessions BEFORE today
-    prev = g["turn"].shift()
-    r["w0"] = _roll(prev, [r["symbol"]], W_WIN, W_MIN, "median")
+    # weight: median turnover over the W_WIN sessions BEFORE today, held to the year's; a long gap starts both again
+    own = [r["symbol"], (g["i"].diff() > GAP_NEW + 1).groupby(r["symbol"], sort=False).cumsum()]
+    prev = r["turn"].groupby(own, sort=False).shift()
+    r["w0"] = _roll(prev, own, W_WIN, W_MIN, "median")
+    r["wb"] = np.minimum(r["w0"], _roll(prev, own, W_YEAR, W_MIN, "median"))
     r["vote"] = r["r"].notna() & (r["w0"] >= LIQ_MIN)
-    r["w"] = _cap_weights(r)
-    r["w_sub"] = _cap_weights(r, ("sector", "sub"))
-    r["mom21"] = _roll(r["r"], [r["symbol"]], MOM_N, MOM_MIN, "sum")
+    r["w"] = _cap_weights(r, col="wb")
+    r["w_sub"] = _cap_weights(r, ("sector", "sub"), "wb")
+    r["mom21"] = _roll(r["r"], own, MOM_N, MOM_MIN, "sum")
     return r
 
 
-def _cap_weights(r: pd.DataFrame, by=("sector",)) -> pd.Series:
-    """Inside each group-session, weights proportional to w0, none above W_CAP (water-filling).
+def _cap_weights(r: pd.DataFrame, by=("sector",), col: str = "w0") -> pd.Series:
+    """Inside each group-session, weights proportional to `col`, none above W_CAP (water-filling).
     A basket of n voting stocks cannot respect a cap under 1/n: there it is equal weight."""
-    w = r["w0"].where(r["vote"], 0.0).fillna(0.0).to_numpy(dtype="float64")
+    w = r[col].where(r["vote"], 0.0).fillna(0.0).to_numpy(dtype="float64")
     key = r["i"].astype(str)
     for c in by:
         key = key + "|" + r[c].astype(str)
@@ -563,7 +574,8 @@ def pressure_models(panel: pd.DataFrame, days, min_n: int = MIN_NAMES) -> dict:
           & f[FEATURES].notna().all(axis=1) & pd.notna(f["surv"])]
     out = {}
     for d in days:
-        tr = f[f["odate"] <= pd.Timestamp(_day(d))]
+        t = pd.Timestamp(_day(d))
+        tr = f[(f["odate"] <= t) & (f["trade_date"] > t - pd.DateOffset(years=PRESS_YEARS))]
         b = None
         if len(tr) >= PRESS_MIN_FIT and tr["surv"].nunique() > 1:
             b = logit_fit(tr[FEATURES].to_numpy(), tr["surv"].to_numpy())
@@ -571,50 +583,54 @@ def pressure_models(panel: pd.DataFrame, days, min_n: int = MIN_NAMES) -> dict:
     return out
 
 
-# ── measured on NSE (scripts/study_sector_stance.py, 17 Dec 2026, 2018-07..2026-12) ───────────
+# ── measured on NSE (scripts/study_sector_stance.py, re-run 1 Jan 2027 on SCHEMA 8, 2018-07..2026-12) ──
 # CONSTRUCTION: the built series against NSE's own sector indices, daily return correlation
-# 0.82-0.97 (Metal 0.97, Auto 0.97, Bank 0.92, IT 0.93, Media 0.83, Infrastructure 0.82); the same
-# rule on NSE's index gives the same label 71-87% of days and the OPPOSITE side 0.1-4.3%.
+# 0.83-0.97 (Metal 0.97, Auto 0.97, IT 0.95, FMCG 0.92, Bank 0.91, Media 0.85, Infrastructure 0.83); the same
+# rule on NSE's index gives the same label 72-88% of days and the OPPOSITE side 0.1-3.8%.
 #
 # THE RULE ITSELF EARNS NOTHING SECTOR BY SECTOR. Each sector long/short its own stance, pooled equal
-# weight, 20 bp round trip: excess over the same exposure +5.1%/yr t +1.0 (10 sessions), +1.3%/yr
-# t +0.3 (21); by year -24 / -11 / +34 / -10 / -9 / +24 / -2 / +9 / -18 %/yr. A description of which
+# weight, 20 bp round trip: excess over the same exposure +4.7%/yr t +0.9 (10 sessions), +0.9%/yr
+# t +0.2 (21); by year -23 / -11 / +34 / -10 / -9 / +22 / -2 / +10 / -18 %/yr. A description of which
 # way the sector has been moving, not a recommendation.
-# ACROSS sectors there is a little: LONG sectors beat SHORT ones by +0.35% over 10 sessions (t +2.1);
-# 'leading' beat 'lagging' the market (relative z centred on zero, SCHEMA 3) by +0.24% over 5 sessions
-# (t +3.7), +0.38% over 10 (t +3.2), +0.43% over 21 (t +2.0); by year 2019 and 2026 negative, 2023-24
+# ACROSS sectors there is a little: LONG sectors beat SHORT ones by +0.33% over 10 sessions (t +1.9);
+# 'leading' beat 'lagging' the market (relative z centred on zero) by +0.21% over 5 sessions
+# (t +3.5), +0.32% over 10 (t +2.8), +0.39% over 21 (t +1.8); 2019 negative, 2023-24
 # carry it. Before costs; the label changes every ~4 sessions.
-VERDICT = {"excess_10": (5.05, 1.00), "excess_21": (1.34, 0.32), "long_minus_short_10": (0.345, 2.14),
-           "lead_minus_lag_5": (0.238, 3.71), "lead_minus_lag_10": (0.375, 3.22), "lead_minus_lag_21": (0.431, 2.02),
-           "changes_per_yr": 40, "median_run": {"long": 4, "short": 4, "flat": 2}}
+VERDICT = {"excess_10": (4.68, 0.93), "excess_21": (0.94, 0.23), "long_minus_short_10": (0.329, 1.90),
+           "lead_minus_lag_5": (0.214, 3.49), "lead_minus_lag_10": (0.322, 2.84), "lead_minus_lag_21": (0.385, 1.81),
+           "changes_per_yr": 39, "median_run": {"long": 4, "short": 4, "flat": 2}}
 
-# PRESSURE TRAVELS (third market, same answer). Walk-forward, refit each January 2020-2026, 32,527
-# scored sector-days, base survival 64%: AUC 0.679 (headroom alone 0.624); every year 0.63-0.74,
-# every sector 0.61-0.72. Bands, predicted -> realised survival, median sessions the stance had left:
-# near the flip 0.39 -> 0.44, 5 · fading 0.58 -> 0.60, 8 · holding 0.72 -> 0.72, 12 ·
-# firm 0.88 -> 0.82, 17 (over-confident at the top, as on MCX and NSE futures).
+# PRESSURE TRAVELS (third market, same answer). Walk-forward, refit each January 2020-2026, 32,677
+# scored sector-days, base survival 64%: AUC 0.681 (headroom alone 0.622). Bands, predicted -> realised
+# survival, median sessions the stance had left: near the flip 0.40 -> 0.44, 4 · fading 0.58 -> 0.59, 8 ·
+# holding 0.72 -> 0.71, 13 · firm 0.88 -> 0.83, 17 (over-confident at the top, as on MCX and NSE futures).
+# THE LEVEL MOVES WITH THE MARKET: labels last longer in trending years, so it read too low in 2020-23 (62% said,
+# 66% held) and too high in 2024-26 (65 -> 60). Audit 1 Jan 2027: the side, a cross term, a curve, or the recent
+# survival rate as an input did not help; learning from the last two years only did, in both halves, sectors and
+# subsectors (average miss 4.9 -> 3.2 and 5.8 -> 4.5 points; 3.0 -> 1.9 and 4.6 -> 3.0). About 5 points stay.
 # DURATION, NOT SIZE: the stance's forward return by pressure quintile, 21 sessions, %/yr:
-# +6.2 / +10.6 / +9.1 / +7.4 / +4.3 -- no ordering, the firmest weakest.
+# +6.0 / +5.7 / +8.4 / +8.6 / +6.0 -- no ordering.
 PRESS_WORDS = ((0.50, "fading"), (0.65, "holding"), (0.80, "firm"))
 PRESS_FLOOR = "near the flip"
-PRESS_STUDY = {"auc": 0.679, "auc_head": 0.624, "rows": 32527, "base": 0.637,
-               "bands": {"near the flip": (0.39, 0.44, 5), "fading": (0.58, 0.60, 8),
-                         "holding": (0.72, 0.72, 12), "firm": (0.88, 0.82, 17)},
-               "fwd21_by_quintile": (6.2, 10.6, 9.1, 7.4, 4.3)}
+PRESS_STUDY = {"auc": 0.681, "auc_head": 0.622, "rows": 32677, "base": 0.636,
+               "bands": {"near the flip": (0.40, 0.44, 4), "fading": (0.58, 0.59, 8),
+                         "holding": (0.72, 0.71, 13), "firm": (0.88, 0.83, 17)},
+               "fwd21_by_quintile": (6.0, 5.7, 8.4, 8.6, 6.0)}
 
 # WHAT CHANGED TODAY. Each flag -> the next 5 / 10 sessions, episode-counted, against the SAME DAY's
 # other sectors (a market day lifts every sector; against the market alone turnover and broad-rally
 # days looked directional, t +2.5 / +3.1, and against the other sectors they are t +1.1 / +0.1).
-# ONE SURVIVOR: a sector closing at a 52-week high went on to beat the other sectors by +0.66% over
-# the next 10 sessions (t +4.87, 1,465 episodes on 701 days), +0.44% over 5 (t +5.0), +0.83% over 21
-# (t +3.3); positive 7 of 8 years (2019 -0.70%); 200 circular placebo shifts averaged +0.01%, the
-# best +0.39%; +0.46% after a 20 bp round trip; still +0.60% when the sector was already 'leading'.
-# SIZE, the futures board's survivor, does NOT travel: turnover day x1.04 t +1.1, turnover week
-# t +1.0; volatility expanding x1.40 at t +2.0 (one of 20 size tests: not a survivor). Delivery share
-# high / low: nothing either way (|t| <= 0.9). A fresh flip: nothing (t +0.5).
-CHANGE_STUDY = {"hi52_10": (0.66, 4.87, 1465), "hi52_5": (0.44, 5.00), "hi52_21": (0.83, 3.33),
-                "hi52_years_pos": "7 of 8", "hi52_placebo_max": 0.39, "hi52_net": 0.46,
-                "turn": (1.04, 1.13), "vol": (1.40, 2.02)}
+# THE STRONGEST ONE, AND STILL WEAK: a sector closing at a 52-week high went on to beat the other sectors by +0.45%
+# over the next 10 sessions (t +3.6, 1,497 episodes on 712 days), +0.32% over 5 (t +4.0), +0.58% over 21
+# (t +2.5); positive 7 of 8 years (2019 -0.80%); 200 circular placebo shifts at best +0.37%; +0.25% after a 20 bp
+# round trip. It was +0.66% (t +4.9) before SCHEMA 8: a third of it was small stocks in a burst of trading. And the
+# same flag on NSE's OWN 16 sector indices since 2013, which carry no survivors' list of ours: +0.21% (t +1.3),
+# within luck. Shown as a flag, not as evidence of a direction.
+# SIZE, the futures board's survivor, does NOT travel: turnover day x1.05 t +1.5, turnover week
+# t +0.9; volatility expanding x1.25 t +0.5. Delivery share high / low: nothing either way. A fresh flip: nothing.
+CHANGE_STUDY = {"hi52_10": (0.45, 3.63, 1497), "hi52_5": (0.32, 4.01), "hi52_21": (0.58, 2.50),
+                "hi52_years_pos": "7 of 8", "hi52_placebo_max": 0.37, "hi52_net": 0.25, "hi52_nse": (0.21, 1.34),
+                "turn": (1.05, 1.46), "vol": (1.25, 0.50)}
 TURN_Z, VOL_UP, ADV_HOT = 2.0, 1.3, 0.95
 
 # SUBSECTORS (study section 6, 17 Dec 2026, re-run after SCHEMA 4 merged 6 duplicate names; segment
@@ -644,13 +660,14 @@ TURN_Z, VOL_UP, ADV_HOT = 2.0, 1.3, 0.95
 # 'somewhat flattered'. Against the WHOLE market there is no reversal: it is a peer-relative effect.
 # 52-week high against the same subsector's other stocks: +0.06% / 10 sessions (t +0.6) -- nothing;
 # 52-week low -0.33% (t -1.5) -- nothing.
-STOCK_STUDY = {"auc": 0.691, "firm": (0.88, 0.83), "own_5": (-0.122, -2.94), "own_10": (-0.202, -2.53),
-               "lead_5": (-0.222, -4.39), "lead_10": (-0.276, -3.05), "lead_21": (-0.378, -2.31),
+# The numbers below are the re-run on SCHEMA 8 (1 Jan 2027); the text above is the first run, same conclusions.
+STOCK_STUDY = {"auc": 0.690, "firm": (0.88, 0.84), "own_5": (-0.124, -2.63), "own_10": (-0.206, -2.43),
+               "lead_5": (-0.226, -4.41), "lead_10": (-0.272, -2.99), "lead_21": (-0.368, -2.26),
                "lead_5_skip1": (-0.168, -3.37), "lead_5_big": (-0.169, -3.14), "years_neg": "7 of 9",
-               "hi52_10": (0.06, 0.55)}
+               "hi52_10": (0.02, 0.17)}
 
-SUB_STUDY = {"auc_3plus": 0.688, "auc_small": 0.691, "auc_single": 0.685,
-             "lead_lag_5": (0.017, 0.53), "lead_lag_10": (0.037, 0.61), "hi52_10": (0.11, 1.42)}
+SUB_STUDY = {"auc_3plus": 0.690, "auc_small": 0.691, "auc_single": 0.685,
+             "lead_lag_5": (0.031, 0.94), "lead_lag_10": (0.062, 1.03), "hi52_10": (0.13, 1.66)}
 
 
 def press_word(v) -> str:
@@ -696,6 +713,7 @@ def board(panel: pd.DataFrame, stocks: pd.DataFrame, day, model=None, level: str
         return pd.DataFrame()
     d0 = p["trade_date"].max()
     lead = _leaders(stocks, d0, level, parent)
+    own = _window(stocks, d0) if level == "sector" else {}
     rows = []
     for sec, g in p.groupby("sector", sort=True, observed=True):
         g = g.sort_values("trade_date")
@@ -732,6 +750,7 @@ def board(panel: pd.DataFrame, stocks: pd.DataFrame, day, model=None, level: str
                if level == "stock" else {}),
             **lead.get(str(sec), {"lead": None, "lead_pts": np.nan, "lag": None, "lag_pts": np.nan,
                                   "members": []}),
+            **(_alone(own.get(str(sec)), g) if level == "sector" else {}),
         })
     out = pd.DataFrame(rows)
     if out.empty:
@@ -888,6 +907,48 @@ def _leaders(stocks: pd.DataFrame, d0, level: str = "sector", parent: Optional[s
     return out
 
 
+def _window(stocks: Optional[pd.DataFrame], d0) -> dict:
+    """{sector: its voting stocks' rows of the MOM_N sessions up to `d0`, weight in `_w`}."""
+    if stocks is None or stocks.empty:
+        return {}
+    i0 = stocks.loc[stocks["trade_date"] == d0, "i"]
+    if i0.empty:
+        return {}
+    i0 = int(i0.iloc[0])
+    w = stocks[(stocks["i"] > i0 - MOM_N) & (stocks["i"] <= i0) & stocks["vote"]]
+    return {str(k): x.assign(_w=x["w"]) for k, x in w.groupby(w["sector"].astype(str))}
+
+
+def _alone(w: Optional[pd.DataFrame], g: pd.DataFrame) -> dict:
+    """Does one stock carry the row's label? `w` = the row's voting stocks over the 21 sessions, `g` = its panel rows.
+    Each stock is taken out in turn (the others' weights scaled up to fill its place) and the same rule read again.
+
+    {"alone": the stock, "alone_pts": its part of the move, "alone_mom" / "alone_label": the move and the label without
+    it, "alone_flips"}. Named when the label changes without it (the largest such stock), else when it made half the
+    move or more; None otherwise."""
+    none = {"alone": None, "alone_pts": np.nan, "alone_mom": np.nan, "alone_label": None, "alone_flips": False}
+    mom = g["mom"].astype("float64").tail(Z_WIN)
+    now, lab, sd = mom.iloc[-1], str(g["stance"].iloc[-1]), mom.std()
+    if w is None or w.empty or lab == "no data" or not (np.isfinite(now) and sd > 0):
+        return none
+    t = w.assign(symbol=w["symbol"].astype(str), c=w["_w"] * w["r"]).pivot(index="i", columns="symbol", values=["_w", "c"])
+    ret = g.tail(MOM_N).set_index("i")["ret1"].astype("float64")
+    wt, c = (t[x].astype("float64").fillna(0.0).reindex(ret.index, fill_value=0.0) for x in ("_w", "c"))
+    left = 1.0 - wt
+    rest = c.rsub(ret, axis=0).div(left.where(left > 1e-6)).sum(min_count=MOM_MIN)
+    lb = pd.Series(_label((rest - mom.mean()) / sd), index=rest.index)
+    pts = c.sum()
+    flips = pts[(lb != lab) & (lb != "no data")]
+    if len(flips):
+        x = flips.abs().idxmax()
+    else:
+        x = (pts * np.sign(now)).idxmax()
+        if lab == "flat" or not pts[x] / now >= 0.5 or not np.isfinite(rest[x]):
+            return none
+    return {"alone": x, "alone_pts": float(pts[x]), "alone_mom": float(rest[x]), "alone_label": str(lb[x]),
+            "alone_flips": bool(len(flips))}
+
+
 def _changed(r) -> list:
     """'What changed today', calendar facts first, then the flags strongest-measured first."""
     out = []
@@ -957,9 +1018,10 @@ def replay(panel: pd.DataFrame, d0, d1, said: pd.DataFrame) -> pd.DataFrame:
 
 
 # ── cache: built once per cash file and kept on disk ─────────────────────────────────────────
-SCHEMA = 7      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
+SCHEMA = 8      # bump on any change to how the panel is built (2: subsector level, 3: zero-centred rz,
                 # 4: duplicate subsector names merged, config/subsector_merge.csv, 5: every stock row
-                # kept with turnover / delivery / liquidity -- the stock drill-down)
+                # kept with turnover / delivery / liquidity -- the stock drill-down, 8: weights held to the
+                # year's turnover, a long gap starts the turnover record again)
 _KEEP_S = ["symbol", "sector", "sub", "trade_date", "i", "r", "w", "w_sub", "vote",
            "turn", "deliv_per", "w0", "mom21"]
 _MEM: dict = {}

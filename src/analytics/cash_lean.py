@@ -27,6 +27,8 @@ MIN_FIT = 1000
 #   sectors     next session +9bp t +4.1 (halves +4.0 / +1.5); where Master stance agrees +15bp t +3.9 (+3.1 / +2.4),
 #               every year positive -- but 10 of the 15bp are the overnight gap, already gone at the next open;
 #               open to close +5bp t +1.5. Two sessions +7bp t +1.4. Under a 20bp round trip: not a trade.
+#               Re-run on the page's steadier weights (1 Jan 2027): +8bp t +3.7, +15bp t +4.1, two sessions +12bp t +2.7;
+#               LASTING unchanged (AUC .83).
 #   subsectors  next session +4bp t +2.9, two +3bp t +1.2. Nothing.
 #   stocks      REVERSES: two sessions -8.5bp t -3.3 (against its sector); with Master stance agreeing -15bp t -4.6.
 # Turnover above usual behind a sector's move: two sessions +20bp t +3.1 (+2.3 / +2.0), but its next 1 and 5 sessions

@@ -201,3 +201,114 @@ def test_line_only_where_the_stance_group_changes():
     assert sb._side_starts(["long"]) == sb._side_starts([]) == sb._side_starts(["flat", "flat"]) == []
     assert sb._side_starts(["long", "short", "long"]) == []                    # not grouped: no lines
     assert sb._side_lines(["long", "short"], 2).count("height:2px") == 1 and sb._side_lines(["long"], 1) == ""
+
+
+# ── weights: a burst of trading, a long gap ──
+def _build(monkeypatch, turn: dict, drop: dict | None = None, n=400, cut=None):
+    """build_stocks on invented cash files: {symbol: turnover per session}; `drop` = sessions a stock did not print."""
+    days, rng = pd.bdate_range("2024-01-01", periods=n), np.random.default_rng(5)
+    r = pd.concat([pd.DataFrame({"symbol": s, "trade_date": days, "r": rng.normal(0, .01, n), "turn": np.asarray(v, float),
+                                 "deliv_per": 40.0, "gap": 0.0}).drop(index=(drop or {}).get(s, [])) for s, v in turn.items()])
+    if cut is not None:
+        r = r[r["trade_date"] <= days[cut]]
+    monkeypatch.setattr(sst, "_raw", lambda end: r.copy())
+    monkeypatch.setattr(sst, "_names", dict)
+    monkeypatch.setattr(sst, "_sector_map", lambda: dict.fromkeys(turn, "S"))
+    monkeypatch.setattr(sst, "_sub_map", lambda: dict.fromkeys(turn, "A"))
+    monkeypatch.setattr(sst, "_sub_merge", dict)
+    return sst.build_stocks(None).set_index(["symbol", "i"])
+
+
+_TEN = {f"B{k}": [100.0] * 400 for k in range(9)}
+
+
+def test_a_burst_of_trading_does_not_raise_a_weight_but_a_dry_spell_lowers_it(monkeypatch):
+    s = _build(monkeypatch, _TEN | {"HOT": [20.0] * 360 + [900.0] * 40, "DRY": [300.0] * 360 + [30.0] * 40})
+    hot, dry, b = (s.loc[(x, 399)] for x in ("HOT", "DRY", "B0"))
+    assert hot["w0"] == 900 and hot["wb"] == 20 and np.isclose(hot["w"] / b["w"], 0.2)
+    assert dry["wb"] == 30 and np.isclose(dry["w"] / b["w"], 0.3)
+    assert np.isclose(s.xs(399, level="i")["w"].sum(), 1)
+
+
+def test_a_stock_can_vote_on_new_turnover_even_if_its_year_was_idle(monkeypatch):
+    s = _build(monkeypatch, _TEN | {"NEW": [0.2] * 360 + [50.0] * 40})
+    assert s.loc[("NEW", 399), "vote"] and 0 < s.loc[("NEW", 399), "w"] < 0.001
+
+
+def test_after_a_long_gap_the_old_turnover_is_forgotten_after_a_short_one_it_is_not(monkeypatch):
+    back = [1000.0] * 360 + [50.0] * 40
+    s = _build(monkeypatch, _TEN | {"LONG": back, "SHORT": back},
+               {"LONG": range(300, 360), "SHORT": range(360 - sst.GAP_NEW, 360)})
+    x = s.loc["LONG"]
+    assert not x.loc[360:364, "vote"].any() and x.loc[365:, "vote"].all()         # W_MIN sessions, then it counts
+    assert (x.loc[365:, "wb"] == 50).all() and x.loc[360:374, "mom21"].isna().all()
+    assert s.loc[("SHORT", 361), "wb"] == 1000 and s.loc[("SHORT", 361), "vote"]
+    assert np.isnan(s.loc[("SHORT", 360), "r"]) and np.isnan(x.loc[360, "r"])      # the return over a gap never counts
+
+
+def test_weights_use_nothing_from_today_or_later(monkeypatch):
+    t = _TEN | {"HOT": list(np.random.default_rng(1).uniform(5, 500, 400))}
+    a, b = _build(monkeypatch, t), _build(monkeypatch, t, cut=300)
+    pd.testing.assert_frame_equal(a[a.index.get_level_values("i") <= 300].sort_index(), b.sort_index())
+    t2 = t | {"HOT": t["HOT"][:399] + [1e6]}
+    assert a.loc[("HOT", 399), "w"] == _build(monkeypatch, t2).loc[("HOT", 399), "w"]
+
+
+# ── one stock behind a label ──
+def _row(rets: dict, w: dict, label=None):
+    """(_alone's window, panel rows) of a sector whose last 21 sessions are `rets` per stock with fixed weights."""
+    n, base = 300, np.random.default_rng(4).normal(0, .004, 300)
+    last = sum(np.full(21, rets[s]) * w[s] for s in rets)
+    g = _panel({"S": list(base[:n - 21]) + list(last)})
+    i = np.arange(n - 21, n)
+    win = pd.concat([pd.DataFrame({"symbol": s, "i": i, "r": rets[s], "_w": w[s]}) for s in rets])
+    return win, g
+
+
+def test_alone_names_the_stock_a_label_rests_on():
+    win, g = _row({"X": -0.05, "A": 0.003, "B": 0.003}, {"X": .2, "A": .4, "B": .4})
+    a = sst._alone(win, g)
+    assert g["stance"].iloc[-1] == "short" and a["alone"] == "X" and a["alone_flips"] and a["alone_label"] == "long"
+    assert np.isclose(a["alone_mom"], 21 * .003) and np.isclose(a["alone_pts"], 21 * .2 * -.05)
+
+
+def test_alone_says_half_the_move_when_the_label_stands_and_nothing_for_a_broad_move():
+    win, g = _row({"X": -0.06, "A": -0.01, "B": -0.01}, {"X": .2, "A": .4, "B": .4})
+    a = sst._alone(win, g)
+    assert a["alone"] == "X" and not a["alone_flips"] and a["alone_label"] == "short" and np.isclose(a["alone_mom"], -.21)
+    win, g = _row({"X": -0.01, "A": -0.01, "B": -0.01}, {"X": .2, "A": .4, "B": .4})
+    assert sst._alone(win, g)["alone"] is None
+
+
+def test_alone_survives_a_one_stock_row_no_stocks_and_no_reading():
+    win, g = _row({"X": -0.02}, {"X": 1.0})
+    assert sst._alone(win, g)["alone"] is None                                      # nothing is left without it
+    assert sst._alone(None, g)["alone"] is None and sst._alone(win, g.head(30))["alone"] is None
+    assert sst._window(None, g["trade_date"].max()) == {} and sst._window(pd.DataFrame(), None) == {}
+
+
+def test_one_stock_words_on_the_page_also_with_rows_that_lack_them():
+    from types import SimpleNamespace as N
+
+    from src.dashboard.views import sector_stance_board as sb
+    r = dict(sector="FMCG", stance="short", mom=-.136, alone="CUPID", alone_pts=-.083, alone_mom=-.06, alone_label="short",
+             alone_flips=False)
+    assert sb._without(N(**r)) == " · without CUPID -6.0%, still ▼ SHORT"
+    assert sb._without(N(**r | {"alone_label": "flat", "alone_flips": True})) == " · without CUPID -6.0%, ■ FLAT"
+    assert sb._without(N(**r | {"alone": np.nan})) == sb._without(N(stance="long")) == sb._without(N(**r | {"stance": "flat"})) == ""
+    t = pd.DataFrame([r, r | {"sector": "Pharma", "stance": "long", "alone": "SUN", "alone_flips": True, "alone_label": "flat"},
+                      r | {"sector": "IT", "alone": None}])
+    a, b = sb._alone_note(t)
+    assert "Pharma (SUN: ■ FLAT without it)" in a and "FMCG (CUPID -8.3 of -13.6 points)" in b and "IT" not in a + b
+    assert sb._alone_note(t.drop(columns="alone")) == []
+
+
+def test_pressure_learns_from_the_last_two_years_only():
+    rng = np.random.default_rng(1)
+    a = _panel({f"S{k}": list(rng.normal(0, 0.01, 1500)) for k in range(8)})
+    day = a["trade_date"].iloc[1400]
+    f = sst.pressure_frame(a)
+    ok = (f["odate"] <= day) & f["stance"].isin(["long", "short"]) & f[sst.FEATURES].notna().all(axis=1) & f["surv"].notna()
+    want = (ok & (f["trade_date"] > day - pd.DateOffset(years=sst.PRESS_YEARS))).sum()
+    b, n = sst.pressure_model(a, day)
+    assert b is not None and n == want < ok.sum()
