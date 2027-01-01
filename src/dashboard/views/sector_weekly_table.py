@@ -5,6 +5,7 @@ is Index Performance's (bucket_weekly_table); this file tells it what a sector's
 """
 from __future__ import annotations
 
+import importlib
 from datetime import date
 
 import numpy as np
@@ -13,14 +14,18 @@ import streamlit as st
 
 from src.analytics import sector_fno as sf
 from src.analytics import sector_stance as sst
+from src.analytics import sector_weekly
 from src.dashboard.views import bucket_weekly_table as box
+
+importlib.reload(sector_weekly)                 # the running server re-reads src/dashboard only (see player_weekly_table)
 
 MOVE = box.MOVE
 FLAGS = "What changed today"
 FIRST_DAY = date(2018, 8, 1)               # the page's own back date starts here: before it no label exists
 _FIRST = {
-    "Week": "First to last trading day, and how many trading days (calendar weeks). 'monthly expiry' = the monthly stock contracts settled in that "
-            "week. 'so far' = the week is not over.\n\n**Every column but Price move is the reading at the close of the "
+    "Week": "**From one Nifty expiry to the next: Wednesday to Tuesday** (Friday to Thursday until August 2025), as on Index "
+            "Performance and Big Players. Shown: first and last trading day, and how many. 'monthly expiry' = the monthly stock "
+            "contracts settled in that week. 'so far' = the week is not over.\n\n**Every column but Price move is the reading at the close of the "
             "week's LAST trading day**, exactly as this page showed it that evening. Tick a week to see each day.\n\n"
             "Which stocks belong to the row is today's list on every date; their weights are each day's own.\n\n"
             "**A description, not a call.** {}",

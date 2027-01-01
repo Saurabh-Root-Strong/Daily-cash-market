@@ -1,11 +1,12 @@
 """
-The week every F&O table counts in: from one Nifty expiry to the next (user, 31 Dec 2026).
+The week every weekly table counts in: from one Nifty expiry to the next (user, 31 Dec 2026).
 
 Wednesday to Tuesday, and Friday to Thursday up to 28 Aug 2025, when Nifty expired on Thursdays. A holiday on the
 expiry day pulls the expiry forward to the session before it, which is then the week's last one, so no list of
 expiries is needed. Checked on the 265 Nifty expiries since January 2022 that were held as listed: all but one are the
 last session of their week. The one: 20 Oct 2025, a Monday, with the one-hour Diwali session on the Tuesday after it.
-Used by Index Performance (index_weekly.py, bucket_weekly.py) and Big Players (player_weekly.py).
+Used by Index Performance (index_weekly.py, bucket_weekly.py), Big Players (player_weekly.py) and Sector Performance
+(sector_weekly.py). Before February 2019 Nifty had no weekly expiry: the same Friday to Thursday weeks are used there.
 """
 from __future__ import annotations
 

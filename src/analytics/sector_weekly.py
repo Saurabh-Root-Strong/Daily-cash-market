@@ -3,7 +3,8 @@ Sector Performance: one sector or subsector week by week, and one week day by da
 
 Every row is what the page's own row said after that session's close: the same builders (sector_stance.board,
 cash_lean, delivery_stance, sector_fno.board), fed only this row's stocks, with that day's weights and that day's
-percentage fits. A week's row is its LAST session's reading, so a back date set to that day shows the same row; the
+percentage fits. A week runs from one Nifty expiry to the next, as on the F&O tables (expiry_week.py; Monday to Sunday
+until 1 Jan 2027). Its row is its LAST session's reading, so a back date set to that day shows the same row; the
 week's price move is the only sum. Options are read per day by queries.py (options_stance.positions_days).
 Only data up to a row's own day is in that row (tests/test_sector_weekly.py). Which stocks belong to a sector is
 today's map on every date, as on the page.
@@ -40,7 +41,7 @@ def sessions(days, day: date, weeks: int = SHOW_WEEKS) -> list:
     """[[the sessions of one week, oldest first], ...] newest week first, up to `day`."""
     d = pd.DatetimeIndex(sorted(pd.DatetimeIndex(days).unique()))
     d = d[(d <= pd.Timestamp(day)) & (d > pd.Timestamp(day) - timedelta(days=7 * weeks + 7))]
-    got = [[x.date() for x in g] for _, g in pd.Series(d, index=d).groupby(d.to_period("W"))]
+    got = [[x.date() for x in g] for _, g in pd.Series(d, index=d).groupby(iw.week_to(d))]
     return got[::-1][:weeks]
 
 
@@ -128,8 +129,8 @@ def weeks(panel: pd.DataFrame, day: date, n: int = SHOW_WEEKS, settle: Optional[
     ret = {d: float(r.get(pd.Timestamp(d), np.nan)) for w in wk for d in w}
     rows = []
     for i, w in enumerate(wk):
-        mon = w[0] - timedelta(days=w[0].weekday())             # this page's weeks: Monday to Sunday
-        k = {"from": mon, "to": mon + timedelta(days=6), "end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1])), "gap": False,
+        s = iw.bounds(w[-1])
+        k = s | {"end": w[-1], "days": w, "open": i == 0 and pw._week_open(pd.Timestamp(w[-1]), s["to"]), "gap": False,
              "expiry": any(d in (settle or ()) for d in w), "ret": total([ret[d] for d in w])}
-        rows.append(k | iw.no_session(k["from"], k["to"], set(w), k["open"], w[-1]))
+        rows.append(k | iw.no_session(s["from"], s["to"], set(w), k["open"], w[-1]))
     return rows, ret

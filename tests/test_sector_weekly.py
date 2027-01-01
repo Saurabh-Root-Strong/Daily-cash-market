@@ -47,7 +47,7 @@ def _futures(s):
 def data(monkeypatch):
     monkeypatch.setattr(sst, "_bench", lambda a, b: pd.Series(100.0, index=DAYS))
     monkeypatch.setattr(sw.iw, "no_session", lambda *a: {"closed": [], "to_come": []})
-    monkeypatch.setattr(sw.pw, "_week_open", lambda d: False)
+    monkeypatch.setattr(sw.pw, "_week_open", lambda *a: False)
 
     def make(**k):
         s = _stocks(**k)
@@ -109,6 +109,47 @@ def test_weeks_compound_the_days_and_stop_at_the_day(data):
     k = rows[1]
     assert np.isclose(k["ret"], np.prod([1 + r[pd.Timestamp(d)] for d in k["days"]]) - 1) and len(k["days"]) == 5
     assert [k["expiry"] for k in rows].count(True) == 1
+
+
+def _weeks(monkeypatch, days, day, n=12, held=None):
+    """sw.weeks on the real calendar rules, with `held` as the sessions known to have been held."""
+    from src.analytics import options_board as ob
+    monkeypatch.setattr(ob, "_session_days", lambda: [x.date() for x in (days if held is None else held)])
+    monkeypatch.setattr(ob, "_holidays", lambda: {date(2026, 11, 24)})
+    p = pd.DataFrame({"trade_date": days, "ret1": 0.01})
+    return sw.weeks(p, day, n)[0]
+
+
+def test_weeks_run_expiry_to_expiry_across_the_change_of_expiry_day(monkeypatch):
+    days = pd.bdate_range("2025-07-01", "2025-10-31")
+    w = _weeks(monkeypatch, days, date(2025, 9, 12), 4)
+    assert [(k["from"], k["to"]) for k in w] == [
+        (date(2025, 9, 10), date(2025, 9, 16)), (date(2025, 9, 3), date(2025, 9, 9)),
+        (date(2025, 8, 29), date(2025, 9, 2)), (date(2025, 8, 22), date(2025, 8, 28))]
+    assert [len(k["days"]) for k in w] == [3, 5, 3, 5]                     # the week of the change is short
+    assert w[0]["open"] and w[0]["to_come"] == [date(2025, 9, 15), date(2025, 9, 16)] and not any(k["open"] for k in w[1:])
+
+
+def test_a_holiday_on_expiry_tuesday_ends_the_week_on_monday(monkeypatch):
+    days = pd.bdate_range("2026-10-01", "2026-11-23")                      # Tue 24 Nov 2026 is a holiday, nothing held after
+    k = _weeks(monkeypatch, days, date(2026, 11, 23))[0]
+    assert k["end"] == date(2026, 11, 23) and not k["open"] and k["closed"] == [date(2026, 11, 24)] and k["to_come"] == []
+
+
+def test_a_weekend_session_stays_in_its_expiry_week(monkeypatch):
+    days = pd.bdate_range("2026-01-01", "2026-03-31").union(pd.DatetimeIndex(["2026-02-01"]))      # Sunday, budget day
+    k = next(k for k in _weeks(monkeypatch, days, date(2026, 2, 27)) if date(2026, 2, 1) in k["days"])
+    assert (k["from"], k["to"]) == (date(2026, 1, 28), date(2026, 2, 3)) and len(k["days"]) == 6
+
+
+def test_no_session_is_lost_or_counted_twice_and_the_oldest_week_is_whole(monkeypatch):
+    days = pd.bdate_range("2024-01-01", "2026-10-30")
+    for day in (d.date() for d in days[-330::13]):
+        for n in (1, 12, 52):
+            w = _weeks(monkeypatch, days, day, n)
+            got = [d for k in w[::-1] for d in k["days"]]
+            a = w[-1]["from"]
+            assert len(w) == n and got == [x.date() for x in days if a <= x.date() <= day]
 
 
 def test_days_without_fno_or_reading_show_dashes(data):

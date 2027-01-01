@@ -1641,6 +1641,7 @@ def _settle_days(fno_latest: date, stamp: str) -> set:
 
 @st.cache_data(ttl=_TTL_EOD, max_entries=60, show_spinner=False)
 def _sector_weeks(trade_date: date, latest: date, sector: str, sub: str, weeks: int, stamp: str) -> dict:
+    """One row's weeks, Nifty expiry to expiry (sector_weekly.weeks), and each day's price move."""
     from src.analytics import sector_weekly as sw
     fl = cached_fno_latest()
     rows, ret = sw.weeks(_sector_cut(latest, sector, sub)[0], trade_date, weeks, _settle_days(fl, stamp) if fl else set())
